@@ -641,6 +641,8 @@ mod tests {
 
     #[test]
     fn streamed_conversion_preserves_complete_section_regex_and_native_bytes() {
+        let _state = crate::test_support::global_state_guard();
+        let snapshot = tempfile::tempdir().unwrap();
         let body = format!(
             "{}跨ぎ開始\n跨ぎ終わり\n漢字《かんじ》",
             "あ".repeat((CONVERTED_TEXT_CHUNK_BYTES - 7) / 3),
@@ -654,6 +656,7 @@ mod tests {
         for style in ["default", "simple", "plain"] {
             let settings = NovelSettings {
                 author_comment_style: style.into(), enable_inspect: false,
+                archive_path: snapshot.path().to_path_buf(),
                 enable_auto_join_line: false, ..NovelSettings::default()
             };
             let toc = toc_object(toc.clone());
