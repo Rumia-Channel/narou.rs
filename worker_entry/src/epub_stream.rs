@@ -157,6 +157,9 @@ pub(crate) async fn build_epub_with_services(
             has_cover_image: cover_image.is_some(), extra_assets: Vec::new(), assets_dir: None, kindle: false,
             rotate_image: local_map.get("convert.rotate-image").and_then(setting_text)
                 .and_then(|value| narou_rs::converter::settings::ImageRotation::from_setting(&value)),
+            image_compress: narou_rs::converter::image_compress::image_compress_options_from(|name| {
+                local_map.get(name).and_then(setting_text)
+            }),
         });
         let mut preparation = StreamingPreparation::scan(&source, &options, Vec::new(), index, cover_image).await.map_err(stream_error)?;
         let mut probed = std::collections::HashSet::new();
@@ -201,14 +204,38 @@ pub(crate) async fn build_epub_with_services(
             let dimensions = epub_lite::image_metadata(services.assets.clone(), snapshot.key.clone(), snapshot.size, request.media_type).await.map_err(stream_error)?;
             plan.provide_dimensions(dimensions).map_err(stream_error)?;
         }
-        let (assets, cover) = plan.complete().map_err(stream_error)?;
+        let (mut assets, mut cover) = plan.complete().map_err(stream_error)?;
+        // 圧縮 (`ImageCompress`) が有効なとき、透過の無い静止画は出力が JPEG になる。
+        // XHTML が参照する EPUB 内パスを `.jpg` に揃えるため、リネームは `finish` より
+        // 前に行う (Lite `collect_assets` と同じ規則)。`prepare_image` のデコードは
+        // 入力バイト列のマジックで決まるが、JPEG 再圧縮の判定だけは元の media type が
+        // 要るので、リネーム前に控える。
+        let mut original_media = BTreeMap::new();
+        let mut jpeg_outputs = std::collections::HashMap::new();
+        if preparation.compress_enabled() {
+            for asset in &assets {
+                original_media.insert(asset.source.clone(), asset.asset.media_type.clone());
+                if asset.asset.media_type == "image/jpeg" { continue; }
+                let Some(snapshot) = snapshots.get(&asset.source) else { continue };
+                jpeg_outputs.insert(
+                    asset.source.clone(),
+                    epub_lite::compress_probe(services.assets.clone(), snapshot, &asset.asset.media_type).await.map_err(stream_error)?,
+                );
+            }
+            epub_lite::apply_jpeg_renames(&mut assets, &mut cover, &jpeg_outputs);
+        }
         let build = preparation.finish(&source, services.assets.clone(), assets, cover, &options).await.map_err(stream_error)?;
         cleanup.keys.push(build.fragments.key.clone());
         let StreamingBuild { book, images, config, fragments, ranges, body_start } = build;
         let mut image_assets = BTreeMap::new();
         for image in images {
             let mut snapshot = snapshots.get(&image.source).cloned().ok_or_else(|| stream_error(format!("image snapshot missing: {}", image.source)))?;
-            if let Some(transformed) = epub_lite::prepare_image(services.assets.clone(), &snapshot, &image.media_type, &config.ini, image.is_cover, image.rotate, cleanup.scratch.clone()).await.map_err(stream_error)? {
+            let input_media = original_media.get(&image.source).map(String::as_str).unwrap_or(&image.media_type);
+            let spec = epub_lite::PrepareImageSpec {
+                ini: &config.ini, cover: image.is_cover, rotate: image.rotate,
+                to_jpeg: jpeg_outputs.get(&image.source).copied().unwrap_or(false),
+            };
+            if let Some(transformed) = epub_lite::prepare_image(services.assets.clone(), &snapshot, input_media, spec, cleanup.scratch.clone()).await.map_err(stream_error)? {
                 cleanup.keys.push(transformed.key.clone());
                 snapshot = transformed;
             }

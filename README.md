@@ -1,15 +1,19 @@
 # narou_rs
 
-narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web UI ツールです。 
+narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web UI ツールです。
 外部から観測できる挙動、設定ファイル、YAML、出力形式について [narou.rb](https://github.com/whiteleaf7/narou) との互換性を重視しつつ、Rust で保守しやすく安全に実装しています。
 
-README では、導入方法、基本操作、主な注意点をまとめます。詳細なコマンド互換性や未完了項目は `COMMANDS.md` を参照してください。
+この README では、導入方法、基本操作、主な注意点をまとめます。
 
-## 変更履歴
+## ドキュメント案内
 
-各バージョンの主な変更点は [VERSION.md](VERSION.md) にまとめています。
+- **[便利機能・隠れ機能まとめ (FEATURES.md)](FEATURES.md)** — Windows タスクトレイ常駐 (`--hide-console`)、MCP / 外部公開 API、バーチャル小説、作者トラッキング、非表示管理、Web UI ショートカットなど、独自機能を用途別にまとめています。
+- **[変更履歴 (VERSION.md)](VERSION.md)** — 各バージョンの主な変更点。
+- **[コマンド仕様 (COMMANDS.md)](COMMANDS.md)** — すべてのコマンド・オプションの互換性仕様。
+- **[Web UI 仕様 (WEBUI.md)](WEBUI.md)** — Web UI の画面・API・設定項目の詳細。
 
 ## 謝辞
+
 このソフトウェアは [whiteleaf氏](https://github.com/whiteleaf7) が作成した [narou.rb](https://github.com/whiteleaf7/narou) 及び [ponpon.USA氏](https://github.com/ponponusa) の [フォーク版](https://github.com/ponponusa/narou-mod) をベースに作成されています。
 
 素晴らしいソフトウェアを開発していただいたお二方に感謝を。
@@ -21,7 +25,8 @@ README では、導入方法、基本操作、主な注意点をまとめます�
 - `.narou/` 配下の管理データと設定の読み書き
 - `webnovel/*.yaml` によるサイト定義ベースの取得
 - 端末向け出力、メール送信、差分確認、バックアップ
-- ブラウザから操作できる Web UI
+- ブラウザから操作できる Web UI（Windows のタスクトレイ常駐、ブックマークレット、ショートカット対応）
+- `narou_rs` 独自の拡張機能（バーチャル小説、作者トラッキング、非表示管理、ZIP 持ち出し/取り込み、外部公開 API / MCP 連携など → [FEATURES.md](FEATURES.md)）
 
 ## 対応サイト
 
@@ -37,6 +42,7 @@ README では、導入方法、基本操作、主な注意点をまとめます�
 + カクヨム https://kakuyomu.jp/
 + Pixiv https://www.pixiv.net/ （小説・小説シリーズ・イラスト/漫画・漫画シリーズ）
 + アルファポリス https://www.alphapolis.co.jp/ （公開小説・各話 URL・作者一覧）
++ ノベルアップ＋ https://novelup.plus/
 
 アルファポリスは作品トップの目次順・章構造を保ち、無料公開・レンタル済みの話を取得します。未レンタル話が混ざっていても作品全体を非公開扱いにせず、取得範囲を警告して閲覧可能な部分を保存します。各章の最初に閲覧できる話へ章名を付け、全話が閲覧不可の章は出力しません。作者一覧のページ送りにも対応します。電子書籍特典や CAPTCHA は本文として保存せずエラーにします。R18 作品にも既存の `over18` 設定を適用し、R18 表記だけでログイン必須とは判断しません。
 
@@ -178,7 +184,7 @@ narou_rs web
 | `freeze` | 更新対象からの除外、再開 |
 | `remove` | 小説情報または保存ファイルの削除 |
 | `setting` | 設定値の参照、変更、削除 |
-| `diff` | raw データや本文差分の確認 |
+| `diff` | raw データや本文差分の確認・履歴復元 |
 | `send` | 端末向け送信 |
 | `mail` | メール送信 |
 | `web` | Web UI の起動 |
@@ -193,6 +199,10 @@ narou_rs web
 | `trace` | panic 時のトレース表示 |
 | `help` | ヘルプ表示 |
 | `version` | バージョン情報表示 |
+| `author` | 作者ページの継続追跡 (Rust 拡張) |
+| `hidden` | 作品・タグ・作者・サイトの非表示管理 (Rust 拡張) |
+| `virtual` | 複数作品を 1 つにまとめるバーチャル小説 (Rust 拡張) |
+| `export` / `import` | ポータブル ZIP での作品持ち出し・取り込み (Rust 拡張) |
 | `login` | ログイン Cookie の取り込み・管理 (Rust 拡張) |
 | `illust` | 挿絵キャッシュのメンテナンス (Rust 拡張) |
 | `db` | SQLite 管理データの保守 (verify / export-yaml / vacuum。Rust 拡張) |
@@ -200,7 +210,7 @@ narou_rs web
 
 コマンドは narou.rb と同じ短縮規則（先頭 1〜2 文字）で呼べます。`w` / `we` は `web`、`s` / `se` は `setting` に解決されます。
 
-すべてのコマンド仕様、オプション、完了度は `COMMANDS.md` にまとめています。
+すべてのコマンド仕様は [COMMANDS.md](COMMANDS.md)、独自機能の活用例は [FEATURES.md](FEATURES.md) にまとめています。
 
 ## よく使う例
 
@@ -235,59 +245,46 @@ narou_rs convert .\input.txt --enc shift_jis
 ```powershell
 narou_rs web
 narou_rs web --port 8888 --no-browser
-narou_rs web --hide-console
+narou_rs web --hide-console               # Windows でコンソールを出さずにタスクトレイ常駐
 ```
+
+ブックマークレットやキーボードショートカット、タグ整理、常駐運用の詳細は [FEATURES.md](FEATURES.md) を参照してください。
+
+### 外部公開 API と MCP
+
+外部ツール（表生成・自動化・LLM など）からライブラリの読み取り専用データへアクセスできます。MCP は HTTP 版 (`POST /api/v1/mcp`) とローカル stdIO 版 (`narou_rs_mcp`、`narou_rs web` 不要) の両方に対応しています。
+
+```powershell
+# Bearer トークンを作成・確認（Web UI「環境設定 → 外部API」からも管理可能）
+narou_rs api create 表生成
+narou_rs api list
+
+# 一覧・目次・本文を取得（format=json / jsonl / xml が選べる）
+curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels?limit=20&format=jsonl"
+```
+
+MCP の設定例やエンドポイント一覧、ブラウザ連携用 `/api/read/v1` の詳細は [FEATURES.md](FEATURES.md) および [docs/external-api.md](https://www.google.com/search?q=docs/external-api.md) を参照してください。
 
 ### Web 公開時の上級者向け設定
 
-通常の `web` 利用は localhost 前提です。LAN やリバースプロキシ経由で公開する場合は、接続先と認証、許可ホストを確認してください。一部の詳細設定は CLI からのみ変更できます。
+通常の `web` 利用は localhost 前提です。LAN やリバースプロキシ経由で公開する場合は、接続先と認証、許可ホストを確認してください。
 
 ```powershell
 # LAN から直接アクセスさせたいとき（どちらでも可）
 narou_rs setting server-bind=0.0.0.0
 narou_rs setting server-bind=192.168.1.10
 
-# reverse proxy 経由の外側 Host / Origin を許可するとき
+# reverse proxy 経由の外側 Host / Origin や追加ホストを許可するとき
 narou_rs setting server-reverse-proxy.enable=true
+narou_rs setting server-add-accepted-hosts=narou.example.com,*.lan.example
 
-# Basic 認証ガードを明示的に外す場合のみ
+# Basic 認証ガードを明示的に外す場合のみ（既定は true）
 narou_rs setting server-basic-auth.require-for-external-bind=false
 ```
 
-- `server-bind` は Web サーバのバインドアドレスです。LAN に直接公開する場合は `0.0.0.0` か LAN 側の IP を指定してください。IP が頻繁に変わる環境では `127.0.0.1` のまま reverse proxy 経由での公開を推奨します。
-- `server-reverse-proxy.enable` は nginx などの前段 proxy が付ける外側の `Host` / `Origin` を受け入れるモードです。既定値は `false` で、reverse proxy 越しに公開するときだけ `true` にしてください。
-- `server-basic-auth.require-for-external-bind` は、`server-bind=0.0.0.0` など外部公開 bind のときに Basic 認証未設定での起動を拒否する narou_rs 独自ガードです。既定値は `true` です。
-- リバースプロキシや別ドメインから `Host` ヘッダでアクセスさせたいときは、`server-add-accepted-hosts`（カンマ区切り）に追加ホストを列挙してください。`*.example.com` 形式のワイルドカードも利用可能です（最低 2 ラベル: `*.example.com` は可、`*.com` は不可）。
-  ```powershell
-  narou_rs setting server-add-accepted-hosts=narou.example.com,*.lan.example
-  ```
-  unsafe なワイルドカードパターン（`*` 単独、`*.com`、末尾ワイルドなど）は警告ログを出して無視されます。
-- このうち Web UI 設定画面 (Global タブ) に出るのは `server-bind`、`server-basic-auth.*`、`server-ws-add-accepted-domains`、`server-add-accepted-hosts` などです。`server-reverse-proxy.enable` と `server-basic-auth.require-for-external-bind` は hidden のままなので、CLI からのみ変更してください。
-
-### 外部公開 API と MCP
-
-外部のツール (表の生成・自動化・LLM) からライブラリの読み取り専用データへアクセスできます。仕様の詳細は [`docs/external-api.md`](docs/external-api.md) を参照してください。
-
-```powershell
-# Bearer トークンを作る (表示された値を Authorization ヘッダに載せる)
-narou_rs api create 表生成
-
-# 保存済みトークンの確認・削除
-narou_rs api list
-narou_rs api delete <ID>
-```
-
-```powershell
-# 一覧を取得する (JSON / JSON Lines / XML が選べる)
-curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels?limit=20&format=jsonl"
-curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels/1/toc"
-curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels/1/sections/1"
-```
-
-- 認証には Bearer トークンを使用します (`Authorization: Bearer <token>` または `x-narou-api-token`)。トークンは設定ページの「外部API」タブからも作成・確認・削除できます。
-- `/api/v1` はブラウザの UI トークンや Basic 認証から独立しており、トークンのみで読み取り専用データにアクセス可能です。
-- MCP (Model Context Protocol) は同じ API の上で動作します。HTTP 経由では `POST /api/v1/mcp`、ローカル環境では `narou_rs_mcp` (stdIO) を使用します。
-- Cloudflare Workers 環境では Cloudflare Zero Trust の Service Token が優先されます (Access を設定していない場合は narou の Bearer トークンを使用)。
+- `server-reverse-proxy.enable` と `server-basic-auth.require-for-external-bind` は CLI からのみ変更できます。
+- `server-add-accepted-hosts` では `*.example.com` 形式のワイルドカードも利用可能です（最低 2 ラベル: `*.example.com` は可、`*.com` は不可）。
+- 自宅 Relay / VPS Relay / Cloudflare Workers / Zero Trust を用いた運用は [FEATURES.md](FEATURES.md) から各ガイドを参照してください。
 
 ### ログインが必要な小説
 

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::index_store::IndexStore;
 use super::inventory::{Inventory, InventoryScope};
@@ -20,7 +21,7 @@ pub struct Database {
     data: HashMap<i64, NovelRecord>,
     /// Last acknowledged persisted snapshot; save() publishes only local edits.
     #[cfg(feature = "native-runtime")]
-    persisted: HashMap<i64, NovelRecord>,
+    persisted: Arc<BTreeMap<i64, NovelRecord>>,
     index: IndexStore,
     inventory: Inventory,
     archive_root: PathBuf,
@@ -142,7 +143,7 @@ impl Database {
         let mut db = Self {
             data: HashMap::new(),
             #[cfg(feature = "native-runtime")]
-            persisted: HashMap::new(),
+            persisted: Arc::default(),
             index: IndexStore::load(&inventory)?,
             inventory,
             archive_root,
@@ -279,34 +280,21 @@ impl Database {
             let loaded = crate::native::sqlite::bulk::load_all_records(
                 &conn.lock(),
             )?;
-            self.data = loaded.into_iter().collect();
-            self.persisted = self.data.clone();
+            self.replace_record_snapshot(Arc::new(loaded));
             // 索引 (`by_toc_url` / `by_title`) はリレーショナル側の全件から作り直す。
             // `get_by_toc_url` / `find_by_title` は索引しか見ないため、SQLite モードで
             // 退避済みの `database_index.yaml` を引き継ぐと、既に登録済みの URL を
             // 再度ダウンロードしたときに重複レコードができる。
-            self.index.reconcile(&self.data);
             return Ok(());
         }
-        let raw = self
-            .inventory
-            .load_raw(DATABASE_NAME, InventoryScope::Local)?;
-        if !raw.is_empty() {
-            let loaded: BTreeMap<i64, NovelRecord> = serde_yaml::from_str(&raw)?;
-            self.data = loaded
-                .into_iter()
-                .map(|(id, mut record)| {
-                    record.id = id;
-                    (id, record)
-                })
-                .collect();
-        } else {
-            self.data.clear();
-        }
-        self.persisted = self.data.clone();
-        // SQLite モードは上で return するため、ここは YAML モードのみ。
-        self.index.reconcile(&self.data);
+        self.replace_record_snapshot(self.inventory.read_novel_records()?);
         Ok(())
+    }
+
+    fn replace_record_snapshot(&mut self, records: Arc<BTreeMap<i64, NovelRecord>>) {
+        self.data = records.iter().map(|(&id, record)| (id, record.clone())).collect();
+        self.persisted = records;
+        self.index.reconcile(&self.data);
     }
 
     pub fn save(&mut self) -> Result<()> {
@@ -379,6 +367,45 @@ impl Database {
         self.update_records_inner(false, None, Some(record_mutation::RecordMutation::VirtualFences(fences)), |records, _| {
             let (records, result) = update(records)?;
             Ok((records, crate::virtual_novel::VirtualNovelMembers::default(), result))
+        })
+    }
+
+    pub(crate) fn update_record_with_fence(
+        &mut self, fence: &crate::platform::WriteFence, id: crate::platform::NovelId,
+        update: impl FnOnce(&mut NovelRecord) -> Result<()>,
+    ) -> Result<bool> {
+        self.update_existing_record(record_mutation::RecordMutation::ExistingRow { fence, id }, id, update)
+    }
+
+    pub(crate) fn mark_update_checked_with_fence(
+        &mut self, fence: &crate::platform::WriteFence, id: crate::platform::NovelId,
+    ) -> Result<bool> {
+        let mutation = if self.using_sqlite() {
+            record_mutation::RecordMutation::ExistingRow { fence, id }
+        } else {
+            record_mutation::RecordMutation::UpdateChecked { fence, id }
+        };
+        self.update_existing_record(mutation, id, |record| {
+            if !record_mutation::record_in_prefix(record, &fence.prefix)? {
+                return Err(crate::error::NarouError::Platform("record origin outside captured fence".into()));
+            }
+            crate::application::novel_actions::mark_update_checked(record, chrono::Utc::now());
+            Ok(())
+        })
+    }
+
+    fn update_existing_record(
+        &mut self, mutation: record_mutation::RecordMutation<'_>, id: crate::platform::NovelId,
+        update: impl FnOnce(&mut NovelRecord) -> Result<()>,
+    ) -> Result<bool> {
+        self.update_records_inner(false, None, Some(mutation), |mut records, members| {
+            let found = if let Some(record) = records.get_mut(&id.0) {
+                update(record)?;
+                true
+            } else {
+                false
+            };
+            Ok((records, members, found))
         })
     }
 
@@ -591,12 +618,10 @@ impl Database {
                     // mutex alone does not exclude separate processes/connections.
                     let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                         .map_err(crate::native::sqlite::sqlite_error)?;
-                    let mut current = crate::native::sqlite::bulk::load_all_records(&tx)?;
-                    if compat && let Some(raw) = files.original(&yaml_path)? {
-                        current = if raw.trim().is_empty() { BTreeMap::new() }
-                            else { serde_yaml::from_str(raw)? };
-                    }
-                    for (&id, record) in &mut current { record.id = id; }
+                    let current = match if compat { files.original(&yaml_path)? } else { None } {
+                        Some(raw) => (*self.inventory.parse_novel_records(raw.into())?).clone(),
+                        None => crate::native::sqlite::bulk::load_all_records(&tx)?,
+                    };
                     *before_library.borrow_mut() = Some(crate::application::tag_sequence::library_tags(
                         current.iter().map(|(id, record)| (*id, record.tags.as_slice())),
                         |tag| !crate::virtual_novel::is_internal_tag(tag),
@@ -617,7 +642,13 @@ impl Database {
                     if let Some(marker) = transfer_marker {
                         crate::native::sqlite::content::invalidate_transfer_projection(&tx, marker.novel_id.0)?;
                     }
-                    crate::native::sqlite::bulk::replace_records_conn(&tx, &updated)?;
+                    if !compat && let Some(record_mutation::RecordMutation::ExistingRow { id, .. }) = mutation {
+                        if let Some(record) = updated.get(&id.0) {
+                            crate::native::sqlite::bulk::upsert_record_conn(&tx, record)?;
+                        }
+                    } else {
+                        crate::native::sqlite::bulk::replace_records_conn(&tx, &updated)?;
+                    }
                     record_claims.finish_sql(&tx)?;
                     // 連番表を作品と同じトランザクションで確定する。別の
                     // トランザクションにすると「作品を保存した順」と「連番を
@@ -725,9 +756,7 @@ impl Database {
                     operation()
                 }
             })?;
-            self.data = updated.into_iter().collect();
-            self.persisted = self.data.clone();
-            self.index.reconcile(&self.data);
+            self.replace_record_snapshot(Arc::new(updated));
             if compat {
                 self.index.flush(&self.inventory)?;
             }
@@ -740,15 +769,11 @@ impl Database {
         let yaml_path = self.inventory.inventory_path(DATABASE_NAME, InventoryScope::Local);
         // 連番表のロックを先に取り、作品の書き込みと同じ直列化境界の中で
         // 連番表も確定する (別に更新すると順序が作品とずれる)。
-        let result = crate::db::inventory::with_exclusive_file_lock(&sequence_path, || {
+        let (result, updated) = crate::db::inventory::with_exclusive_file_lock(&sequence_path, || {
             let operation = || crate::db::inventory::with_exclusive_file_lock(&yaml_path, || {
-                let (result, record_claims) = LockedFileUpdates::run(&self.inventory, transfer_marker, true, |files| {
+                let (result, record_claims, content, updated) = LockedFileUpdates::run(&self.inventory, transfer_marker, true, |files| {
                     let raw = files.original(&yaml_path)?.unwrap_or_default();
-                    let mut current: BTreeMap<i64, NovelRecord> =
-                        if raw.is_empty() { BTreeMap::new() } else { serde_yaml::from_str(raw)? };
-                    for (id, record) in current.iter_mut() {
-                        record.id = *id;
-                    }
+                    let current = (*self.inventory.parse_novel_records(raw.into())?).clone();
                     *before_library.borrow_mut() =
                         Some(crate::application::tag_sequence::library_tags(
                             current.iter().map(|(id, record)| (*id, record.tags.as_slice())),
@@ -757,14 +782,18 @@ impl Database {
                     let members = if let Some(path) = members_path.as_deref() {
                         parse_members(files.original(path)?)?
                     } else { Default::default() };
-                    let record_claims = record_mutation::prepare(
-                        self.inventory.root_dir(), None, &current, transfer_marker, mutation,
-                    )?;
+                    let record_claims = if record_mutation::can_stamp_checked_yaml(self.inventory.root_dir(), &current, mutation)? {
+                        None
+                    } else {
+                        Some(record_mutation::prepare(
+                            self.inventory.root_dir(), None, &current, transfer_marker, mutation,
+                        )?)
+                    };
                     let (mut updated, members, result) = update(current, members)?;
                     for (id, record) in updated.iter_mut() {
                         record.id = *id;
                     }
-                    record_claims.validate(&updated)?;
+                    if let Some(claims) = &record_claims { claims.validate(&updated)?; }
                     let written = tags_of_records(&updated);
                     let (content, changed) = crate::native::tag_sequence::advance_content(
                         files.original(&sequence_path)?.unwrap_or_default(),
@@ -775,7 +804,8 @@ impl Database {
                         files.write(path, &crate::db::inventory::serialize_yaml_content(&members)?)?;
                     }
                     crate::native::tag_sequence::notify_record_save_hook()?;
-                    files.write(&yaml_path, &crate::db::inventory::serialize_yaml_content(&updated)?)?;
+                    let content = crate::db::inventory::serialize_yaml_content(&updated)?;
+                    files.write(&yaml_path, &content)?;
                     id_reservations::retire_yaml(self, &updated)?;
                     files.publish_transfer()?;
                     if let Some(marker) = transfer_marker {
@@ -797,19 +827,19 @@ impl Database {
                         };
                         committed?;
                     }
-                    Ok((result, record_claims))
+                    Ok((result, record_claims, content, updated))
                 })?;
-                record_claims.finish_yaml(self.inventory.root_dir())?;
-                Ok(result)
+                if let Some(claims) = record_claims { claims.finish_yaml(self.inventory.root_dir())?; }
+                let updated = Arc::new(updated);
+                self.inventory.remember_novel_records(content, Arc::clone(&updated));
+                Ok((result, updated))
             });
             if let Some(path) = members_path.as_deref() {
                 crate::db::inventory::with_exclusive_file_lock(path, operation)
             } else { operation() }
         })?;
-        self.refresh()?;
-        if !self.using_sqlite() {
-            self.index.flush(&self.inventory)?;
-        }
+        self.replace_record_snapshot(updated);
+        self.index.flush(&self.inventory)?;
         Ok(result)
     }
 
@@ -1273,13 +1303,24 @@ mod tests {
 
         db.insert(sample_record(1, Some(10), &["old"]));
         db.save().unwrap();
-        std::fs::write(
-            narou_dir.join("database.yaml"),
-            std::fs::read_to_string(narou_dir.join("database.yaml"))
-                .unwrap()
-                .replace("- old", "- edited"),
-        )
-        .unwrap();
+        let path = narou_dir.join("database.yaml");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let edited = raw.replace("- old", "- new");
+        assert_ne!(raw, edited);
+        assert_eq!(raw.len(), edited.len());
+        std::fs::write(&path, edited).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(mtime).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        db.refresh().unwrap();
+        assert_eq!(db.get(1).unwrap().tags, vec!["new"]);
+
+        // A later direct write with the same timestamp must also become the
+        // base for the locked mutation, not only for independent readers.
+        std::fs::write(&path, raw.replace("- old", "- ext")).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(mtime).unwrap();
 
         db.update_records(|mut records| {
             let record = records.get_mut(&1).unwrap();
@@ -1289,7 +1330,7 @@ mod tests {
         .unwrap();
 
         let record = db.get(1).unwrap();
-        assert_eq!(record.tags, vec!["edited"]);
+        assert_eq!(record.tags, vec!["ext"]);
         assert_eq!(record.length, Some(20));
     }
 
@@ -1852,6 +1893,44 @@ mod tests {
             }
             assert_eq!(Database::with_root(root).unwrap().get(1).unwrap().title, "title 1");
         }
+    }
+
+    #[test]
+    fn yaml_update_stamp_respects_a_bound_folder_owner() {
+        use crate::platform::{NovelAccessFence, NovelId, NovelObjectKeys, ObjectPrefix};
+        let _global = crate::test_support::global_state_guard();
+        let root = tempfile::tempdir().unwrap();
+        let mut db = Database::with_root(root.path().to_path_buf()).unwrap();
+        let mut record = sample_record(1, None, &["modified", "user tag"]);
+        record.end = true;
+        let original_url = record.toc_url.clone();
+        let prefix = ObjectPrefix::from(NovelObjectKeys::new(&record.sitename, &record.file_title, false).unwrap().prefix().clone());
+        db.update_records(|mut rows| {
+            rows.insert(record.id, record);
+            Ok((rows, ()))
+        }).unwrap();
+        let store = crate::native::object_store::NativeStore::for_narou_root(root.path()).unwrap();
+        let fence = futures::executor::block_on(store.capture_writer(&prefix)).unwrap();
+        store.with_open_write(&fence, || db.with_library_metadata_snapshot(|inventory, primary| {
+            crate::native::transfer::with_control_metadata_snapshot(inventory.root_dir(), primary, |connection| {
+                crate::native::object_store::bind_namespace_origin(root.path(), connection, &prefix, &original_url)
+            })
+        })).unwrap();
+
+        assert!(store.with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1))).unwrap());
+        let mut current = std::collections::BTreeMap::from([(1, db.get(1).unwrap().clone())]);
+        assert_eq!(current[&1].tags, ["user tag", "end"]);
+        assert!(current[&1].last_check_date.is_some());
+
+        // An external YAML writer has reused the ID and folder. The gate
+        // still belongs to the earlier work even though the epoch is open.
+        current.get_mut(&1).unwrap().toc_url = "https://example.com/replacement/".into();
+        let path = root.path().join(".narou/database.yaml");
+        let replacement = serde_yaml::to_string(&current).unwrap();
+        std::fs::write(&path, &replacement).unwrap();
+        let error = store.with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1))).unwrap_err();
+        assert!(error.to_string().contains("identity_conflict"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), replacement);
     }
 
     fn virtual_identity_fixture(root: &std::path::Path, mode: u8, id: i64) -> (

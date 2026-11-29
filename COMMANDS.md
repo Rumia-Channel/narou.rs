@@ -177,7 +177,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - ノベルアップ＋ (`webnovel/novelup.plus.yaml`, version 1.4) は作品・各話 URL と作者プロフィール／作品一覧 URL に対応する。章・目次のページ送り・本文の改行・作品情報・作者一覧のリンク抽出とページ送りは YAML / preprocess DSL で処理する。初期の最低取得間隔は 20 秒で、ブラウザ確認や CAPTCHA の回避を保証する値ではない。公開短編の取得・再更新・EPUB 出力と作者一覧は実サイト確認済み。Native の `NAROU_RS_BROWSER_TOKEN=1` とブラウザに合わせた UA で、連載 `759726165` の 67 話取得・再更新（更新なし）・Kobo EPUB 出力を確認した。途中の確認要求では正規 SDK のトークンを 1 回取り直して継続し、出力の全話目次・先頭／末尾の本文・ZIP/ XML も確認した。CAPTCHA やサイト側の別ルールまで通過を保証するものではない。
 - 作者 DSL の実サイト確認では、作者 `813181327` の 13 作品の URL を列挙し（新規 12・既知 1）、dry-run で作品が増えないことを確認した。ユーザー定義の DSL で `903067203` だけを選ぶと、作者 URL の通常 download からその 1 作品・1 話と空でない本文要素が保存された。全 13 作品の本文一括取得を実施したという意味ではない。
 - 認証による部分一覧の補完に失敗しても、先に取得できた一覧とその資格情報を維持する。任意のログイン候補の 404・後続目次のログイン壁・通信エラーを理由に既存作品を削除・非公開扱いへ変えない。利用可能な一覧を一度も得られない場合の従来のエラー処理は維持する
-- 新規取得したセクションは解析済みの本文・前書き・後書きに加え、既定では raw HTML も `illust_grep_pattern` の検索対象にしてサイト固有マークアップ内の挿絵を先取り保存する。取得ページが空の本文枠と UI 画像だけの場合は、サイト定義の `illust_from_raw: false` で解析済み本文・前後書きだけに限定できる（アルファポリスで使用）。未更新セクションは従来どおり保存済み section のみを検索する
+- 新規取得したセクションは解析済みの本文・前書き・後書きに加え、既定では raw HTML も `illust_grep_pattern` の検索対象にする。同梱定義ではハーメルンがこの経路を使い、専用の「挿絵表示」リンクだけを取得する。ほかの同梱サイトは `illust_from_raw: false` で本文・前書き・後書きだけを対象にし、サイト共通のロゴ・広告・コメント欄の画像を除外する。Pixiv は DSL が組み立てた小説の本文・漫画のページ画像・うごイラなどを同じ本文側の経路で処理する。既存の画像ファイルは自動削除しない (issue #62)。未更新セクションは従来どおり保存済み section のみを検索する。
 - サイト定義に `illust_grep_pattern` が無いサイト (なろう / R18なろう / カクヨム / Arcadia) は narou.rb `HTML#initialize` の既定 `<img>` パターン (`downloader::DEFAULT_ILLUST_GREP_PATTERN`) で挿絵を先取り保存する。既定パターンでは URL でない注記 (相対パス) は対象外にし、挿絵 URL の protocol-relative (`//host/...`) は本文のスキームで解決し、mitemin は取得用 URL (`viewimagebig` → `viewimage`) へ寄せる。挿絵が 1 枚も無い小説には空の `.illustration_cache.yaml` を作らない (2026-10-08 修正)
 - 索引 (`.illustration_cache.yaml`) が知っている挿絵でも、`<prefix>/挿絵` の一覧に実体が無ければ取り直す (自己修復)。索引が空でないときだけ 1 小説 1 回一覧するので、通常の更新に余分な往復は付かない (2026-10-08 修正)
 - 保存に成功した挿絵は、その取得処理が保持する実体一覧にも直ちに反映する。同じ画像が抽出本文と取得直後の HTML に重複して現れても取り直さず、保存に失敗した画像を「実体あり」とは扱わない。Native / Worker の共通処理で、欠落画像の自己修復は維持する
@@ -190,11 +190,13 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - Pixiv の挿絵 (`[pixivimage:]` / `[uploadedimage:]`) は DSL の `fetch_json` で画像 URL を解決し (`[uploadedimage:]` は同じ応答から解決)、`illust_grep_pattern` が `挿絵/` へローカライズする。解決できなかった参照は `<!--...-->` の目印だけ残す
 - Pixiv のアニメーション挿絵（うごイラ）はフレーム ZIP として取得され、`illustration-animation` feature（native と Worker の両方で有効）で APNG に組み立てて `挿絵/` へ保存する。`zip` は wasm でも動くよう純 Rust の deflate バックエンドに絞ってある
 - Pixiv の小説・漫画シリーズは、目次の `isMasked` / `viewableType`、明示的な閲覧制限応答、作品単位の 404 を YAML / DSL で判定し、保存ログインでも読めない話を除いて閲覧可能分を取得する。漫画の `page.total` とシリーズ総数の差も部分一覧とし、中間の話だけが落ちる場合もログインを試す。小説のページ送りは可視サムネイル数ではなく `seriesContents` の話順を使い、隠れた 30 話目の後にある 31 話目も辿る。HTTP 403 はマイピク・非公開とは決めつけず取得エラーとして扱い、公開うごイラの `original: null` だけでも除外しない。
-- アルファポリス (`webnovel/www.alphapolis.co.jp.yaml`, version 1.4) は小説トップ・各話 URL を作品トップへ正規化し、埋め込み JSON の配列順で無料公開・レンタル済みの話を取得する。未レンタル話は部分一覧として検出し、保存 Cookie で閲覧可能な話が増えれば採用、制限が残れば取得範囲を警告する。章名は最初に閲覧できる話へ付け、全話が閲覧不可の章は出力しない。題名、作者、あらすじ、タグ、更新日時、文字数、完結状態を抽出し、本文はセッション Cookie と CSRF 付きフォーム POST で取得する。R18 は `over18` の同意に従い、電子書籍特典や CAPTCHA は本文として保存しない。サイト固有の処理はすべて YAML / DSL に置く
-- カクヨムネクスト (`webnovel/kakuyomu.jp.yaml`, version 2.6) は目次の `EmptyEpisode` を `login_partial_pattern` で検出し、保存済みログインを順に試す。制限が残れば取得範囲を警告して無料分だけを取得し、後から閲覧権のある Cookie を保存して更新すると残りも取得できる。採用したセッションは本文取得と次回更新でも使い、通常の公開作品には Cookie を送らない。本文 URL が作品トップ等へ戻され、本文枠が無い場合も DSL で失敗させ、空本文をキャッシュ・保存しない。サイト固有の判定は YAML / DSL に置く
+- アルファポリス (`webnovel/www.alphapolis.co.jp.yaml`, version 1.5) は小説トップ・各話 URL を作品トップへ正規化し、埋め込み JSON の配列順で無料公開・レンタル済みの話を取得する。未レンタル話は部分一覧として検出し、保存 Cookie で閲覧可能な話が増えれば採用、制限が残れば取得範囲を警告する。章名は最初に閲覧できる話へ付け、全話が閲覧不可の章は出力しない。本文はセッション Cookie と CSRF 付きフォーム POST で取得する。Native の確認トークン更新は、通常のブラウザ遷移でサイト自身が発行した Cookie を使う方式に対応する（既定オフ、発行されなければ取得は再開しない）。R18 は `over18` の同意に従い、電子書籍特典や CAPTCHA は本文として保存しない。サイト固有の処理はすべて YAML / DSL に置く。
+- カクヨムネクスト (`webnovel/kakuyomu.jp.yaml`, version 2.7) は目次の `EmptyEpisode` を `login_partial_pattern` で検出し、保存済みログインを順に試す。制限が残れば取得範囲を警告して無料分だけを取得し、後から閲覧権のある Cookie を保存して更新すると残りも取得できる。採用したセッションは本文取得と次回更新でも使い、通常の公開作品には Cookie を送らない。本文 URL が作品トップ等へ戻され、本文枠が無い場合も DSL で失敗させ、空本文をキャッシュ・保存しない。サイト固有の判定は YAML / DSL に置く
+- 暁 (`webnovel/www.akatsuki-novels.com.yaml`, version 2.7) はリニューアル後の新基盤に対応する。目次は大見出し (`font-bold`) と小見出し (`font-medium`) を別キャプチャで取り、「全N話・完結」行から `nt`/`ga` を取る。`/stories/index`・`/novels/view/N` の両 URL を受理する。本文は CSS の `whitespace-pre-line` で生改行が段落を表すため、`preprocess:` DSL で `<br>` へ変換してから拾う (生改行のまま拾うと段落が 1 行に潰れる)。作者追跡は `/users/aknXXXX` の「投稿作品」リンク (`font-semibold` クラスで区別) だけを拾い、お気に入り作品を取り込まない。R-18 作品は全ページが `/novels/adult_check` へリダイレクトする年齢ゲートで、保存ログイン (`akatsuki_adult_allowed`) を作品 URL へ送って抜ける。旧 `CakeCookie[ALLOWED_ADULT_NOVEL]` は新基盤で無効なため定義から外した
 - 部分一覧に保存済みの話が欠ける場合は、既定では話の削除やダイジェスト化とは判定せず `Canceled` で更新を見送り、目次・本文を保持する（force 時も同じ）。サイト定義の `preserve_missing_sections: true`（Pixiv・カクヨムで有効）は、話番号と URL の同一性を確認できる保存済み本文を保持しながら、閲覧できる話を更新・追加する。対応が曖昧な場合は従来どおり見送る。閲覧できる話が 0 件なら部分一覧の目印の有無によらず保存ログインを試し、それでも 0 件なら登録・本文更新・自動変換をせず、既存データと未使用 ID を保持する。
 - サイト定義の `min_interval:` でサイトごとの最低リクエスト間隔 (秒) の下限を宣言でき、該当サイトのレートリミットスコープにだけ適用される
 - HTTP の待機は Native / Worker とも、本文の受信完了または通信失敗から次の取得開始まで確保する。`download.interval`・`min_interval`・`download.wait-steps` の長待機に通信時間を含めず、リダイレクト・通信手段の切替にも適用する。Worker は完了時刻を Durable Object に保存し、ジョブ再開・別作品の取得でも待機状態を引き継ぐ。作品間の `update.interval` は従来の開始基準を維持する。
+- 挿絵の取得が 403 / 404 や通信障害などで失敗した場合は警告を出し、その作品の取得実行中は同じサイトヘッダ・ログイン設定で同じ URL を再取得しない（最大 1,024 件を記憶）。本文や別の画像の取得は継続する。失敗は保存せず、次回の取得実行（Worker の継続起動を含む）でその URL を再度処理する際は再試行する (issue #61)。
 - 全作品を `小説` / `漫画` のいずれかに分類し、通常タグとは別の `attribute_tag` に保存する。サイト定義の `work_type_rules:` に `field`・正規表現 `match`・`type: novel|manga` を指定し、最初に一致した規則を採用する。定義なし・未一致は小説。判定対象は `ncode` / `title` / `author` / `url` (取得用 `toc_url`) / `novel_type` (連載 `1`・短編 `2`) / `episode_count` / `source` (前処理済み最初の目次ページ) から明示する。Pixiv だけは ncode が `a` / `c` なら漫画に分類する（`a` にはイラストとうごイラも含む）。サイト固有の分類処理は `preprocess:` DSL で記述できる。
 
   ```yaml
@@ -296,8 +298,13 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - `--all` は Ruby版に存在しないRust独自オプションだったため削除
 - ログイン Cookie のフォールバックは `download` と共通の downloader 経路を通るため、保存済みの `login` 資格情報によるログイン壁/部分一覧の再取得は update でも動く
 - Worker の手動取得・手動更新・自動更新・中断後の再開は同じ Downloader / CookieStore / FetchPolicy を使う。公開作品には不要な Cookie を送らず、ログイン壁・部分一覧で保存ログインを試し、成功セッションを再利用する。年齢同意 `over18` と `download.interval` / `download.wait-steps` / サイトの `min_interval` も共通に適用し、自動更新だけで同意を許可したり間隔を短縮したりしない。`update.interval` は更新対象の作品開始間隔として追加適用する
+- Worker はジョブ失敗時と滞留回収時に、保存済みの再試行設定を D1 primary から読み直す。設定を 0 回に変えた直後の失敗も再キューせず、失敗を記録して終端化する。
 - 失敗した小説は downloader 側が「小説が削除されているか非公開な可能性があります」を出し、コマンド側は行を出さない (Ruby版と同じ)。この行がログに残るので、`n 件のエラーが発生しました` の内訳をログから追える (2026-10 修正、issue #36)
 - YAML 管理時の `update` 終了処理では、保持済みの `database.yaml` ロックを再取得せずに保存する。再入ロックによって更新が停止する不具合を修正した。
+- Native の一括更新は、並べ替えとサイト系列の判定をまとめて取得した作品情報で行う。YAML 管理では `database.yaml` のバイト列が同じ間だけプロセス内で解析済みスナップショットを再利用する。mtime が同じでも別の操作や narou.rb による書き換えは取り込み、ロックの順序・`last_check_date` の保存・Workers のメモリ制限は変更しない (issue #58)。
+- Native の既存ファイル確認は、ローカル作品のオブジェクト一覧をページごとに走査し直さず、一巡で集める。SQLite で未取り込みの実ファイルも引き続き対象とする (issue #58)。
+- Native の1作品の更新確認では、通常の SQLite 管理は対象行だけを書き込む。YAML 管理は Ruby 互換の全件保存を維持し、正常に保存した自分のスナップショットを解析し直さない。
+- Native の YAML 管理では、通常作品の最終確認日時と管理タグ (`modified` / `end`) の保存に全作品フォルダの再照合を行わない。対象作品の排他・世代・保存先の照合と YAML の原子的な保存は維持する (issue #58)。
 
 **サイト定義による自動更新対象の制御 (Rust 拡張)**:
 
@@ -358,7 +365,7 @@ SQLite 管理データベースの保守。**0.4.0 既定は YAML 管理のま�
 | `add <URL>` | 作者ページを登録。`author_url` に一致するサイト定義が必要 |
 | `list` | 登録済みの作者（サイト / ページ URL） |
 | `remove <URL\|番号>` | `list` の 1 始まりの番号か URL で追跡解除。0 は拒否し、取得済み作品は削除しない |
-| `check [--dry-run]` | 全作者を確認して未管理の作品を取得する。`--dry-run` は追加予定の URL だけを表示し、取得しない |
+| `check [--dry-run]` | 全作者を確認して未管理の作品を取得する。`--dry-run` は追加予定の URL だけを表示し、取得しない。一覧取得に失敗した作者がいる場合は件数を表示して終了コード 1。暁の作者ページは `/users/<id>?page=N` のページ送りを `author_next_pattern` で辿る (相対「次へ」リンクはサイトのルートへ解決する) |
 
 **保存形式**: 小説とは別の inventory `author`（Native は SQLite `app_state` / `.narou/author.yaml`、Workers は D1 の `app_state(scope='inv', key='author')`）に、**作者ページ URL（ユニーク）→ サイト名** だけを持つ。名前や日時などの帳簿は持たない。登録・解除は Native の Inventory 原子更新、Workers の全スナップショット CAS で保存し、別の登録操作を上書きしない。
 
@@ -454,9 +461,10 @@ Cookie の直接登録 (`set`/`add`) は廃止した。登録経路は `narou_rs
 
 **取得用 bin**: `narou_rs_login` は小説・作者・トップページの URL、サイト名、親ドメインも受理し、通常は YAML の `login_url` を開く。`login_wall_error: login` のサイトに作品・作者 URL を渡した場合は、そのページを開いてブラウザ確認を行えるようにする。アルファポリスは `narou_rs_login alphapolis.co.jp --name 本垢` で取得できる。対象作品の保存後確認は共通の取得・YAML 前処理と設定済み `user-agent` を使い、HTTP エラーやログイン壁を成功表示しない。Cookie の保存だけで WAF 通過や閲覧権限を保証するものではない。
 
-`narou_rs_login <作品または作者URL> --browser-token` は、サイト定義の `browser_token` (`script_url` / `function` / `cookie_name`) を使って、隔離ブラウザ内でサイトの正規 SDK を読み込み、確認トークンを準備してから保存する。トークンを復号・偽造せず、SDK 名や Cookie 名は Rust に固定しない。設定が無いサイトでは明示的に失敗する。`--port` 未指定の場合、このモードに限り空き非 0 ポートを使う。確認・ログインが済んだら Enter で保存し、その後に実際の取得で有効性を確認する。CAPTCHA が表示された場合は手動操作が必要で、トークンの発行だけで取得成功や有効期間を保証しない。
+`narou_rs_login <作品または作者URL> --browser-token` はサイト定義の `browser_token` に従う。`script_url` / `function` を指定したサイト（ノベルアップ＋）では隔離ブラウザ内で正規 SDK を使う。`wait_for_page: true` のサイト（アルファポリス）では SDK を注入せず、対象ページの通常のブラウザ確認を使う。両方式で `cookie_name` が必要で、SDK 設定と `wait_for_page` は併用できない。SDK 方式だけ、`--port` 未指定時は空き非 0 ポートを使う。確認・ログイン後に Enter で保存し、実際の取得で有効性を確認する。CAPTCHA は手動操作が必要。
 
-Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、既知のブラウザ確認で止まった時だけ同梱 `narou_rs_login` を呼び、正規 SDK のトークンを取り直して同じ取得を再試行する（既定は無効、Chromium 系ブラウザが必要）。常駐ブラウザにはせず、目次取得では 1 回、本文は各話、作者一覧はページ・ログイン ID の組み合わせにつき 1 回までに制限する。匿名取得から更新する場合も保存済みトークンの対象 ID を先に決め、発行失敗後の同じ ID へのフォールバックで予算を復活させない。別アカウントは自身の ID で更新できる。作者一覧の途中で更新しても取得済みの前ページへは戻らず、保存済みアカウントの Cookie・ログイン ID・名前・順序を維持する。確認が完了しなければ従来の認証エラーで止まり、CAPTCHA の自動解読や通過保証は行わない。Worker ではブラウザを起動しない。
+Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検出したブラウザ確認やログイン壁で同梱 `narou_rs_login` を呼ぶ（既定オフ、Chromium 系ブラウザが必要）。アルファポリスのページ方式は、ブラウザ接続後に発行を最大15秒待ち、対象 URL に適用される指定 Cookie が得られた場合だけ再試行する。常駐ブラウザにはせず、目次は1回、本文は各話、作者一覧はページ・ログイン ID の組み合わせにつき1回まで。保存済みアカウントの Cookie・ログイン ID・名前・順序を維持する。確認が完了しなければ従来の認証エラーで止まり、CAPTCHA の自動解読や通過保証は行わない。Worker ではブラウザを起動しない。
+一時ブラウザプロファイルは取得後に削除する。Windows などでブラウザ終了後もファイルがロックされて削除できない場合は警告し、有効なトークンの保存・再試行は続ける。取得自体に失敗した場合は元のエラーを返す。
 
 カクヨムは `narou_rs_login kakuyomu.jp --name NEXT`、または対象作品 URL の指定で `/auth/login` を開く。NEXT の有料部分にはアカウントの閲覧権も必要で、ログイン済みというだけで取得可能とは判定しない。未ログイン・権利なしでは警告付きで無料分を取得し、保存済みの話を欠く部分一覧では更新を見送って既存データを保持する。
 
@@ -533,6 +541,8 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - 作品レコードを Native／Worker 共通の変換入口へ渡し、完結タグ・掲載日・サイト名を使う題名展開をオンデマンド変換でも反映する。
 - `sqlite.mirror-files=false` の変換用取り出しは全ページを走査するが、目次・本文・設定・挿絵索引・表紙だけを対象にする。4,096 件を超えても取りこぼさず、生成物・履歴を一時ファイルとして所有しない。既存の実ファイルは変更しない。
 - Native CLI は、元の操作の読み書きガードを保持した専用 private snapshot で `setting.ini` / `replace.txt`・本文・挿絵を読み、生成物の公開だけを元のガードへ戻す。読み出しのために canonical のミラーを復元・削除せず、実効 ObjectStore の保存値を使う。同期 I/O は既存 Tokio 文脈でも二重 runtime にしない（別ブランチで統合検証中）。
+- Native の変換入力は、ローカル保存先の一覧を1回の走査で取得する。リースと内容世代の照合は残し、リモート挿絵は従来どおりページ単位で取得する (issue #58)。
+- SQLite 変換履歴は、話番号・見出し・本文のハッシュが一致すれば、本文の整合性を照合して空の差分を保存する。変換ごとの履歴行と既存の復元機能は維持する。
 - 変換の private snapshot（`.narou-snapshot-*`）と private capability store は、ライブラリ本体の `.narou/db.sqlite` を gate authority として参照しない。共有 SQLite 接続が他スレッドでロック中でも変換は `conflicting live SQL authority` で失敗しない（issue #50）。
 - Native のファイル変換は、個別 INI・ローカル設定・ライブラリ探索の I/O エラーを既定値として握り潰さず、呼び出し元へ返す。純粋なテキスト描画と Native I/O の構築を分離する（別ブランチで統合検証中）。
 - 個別 `setting.ini` は Native CLI / Web の変換子プロセスでも実効 ObjectStore から読み、SQLite 移行前の実ファイルが残っていても正準保存値を優先する。`novel_title` / `novel_author` を含む再編集・設定解除を反映し、読み出しのために既存ファイルを上書き・削除しない。YAML 管理とライブラリ外の読み出しは従来どおり（issue #37）。
@@ -573,6 +583,7 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - AozoraEpub3-JDK21 (1.6.x) は出力ファイルが `-dst` の **実パス** 配下かを検査するため、`-dst` が junction / シンボリックリンク / 8.3 短縮名 を含む形だと、実際には同じ場所でも `java.io.IOException: 出力パスが許可されたディレクトリ外です` で失敗する (検査は出力ファイルが未生成の時点で字句的に正規化したパスと比較されるため)。narou は `-dst` と入力パスを実パスへ解決してから渡す (一時ワークスペース使用時・通常出力時とも)。一時ワークスペースが `%TEMP%` 配下にある場合も同じ理由で失敗していた
 - `lite` feature 有効時は、外部 AozoraEpub3 が見つからない場合に組み込み `epub_lite` エンジンへフォールバックする (設定 `convert.epub-engine` = `auto`/`lite`/`external` で選ぶ。設定ページの「一般」タブからも切替可。1 回だけなら環境変数 `NAROU_RS_EPUB_ENGINE=lite`/`=external` で上書き)（外部ツール (jar / `AozoraEpub3_Lite.exe`) が見つかればそちらを優先する。narou.rb と同じ挙動）。`device=epub` / `kobo` / `reader` / `ibooks` / `mobi` の中間 EPUB 生成を外部ツールなしで行える。**Java 版と同じ資産と組み立て**: `aozoraepub3dir` があれば `chuki_*.txt` (narou カスタム注記込み)・`gaiji/*.ttf`・`AozoraEpub3.ini` を読み、無ければ同梱の `preset/AozoraEpub3.ini.default` と `preset/custom_chuki_tag.txt.default` で同じフラグを再現する（利用者が `preset/AozoraEpub3.ini` / `preset/custom_chuki_tag.txt` を作っている場合はそちらが優先される。利用者設定は配布物に含まれないためセルフアップデートで消えない）（外字フォントだけは同梱できないので入らない）。Lite の公開パイプライン (`collect_assets` / `decorate_image_tags` / `reflow_image_sections` / `build_title_page_markup` / `append_gaiji_assets` / `build_metadata`) を CLI と同じ順で使う。挿絵は書き出し時に 1 枚ずつ読み、Java と同じ前処理 (余白除去・リサイズ・回転) をかける。実データ検証: 検証用ライブラリの n0421du (401セクション) で Java 版 `AozoraEpub3.jar` の出力と **422/423 ファイルがバイト完全一致**（`aozoraepub3dir` 未設定でも **419/423**）、挿絵入りでも **425/426 がバイト完全一致**。残差は `dcterms:modified` のみ (Java はローカル時刻に `Z`、Lite は UTC) 濁点フォント (`vertical_font_with_dakuten.css` + `DMincho.ttf`) は外部ツールと同じ内容を組み込みエンジンにも渡す。設定 `convert.epub-font` = `auto`(濁点注記のある小説だけ)/`always`(本文全体を DMincho、`U+3000` を描けない Reader 向け) で選ぶ。組み込みエンジンは narou カスタム CSS (`denshokyo_font.css` = 電書協レイアウトの `font.css` 相当) を **常に** EPUB へ同梱する。これが無いと `.half_em_space` (二分アキ)・行高・前書き/後書きの装飾が効かず、`enable_half_indent_bracket` を有効にしても見た目が変わらない (2026-10 修正、issue #42)。
 - 挿絵の自動回転は `convert.rotate-image` (`auto`/`0`/`1`/`2`) で制御する。`auto` (既定) は AozoraEpub3.ini の `RotateImage` に従い、`0` は回転しない、`1`/`2` は横長挿絵を +90°/−90°。組み込みエンジン・外部 `AozoraEpub3_Lite.exe` (`-i` で差し替えた一時 INI を渡す。インストール先の INI は書き換えない)・Worker の `download.epub` に効く。Java 版 `AozoraEpub3.jar` は INI パス指定を持たず、インストール先 INI を書き換える方針ではないため本設定は効かない (jar で同じ挙動にするには AozoraEpub3.ini 側を変更する)
+- 挿絵の圧縮は `convert.image-compress` (`true`/`false`、既定 false) で制御する。有効時は透過の無い PNG / BMP / WebP を JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。`convert.image-jpeg-quality` (1〜100、既定 80)、`convert.image-max-width` / `convert.image-max-height` (ピクセル、0 で制限なし) が連動する。組み込みエンジン・外部 `AozoraEpub3_Lite.exe`・Worker の `download.epub` に効き、Java 版 `AozoraEpub3.jar` には効かない。無効時の EPUB 出力は従来とバイト一致する
 - Worker のストリーミング EPUB も共通設定から横書き・挿絵の有無・濁点フォント・行高を反映し、CSS / フォント資産を実際に埋め込む。本文・XHTML・画像は immutable stage から順に供給し、完成 EPUB・全話本文・全画像を保持しない。表紙画像も処理結果を stage に固定して書き出しで再利用する。変換 API の端末指定は EPUB のみ受理し、非対応端末と個別 `enable_inspect` は明示的に拒否する。
 - 表紙候補は作品ルートの `cover.jpg` → `cover.png` → `cover.jpeg` の順で探す。Worker は明示的な表紙だけを選び、本文の先頭の挿絵を表紙へ昇格させない。バーチャル小説も自身の表紙を使い、先頭メンバーの挿絵を本文から取り除かない。保存済みの元データは変更せず、EPUB を再ダウンロードすると反映する。
 

@@ -33,12 +33,13 @@ use crate::illustration_refs::collect;
 
 #[path = "epub_lite_stream.rs"]
 mod streaming;
-pub use streaming::{ImageScratch, StreamingBuild, StreamingPreparation, image_metadata, prepare_image};
+pub use streaming::{ImageScratch, PrepareImageSpec, StreamingBuild, StreamingPreparation, apply_jpeg_renames, compress_probe, image_metadata, prepare_image};
 
 /// ライブラリ利用側 (Worker など) が入力源を実装するために使う。
 pub use aozora_epub3_lite::{FileSource, InputError};
 /// 1 エントリずつ書き出すための Lite の型 (Worker のストリーミング応答で使う)。
 pub use aozora_epub3_lite::{EpubEntryInfo, EpubStreamWriter};
+pub use crate::converter::image_compress::{ImageCompressOptions, image_compress_ini_pairs, image_compress_options_from};
 /// 画像を 1 枚ずつ非同期に調べるための上流の計画・寸法型。
 pub use aozora_epub3_lite::pipeline::{
     AssetMetadataRequest, AssetPlan, CollectedAsset, ImageDimensions, image_dimensions,
@@ -183,7 +184,7 @@ fn config_for_preset_dir(dir: &Path) -> AozoraConfig {
     config
 }
 
-/// INI 1 項目だけ差し替えた `IniSettings` を返す。`RotateImage` は回転角の
+/// INI の任意キーだけ差し替えた `IniSettings` を返す。`RotateImage` は回転角の
 /// 決定時 (`pipeline::image_rotation` / `rotate_for_image`) に都度読まれる
 /// ので、`AozoraConfig::from_ini` の派生フィールドには影響しない。
 ///
@@ -192,15 +193,16 @@ fn config_for_preset_dir(dir: &Path) -> AozoraConfig {
 /// キーとして返し、`parse` はそのキーをそのまま保持するので往復で一致する。
 /// (考えられる限りのエッジケース: デコード済み値がリテラルな `\uXXXX` を含む
 /// と再パース時に 1 回展開される。実際の AozoraEpub3.ini には無い。)
-fn ini_with_rotate_image(ini: &IniSettings, value: &str) -> IniSettings {
+fn ini_with_overrides(ini: &IniSettings, overrides: &[(&str, String)]) -> IniSettings {
     let mut text = String::new();
-    let mut replaced = false;
+    let mut seen: Vec<bool> = vec![false; overrides.len()];
     for (key, item) in ini.iter() {
-        if key == "RotateImage" {
-            text.push_str("RotateImage=");
-            text.push_str(value);
+        if let Some(index) = overrides.iter().position(|(name, _)| *name == key) {
+            text.push_str(overrides[index].0);
+            text.push('=');
+            text.push_str(&overrides[index].1);
             text.push('\n');
-            replaced = true;
+            seen[index] = true;
         } else {
             text.push_str(key);
             text.push('=');
@@ -208,10 +210,13 @@ fn ini_with_rotate_image(ini: &IniSettings, value: &str) -> IniSettings {
             text.push('\n');
         }
     }
-    if !replaced {
-        text.push_str("RotateImage=");
-        text.push_str(value);
-        text.push('\n');
+    for (index, (name, value)) in overrides.iter().enumerate() {
+        if !seen[index] {
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        }
     }
     IniSettings::parse(&text).unwrap_or_else(|_| ini.clone())
 }
@@ -220,7 +225,15 @@ fn ini_with_rotate_image(ini: &IniSettings, value: &str) -> IniSettings {
 /// `RotateImage` へ反映する。
 fn apply_rotate_image(config: &mut AozoraConfig, rotation: Option<ImageRotation>) {
     if let Some(rotation) = rotation {
-        config.ini = ini_with_rotate_image(&config.ini, rotation.ini_value());
+        config.ini = ini_with_overrides(&config.ini, &[("RotateImage", rotation.ini_value().to_string())]);
+    }
+}
+
+fn apply_image_compress(config: &mut AozoraConfig, options: Option<ImageCompressOptions>) {
+    let Some(options) = options else { return };
+    let overrides = image_compress_ini_pairs(&options);
+    if !overrides.is_empty() {
+        config.ini = ini_with_overrides(&config.ini, &overrides);
     }
 }
 
@@ -251,6 +264,9 @@ pub struct EpubBuildOptions {
     /// 角度自体ではなく本家の「回転する/しない・方向」の差し替え。回る条件
     /// (向き・大きさ・ページ種別) は AozoraEpub3 の規則のまま。
     pub rotate_image: Option<ImageRotation>,
+    /// `convert.image-*` の解決値 (INI へのオーバーライド)。
+    /// `None` は INI の `ImageCompress` / `JpegQuality` / `ResizeW` 系に従う。
+    pub image_compress: Option<ImageCompressOptions>,
 }
 
 /// 濁点注記のマーカー (変換側 `converter_base::convert_dakuten_char_to_font` が
@@ -293,6 +309,8 @@ pub struct EpubSettingsInput<'a> {
     pub kindle: bool,
     /// `convert.rotate-image`。
     pub rotate_image: Option<ImageRotation>,
+    /// `convert.image-*`。
+    pub image_compress: Option<ImageCompressOptions>,
 }
 
 impl EpubBuildOptions {
@@ -313,6 +331,7 @@ impl EpubBuildOptions {
             kindle: input.kindle,
             extra_assets: input.extra_assets,
             rotate_image: input.rotate_image,
+            image_compress: input.image_compress,
         }
     }
 }
@@ -548,6 +567,7 @@ impl EpubPreparation {
     fn from_input(input: Input, options: &EpubBuildOptions) -> Result<Self> {
         let mut config = config_for(options.assets_dir.as_deref());
         apply_rotate_image(&mut config, options.rotate_image);
+        apply_image_compress(&mut config, options.image_compress);
         config.vertical = options.vertical;
         let Some(entry) = input.text_entries().first() else {
             return Err(NarouError::Conversion(
@@ -932,6 +952,11 @@ fn build_from_input(input: Input, options: &EpubBuildOptions) -> Result<EpubBuil
         &preparation.text,
         preparation.cover_setting,
         preparation.body_filter.as_deref(),
+        // 画像圧縮は Lite 独自機能 (Java 版に無い)。既定は INI の ImageCompress
+        // (同梱既定では OFF) で、`convert.image-compress` の解決値はここまでに
+        // `config.ini` へ反映済み。計画のファイル名決定と process が同じ値を
+        // 見るように、最終的な INI から読む。
+        preparation.config.ini.get_bool("ImageCompress").unwrap_or(false),
     )
     .map_err(|error| NarouError::Conversion(format!("挿絵を収集できません: {error}")))?;
     preparation.finish(assets, cover, options)
@@ -1035,6 +1060,7 @@ mod tests {
             kindle: false,
             extra_assets: Vec::new(),
             rotate_image: None,
+            image_compress: None,
         }
     }
 
@@ -1315,6 +1341,58 @@ mod tests {
         let config = config_for(Some(&preset));
         assert!(config.toc_page, "埋め込みの既定値が使われていない");
         assert_eq!(config.ini.get("TitlePage"), Some("2"));
+    }
+    /// Lite v0.2.0: 標準外字フォントがクレート内蔵になったため、`aozoraepub3dir`
+    /// が無くても濁点外字注記が `<span class="glyph …">` になり、使用した
+    /// フォントが `item/gaiji/` に埋め込まれる (Java に `gaiji/` がある場合と
+    /// 同じ結果)。フォント無しで素の文字に落ちていた従来の差が消えていることを
+    /// 固定する。
+    #[test]
+    fn dakuten_gaiji_embedded_without_assets_dir() {
+        let text = format!("{SAMPLE}\n　濁点外字※［＃濁点付き平仮名え、1-5-4］の本文。\n");
+        let (_directory, path) = text_file(&text, None);
+        let mut opts = options();
+        // 内蔵フォントの埋め込みは `aozoraepub3dir` に依存しないことが主眼。
+        opts.assets_dir = None;
+        let build = build_book(&path, &opts).unwrap();
+
+        let section_markup: String = build
+            .book
+            .sections
+            .iter()
+            .map(|section| section.body_fragment.as_str())
+            .collect();
+        assert!(
+            section_markup.contains("class=\"glyph u3048-u3099\""),
+            "濁点外字が glyph span になっていない: {section_markup}"
+        );
+        let font_entry = build
+            .book
+            .assets
+            .iter()
+            .find(|asset| asset.path == "gaiji/u3048-u3099.ttf")
+            .expect("使用したフォントが埋め込まれていない");
+        let font_data = font_entry.data.as_deref().expect("フォントのバイト列が無い");
+        assert!(font_data.len() > 500, "フォントのバイト列が小さすぎる");
+        // 使っていないフォントは埋め込まれない (最初に使ったものだけ)。
+        assert!(
+            !build.book.assets.iter().any(|asset| asset.path.starts_with("gaiji/") && asset.path != "gaiji/u3048-u3099.ttf"),
+            "未使用のフォントが埋め込まれている"
+        );
+
+        // `text.css` に対応する @font-face が差し込まれる (ZIP エントリは
+        // deflate 圧縮されるため、展開して確認する)。
+        let mut bytes = Vec::new();
+        stream_epub(&build.book, &mut bytes, |path| build.resolve(path)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut css = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("item/style/text.css").unwrap(), &mut css).unwrap();
+        assert!(
+            css.contains("font-family:\"u3048-u3099\""),
+            "text.css に @font-face が無い: {css}"
+        );
+        // フォント本体も EPUB に入る。
+        assert!(archive.by_name("item/gaiji/u3048-u3099.ttf").is_ok(), "フォントのエントリが無い");
     }
 
     /// 1 エントリずつ書き出す経路 (Worker の `download.epub` と同じ手順) が

@@ -16,7 +16,7 @@ use crate::platform::{AssetStore, AssetStream, StagedAsset};
 
 #[path = "epub_lite_images.rs"]
 mod images;
-pub use images::{ImageScratch, image_metadata, prepare_image};
+pub use images::{ImageScratch, PrepareImageSpec, compress_probe, image_metadata, prepare_image};
 
 #[cfg(not(target_arch = "wasm32"))]
 type Lines = Pin<Box<dyn Stream<Item = Result<String>> + Send>>;
@@ -45,6 +45,36 @@ fn rewrite_line(line: String, index: Option<&IllustrationIndex>) -> String {
     }).0
 }
 
+/// 圧縮で JPEG になることが確定したアセットの EPUB 内パスを `.jpg` へ
+/// 揃える。Lite `collect_assets` のリネームと同じ規則: 拡張子だけを差し替え、
+/// media type を `image/jpeg` にする。表紙パス (`cover`) はリネーム前の位置を
+/// 覚えてから追従させる。`conversions` は `compress_probe` の結果
+/// (source → JPEG 出力になるか)。native / Worker 共通。
+pub fn apply_jpeg_renames(
+    assets: &mut [aozora_epub3_lite::pipeline::CollectedAsset],
+    cover: &mut Option<String>,
+    conversions: &std::collections::HashMap<String, bool>,
+) {
+    let cover_index = cover
+        .as_deref()
+        .and_then(|cover_path| assets.iter().position(|asset| asset.asset.path == cover_path));
+    for asset in assets.iter_mut() {
+        if conversions.get(&asset.source).copied().unwrap_or(false) {
+            let jpeg_name = asset
+                .resolved
+                .rsplit_once('.')
+                .map(|(stem, _)| format!("{stem}.jpg"))
+                .unwrap_or_else(|| format!("{}.jpg", asset.resolved));
+            asset.asset.path = format!("image/{jpeg_name}");
+            asset.asset.media_type = "image/jpeg".to_owned();
+            asset.resolved = jpeg_name;
+        }
+    }
+    if let Some(index) = cover_index {
+        *cover = Some(assets[index].asset.path.clone());
+    }
+}
+
 /// The first pass retains only metadata, image names/aliases and configuration.
 /// Both passes read the same immutable conversion asset.
 pub struct StreamingPreparation {
@@ -68,6 +98,7 @@ impl StreamingPreparation {
     ) -> Result<Self> {
         let mut config = config_for(options.assets_dir.as_deref());
         apply_rotate_image(&mut config, options.rotate_image);
+        apply_image_compress(&mut config, options.image_compress);
         config.vertical = options.vertical;
         config.image_alt_map.clear();
         let mut metadata = aozora_epub3_lite::metadata::MetadataScanner::new(TitleType::TitleAuthor, false);
@@ -105,6 +136,12 @@ impl StreamingPreparation {
     }
 
     pub fn references(&self) -> &[String] { &self.references }
+
+    /// 圧縮 (`ImageCompress`) が有効か。`scan` で INI へ解決済みの値を返すので、
+    /// アセットの JPEG リネーム判定を `finish` より前に同じ値で行える。
+    pub fn compress_enabled(&self) -> bool {
+        self.config.ini.get_bool("ImageCompress").unwrap_or(false)
+    }
 
     pub fn set_image_names(&mut self, names: Vec<String>) -> Result<()> {
         self.input = Input::from_source(Arc::new(EpubTextSource::new(String::new(), names)))
@@ -415,7 +452,7 @@ mod tests {
         EpubBuildOptions {
             title: "題名".into(), author: "著者".into(), vertical: true,
             cover_from_first_image: false, assets_dir: None, kindle: false,
-            extra_assets: Vec::new(), rotate_image: None,
+            extra_assets: Vec::new(), rotate_image: None, image_compress: None,
         }
     }
 
@@ -499,6 +536,45 @@ mod tests {
                 store.delete(&build.fragments.key).await.unwrap();
             }
         });
+    }
+
+    #[test]
+    fn jpeg_renames_rewrite_path_media_type_and_follow_cover() {
+        // 圧縮で JPEG になるアセットは EPUB 内パス・media type・resolved が
+        // `.jpg` 系に揃い、表紙パスも追従する (Lite `collect_assets` と同じ規則)。
+        let mut assets = vec![
+            aozora_epub3_lite::pipeline::CollectedAsset {
+                asset: aozora_epub3_lite::EpubAsset::lazy("image/0001.png".to_string(), "image/png"),
+                references: vec!["a.png".to_string()],
+                available: vec![true],
+                source: "a.png".to_string(),
+                resolved: "0001.png".to_string(),
+                dimensions: None,
+                is_cover: true,
+                rotate: 0,
+            },
+            aozora_epub3_lite::pipeline::CollectedAsset {
+                asset: aozora_epub3_lite::EpubAsset::lazy("image/0002.png".to_string(), "image/png"),
+                references: vec!["b.png".to_string()],
+                available: vec![true],
+                source: "b.png".to_string(),
+                resolved: "0002.png".to_string(),
+                dimensions: None,
+                is_cover: false,
+                rotate: 0,
+            },
+        ];
+        let mut cover = Some("image/0001.png".to_string());
+        let mut conversions = std::collections::HashMap::new();
+        conversions.insert("a.png".to_string(), true);
+        apply_jpeg_renames(&mut assets, &mut cover, &conversions);
+        assert_eq!(assets[0].asset.path, "image/0001.jpg");
+        assert_eq!(assets[0].asset.media_type, "image/jpeg");
+        assert_eq!(assets[0].resolved, "0001.jpg");
+        assert_eq!(cover.as_deref(), Some("image/0001.jpg"), "cover must follow the rename");
+        // 変換対象でない方は触らない
+        assert_eq!(assets[1].asset.path, "image/0002.png");
+        assert_eq!(assets[1].asset.media_type, "image/png");
     }
 
     #[test]

@@ -488,9 +488,15 @@ impl OutputManager {
         // 一時 INI を `-i` で渡す。対象は外部ツールが Lite の exe のときだけ
         // (Java jar は INI 差し替えオプションを持たない)。子プロセスの起動
         // より前に作り、関数が返るまで生存させる。
-        let _rotate_ini_guard = match rotate_image_override() {
-            Some(rotation) => self.prepare_rotate_image_ini(rotation)?,
-            None => None,
+        let image_compress_overrides = crate::converter::image_compress::image_compress_options_from(|name| {
+            crate::compat::load_local_setting_string(name)
+                .or_else(|| crate::compat::load_global_setting_string(name))
+        });
+        let rotation_override = rotate_image_override();
+        let _rotate_ini_guard = if rotation_override.is_some() || image_compress_overrides.is_some() {
+            self.prepare_rotate_image_ini(rotation_override, image_compress_overrides)?
+        } else {
+            None
         };
         let rotate_ini_path = _rotate_ini_guard
             .as_ref()
@@ -852,6 +858,10 @@ impl OutputManager {
             kindle: matches!(self.device, Device::Mobi),
             extra_assets: super::dakuten_font::lite_font_assets(self.use_dakuten_font)?,
             rotate_image: rotate_image_override(),
+            image_compress: crate::converter::image_compress::image_compress_options_from(|name| {
+                crate::compat::load_local_setting_string(name)
+                    .or_else(|| crate::compat::load_global_setting_string(name))
+            }),
         };
         let build = crate::epub_lite::build_book(input_txt, &options)?;
 
@@ -960,13 +970,13 @@ impl OutputManager {
         Ok(Some(dst_path))
     }
 
-    /// `convert.rotate-image` 用の一時 INI を作る。
+    /// `convert.rotate-image` / `convert.image-*` 用の一時 INI を作る。
     ///
     /// 対象は外部ツールが AozoraEpub3_Lite の実行ファイル (`AozoraEpub3_Lite.exe`
     /// 等、Java ではないもの) のときだけ。Lite CLI は `-i <file>` で指定した
     /// INI を `AozoraConfig` に読み、`-i` 無しでは INI を読まない (Java CLI と
     /// 同じ空プロファイルで動く)。空プロファイルは `from_ini` の既定値と同じ
-    /// ため、差し替えるのは `RotateImage` 1 項目だけで現行と同じ挙動になる。
+    /// ため、差し替えるのは narou 側の設定項目だけで現行と同じ挙動になる。
     ///
     /// Java 版 `AozoraEpub3.jar` は INI パスを受け取るオプションを持たず、
     /// 起動ディレクトリの `AozoraEpub3.ini` を必ず読む。インストール先の
@@ -975,7 +985,8 @@ impl OutputManager {
     #[cfg(feature = "native-runtime")]
     fn prepare_rotate_image_ini(
         &self,
-        rotation: crate::converter::settings::ImageRotation,
+        rotation: Option<crate::converter::settings::ImageRotation>,
+        compress: Option<crate::converter::image_compress::ImageCompressOptions>,
     ) -> Result<Option<tempfile::NamedTempFile>> {
         let tool_path = self
             .aozora_epub3_path
@@ -990,7 +1001,21 @@ impl OutputManager {
             .prefix("narou-aozora-ini-")
             .suffix(".ini")
             .tempfile()?;
-        file.write_all(format!("RotateImage={}\n", rotation.ini_value()).as_bytes())?;
+        let mut text = String::new();
+        if let Some(rotation) = rotation {
+            text.push_str("RotateImage=");
+            text.push_str(rotation.ini_value());
+            text.push('\n');
+        }
+        if let Some(compress) = compress {
+            for (key, value) in crate::converter::image_compress::image_compress_ini_pairs(&compress) {
+                text.push_str(key);
+                text.push('=');
+                text.push_str(&value);
+                text.push('\n');
+            }
+        }
+        file.write_all(text.as_bytes())?;
         file.flush()?;
         Ok(Some(file))
     }

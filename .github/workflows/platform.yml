@@ -2,10 +2,9 @@ name: Platform portability
 
 on:
   push:
-    # develop 更新で develop 環境へ、v* タグで production 環境へデプロイする
-    # (下の worker-deploy-* を参照)。
+    # develop 更新は develop、main 更新は production にデプロイする。
     branches: [develop, 'feature-*', refactor-platform-abstraction, main]
-    # release.yml と同じタグ集合 (v* と数字始まり) で production へ。
+    # リリースタグでは互換性を検証するだけで、Worker はデプロイしない。
     tags: ["v*", "[0-9]*"]
   pull_request:
   workflow_dispatch:
@@ -21,6 +20,12 @@ permissions:
 
 
 env:
+  # crates.io などへのダウンロードの一時的なネットワーク障害で CI が落ちるのを防ぐ。
+  # デフォルトの再試行回数 (3) だと macos-15-intel のような不安定なランナーの
+  # 数分の DNS 停止を吸収できない (v0.6.12 のリリース失敗)。
+  CARGO_NET_RETRY: "10"
+  # curl 8.x の HTTP/2 多重化で "transfer too slow" の偽発生が多発するため無効化。
+  CARGO_HTTP_MULTIPLEXING: "false"
   # worker-build のピン。キャッシュのキーにも使う。
   WORKER_BUILD_VERSION: 0.8.5
 
@@ -345,8 +350,9 @@ jobs:
   worker-deploy-production:
     name: Deploy Worker (production)
     if: >-
-      (github.event_name == 'push' && github.ref_type == 'tag')
-      || (github.event_name == 'workflow_dispatch' && inputs.target == 'production')
+      github.ref == 'refs/heads/main'
+      && (github.event_name == 'push'
+          || (github.event_name == 'workflow_dispatch' && inputs.target == 'production'))
     needs: [native, native-gpl, wasm, worker, worker-contract, license]
     runs-on: ubuntu-latest
     concurrency:

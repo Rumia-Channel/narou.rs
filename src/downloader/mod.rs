@@ -17,7 +17,7 @@ pub mod toc;
 pub mod types;
 pub mod util;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(feature = "native-runtime")]
 use std::io::{IsTerminal, Write};
 use std::path::Path;
@@ -29,6 +29,7 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 
 use self::auth::AuthState;
 use self::novel_info::NovelInfo;
@@ -791,6 +792,10 @@ fn illustration_sources<'a>(
 /// メタデータだけを返すので、画像本体の 64MiB 級 buffer は並行に抱えない)。
 const ILLUSTRATION_VERIFY_WINDOW: usize = 8;
 
+// Retain only fingerprints of failed fetches, not arbitrary-length URLs or
+// response bodies. This bound applies to Worker acquisition invocations too.
+const MAX_FAILED_ILLUSTRATIONS: usize = 1024;
+
 /// 挿絵の索引にあるファイル名を、保存側と同じキー生成で 1 枚ずつ確認する。
 ///
 /// `stat` だけを使うので、ストアの一覧 (LIST) が prefix の解釈差などで空を
@@ -1254,6 +1259,7 @@ impl Downloader {
         object_keys: &NovelObjectKeys,
         illustration_store: &mut crate::illustration_store::IllustrationIndex,
         mut stored_illustrations: Option<&mut std::collections::HashSet<String>>,
+        failed_illustrations: &mut HashSet<[u8; 32]>,
         toc_url: &str,
         raw_html: Option<&str>,
         budget: &mut Option<&mut dyn SectionBudget>,
@@ -1282,6 +1288,7 @@ impl Downloader {
         // Illustration hosts (i.pximg.net) reject requests without the site's
         // headers, and login-only images need the same cookie jar.
         let illustration_policy = crate::downloader::http_policy::FetchPolicy::for_site(setting);
+        let mut request_context = None;
 
         // Parsed sections may omit site-specific image markup. Definitions
         // whose fetched page contains only reader controls can opt out.
@@ -1312,6 +1319,15 @@ impl Downloader {
                     &build_section_url(setting, toc_url, raw_url),
                 );
                 let url = resolved.as_str();
+                let mut failure_key = || {
+                    let context = *request_context
+                        .get_or_insert_with(|| illustration_policy.initial_request_context());
+                    Sha256::new().chain_update(context).chain_update(url.as_bytes()).finalize().into()
+                };
+                let key = (!failed_illustrations.is_empty()).then(&mut failure_key);
+                if key.is_some_and(|key| failed_illustrations.contains(&key)) {
+                    continue;
+                }
                 if self.http.validate_url(url).await.is_err() {
                     self.report_warn(&messages::download::warn_unsafe_illustration_url(url)).await;
                     continue;
@@ -1399,6 +1415,9 @@ impl Downloader {
                         }
                     }
                     Err(err) => {
+                        if failed_illustrations.len() < MAX_FAILED_ILLUSTRATIONS {
+                            failed_illustrations.insert(key.unwrap_or_else(failure_key));
+                        }
                         crate::application::debug::emit_error_async(format!(
                             "挿絵の取得に失敗 ({url}): {err}"
                         )).await;
@@ -1688,7 +1707,13 @@ impl Downloader {
                             true,
                         )
                     } else {
-                        (final_url, None, true)
+                        // 移動先がどのサイト定義にも一致しないページ (暁の
+                        // /novels/adult_check のような中継ゲート) は TOC として
+                        // 採用しない。採用すると壁への認証リトライが作品ではなく
+                        // ゲート URL へ送られ、構造的に必ず失敗する。元の
+                        // toc_url を保持すれば、リトライは作品 URL へ認証付きで
+                        // 届き、壁は login_pattern として従来どおり処理される。
+                        (toc_url, None, false)
                     }
                 }
                 Ok((final_url, body)) => (final_url, body, false),
@@ -2106,6 +2131,9 @@ impl Downloader {
             .load_cache(access.ensure_read().await?, &object_keys)
             .await?
             .unwrap_or_default();
+        // A new download invocation can try these URLs again. Do not write
+        // failures into the persistent illustration index or a checkpoint.
+        let mut failed_illustrations = HashSet::new();
         if setting.illust_grep_pattern.is_none() {
             // 既定パターンは本文の `<img>` 全部に当たるため、セクションごとでは
             // なく小説 1 件につき 1 行だけ出す (24 話で 24 行出していた)。
@@ -2374,6 +2402,7 @@ impl Downloader {
                             &object_keys,
                             &mut illustration_store,
                             stored_illustrations.as_mut(),
+                            &mut failed_illustrations,
                             &toc_url,
                             None,
                             &mut budget,
@@ -2484,6 +2513,7 @@ impl Downloader {
                         &object_keys,
                         &mut illustration_store,
                         stored_illustrations.as_mut(),
+                        &mut failed_illustrations,
                         &toc_url,
                         Some(raw_html.as_str()),
                         &mut budget,
@@ -2811,9 +2841,11 @@ impl Downloader {
                     }
                     updated.set_attribute_tag(work_type.tag());
                     let merged_id = updated.id;
-                    self.novels
-                        .apply_batch_guarded(write.fence(), vec![NovelMutation::Upsert(updated)])
-                        .await?;
+                    if updated != existing {
+                        self.novels
+                            .apply_batch_guarded(write.fence(), vec![NovelMutation::Upsert(updated)])
+                            .await?;
+                    }
                     merged_id
                 }
                 None => {
@@ -3751,11 +3783,14 @@ mod tests {
     use crate::error::{NarouError, Result};
     use crate::platform::{NovelId, NovelIdReservation, NovelRepository, ObjectKey};
     use crate::platform::mocks::{
-        FakeRateLimiter, MemoryNovelRepository, MemoryObjectStore, MockHttpClient,
+        FakeRateLimiter, MemoryCookieStore, MemoryNovelRepository, MemoryObjectStore,
+        MockHttpClient,
     };
+    use crate::platform::cookie_store::LoginGroup;
+    use crate::platform::HostCookie;
     use crate::downloader::settings::DownloaderSettings;
     use crate::platform::{
-        AssetStore, AssetStream, HttpResponse, NovelMutation, NovelObjectKeys, ObjectListRequest,
+        AssetStore, AssetStream, CookieStore, HttpResponse, NovelMutation, NovelObjectKeys, ObjectListRequest,
         ObjectMetadata, ObjectPrefix, ObjectStore, PlatformFuture, SystemClock,
     };
     use base64::Engine;
@@ -4206,7 +4241,9 @@ is_narou: false
             introduction: String::new(),
             postscript: String::new(),
         };
-        let raw_html = r#"<a href="https://syosetu.org/?mode=url_jump&amp;url=https%3A%2F%2Fexample.com">通販サイト</a>
+        let raw_html = r#"<img src="https://syosetu.org/site/banner.jpg">
+<a href="https://syosetu.org/?mode=url_jump&amp;url=https%3A%2F%2Fexample.com">通販サイト</a>
+<a href="https://syosetu.org/novel/123/">おすすめ作品</a>
 <span>後書き</span>
 <a href="http://syosetu.org/img/user/10193/110088.jpg" alt="挿絵" name='img'>【挿絵表示】</a>"#;
 
@@ -4222,41 +4259,104 @@ is_narou: false
         assert_eq!(urls, vec!["http://syosetu.org/img/user/10193/110088.jpg"]);
     }
 
-    /// なろうのサイト定義は `illust_grep_pattern: null` で、narou.rb は
-    /// `HTML#initialize` の既定 `<img>` パターンを使う。なろうの挿絵 URL は
-    /// protocol-relative (`//host/...`) なので、本文 URL 基準で解決してから
-    /// mitemin の取得用 URL (`viewimagebig` → `viewimage`) へ寄せる。
-    /// 本文は実際の n9364bq (12話「※【囁くラタトスク】挿絵」) の形。
-    #[test]
-    fn narou_definition_uses_the_default_img_pattern_for_mitemin_illustrations() {
-        let setting: SiteSetting =
-            serde_yaml::from_str(include_str!("../../webnovel/ncode.syosetu.com.yaml")).unwrap();
-        assert!(setting.illust_grep_pattern.is_none());
-
-        let re = compile_html_pattern(super::DEFAULT_ILLUST_GREP_PATTERN).unwrap();
-        let body = r#"<p>前</p><p><a href="//9496.mitemin.net/i88657/" target="_blank"><img src="//9496.mitemin.net/userpageimage/viewimagebig/icode/i88657/" alt="挿絵(By みてみん)" border="0" /></a></p>"#;
-        let captured = re.captures(body).expect("default img pattern matches");
-        let source = captured.get(1).unwrap().as_str();
-        assert_eq!(
-            source,
-            "//9496.mitemin.net/userpageimage/viewimagebig/icode/i88657/"
-        );
-
-        let resolved = crate::illustration_store::normalize_illustration_url(
-            &crate::downloader::util::build_section_url(
-                &setting,
-                "https://ncode.syosetu.com/n9364bq/12/",
-                source,
+    #[tokio::test]
+    async fn bundled_site_illustrations_scan_story_content_not_page_chrome() {
+        const NAROU_PAGE: &str = r#"<header><img src="https://static.syosetu.com/site/banner.png"></header>
+<div class="js-novel-text p-novel__text p-novel__text--preface">
+<p><img src="//9496.mitemin.net/userpageimage/viewimagebig/icode/i88656/" alt="挿絵(By みてみん)" /></p>
+</div>
+<div class="js-novel-text p-novel__text">
+<p><a href="//9496.mitemin.net/i88657/"><img src="//9496.mitemin.net/userpageimage/viewimagebig/icode/i88657/" alt="挿絵(By みてみん)" /></a></p>
+</div>
+<div class="js-novel-text p-novel__text p-novel__text--afterword">
+<p><img src="//9496.mitemin.net/userpageimage/viewimagebig/icode/i88658/" alt="挿絵(By みてみん)" /></p>
+</div>"#;
+        const MITEMIN: &[&str] = &[
+            "https://9496.mitemin.net/userpageimage/viewimage/icode/i88656/",
+            "https://9496.mitemin.net/userpageimage/viewimage/icode/i88657/",
+            "https://9496.mitemin.net/userpageimage/viewimage/icode/i88658/",
+        ];
+        let cases: &[(&str, &str, &str, &[&str])] = &[
+            (
+                include_str!("../../webnovel/kakuyomu.jp.yaml"),
+                "https://kakuyomu.jp/works/1/episodes/2",
+                r#"<header><img src="https://cdn-static.kakuyomu.jp/images/brand/10th_KakuyomuLogo.png"></header>
+<div class="widget-episodeBody js-episode-body">本文</div>"#,
+                &[],
             ),
-        );
-        assert_eq!(
-            resolved,
-            "https://9496.mitemin.net/userpageimage/viewimage/icode/i88657/"
-        );
-        assert_eq!(
-            crate::illustration_store::mitemin_illustration_id(&resolved).as_deref(),
-            Some("i88657")
-        );
+            (include_str!("../../webnovel/ncode.syosetu.com.yaml"), "https://ncode.syosetu.com/n9364bq/12/", NAROU_PAGE, MITEMIN),
+            (include_str!("../../webnovel/novel18.syosetu.com.yaml"), "https://novel18.syosetu.com/n9364bq/12/", NAROU_PAGE, MITEMIN),
+            (
+                include_str!("../../webnovel/www.mai-net.net.yaml"),
+                "http://www.mai-net.net/bbs/sst/sst.php?act=dump&cate=all&all=6858&n=0&count=1",
+                r#"<img src="//ad.jp.ap.valuecommerce.com/servlet/gifbanner?sid=24126&amp;pid=872441694">
+<blockquote><div style="line-height:1.5">本文<img src="https://images.example.org/arcadia.jpg"></div></blockquote>"#,
+                &["https://images.example.org/arcadia.jpg"],
+            ),
+            (
+                include_str!("../../webnovel/www.pixiv.net.yaml"),
+                "https://www.pixiv.net/ajax/novel/42",
+                r#"{"body":{"id":"42","description":"<img src=\"https://i.pximg.net/cover.jpg\">","content":"本文[uploadedimage:1]","textEmbeddedImages":{"1":{"urls":{"original":"https://i.pximg.net/story.jpg"}}}}}"#,
+                &["https://i.pximg.net/story.jpg"],
+            ),
+            (
+                include_str!("../../webnovel/www.akatsuki-novels.com.yaml"),
+                "https://www.akatsuki-novels.com/stories/view/1/novel_id~2",
+                r#"<header><img src="https://images.example.org/banner.jpg"></header>
+<div class="whitespace-pre-line reading-body">本文<img src="https://images.example.org/akatsuki.jpg"></div>"#,
+                &["https://images.example.org/akatsuki.jpg"],
+            ),
+            (
+                include_str!("../../webnovel/novelup.plus.yaml"),
+                "https://novelup.plus/story/759726165/907418396",
+                r#"<p id="episode_content">本文<img src="https://novelup.plus/uploads/1/2.jpg"></p>
+<div><img src="https://novelup.plus/s3/stamp/8007.png"></div>"#,
+                &["https://novelup.plus/uploads/1/2.jpg"],
+            ),
+        ];
+        for &(yaml, episode_url, html, wanted) in cases {
+            let setting = SiteSetting::load_bundled(&[yaml]).unwrap().pop().unwrap();
+            let http = Arc::new(MockHttpClient::new());
+            for &url in wanted {
+                http.add_response(url, HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "image/jpeg".into())],
+                    body: b"jpeg-bytes".to_vec(),
+                });
+            }
+            let mut page = html.to_owned();
+            super::util::pretreatment_source(&mut page, "UTF-8", Some(&setting));
+            let (section, raw_html) = super::section::parse_section_html(&setting, page).unwrap();
+            let store = Arc::new(MemoryObjectStore::new());
+            let mut downloader = Downloader::with_platform_and_storage_and_settings_and_support(
+                DownloaderPlatform {
+                    http: http.clone(),
+                    rate_limiter: Arc::new(FakeRateLimiter::new()),
+                    novels: Arc::new(MemoryNovelRepository::new().with_objects(store.clone())),
+                    objects: store.clone(),
+                    assets: store.clone(),
+                    clock: Arc::new(SystemClock),
+                },
+                Vec::new(),
+                HashMap::new(),
+                Arc::new(super::settings::SnapshotDownloaderSettings::default()),
+            ).unwrap();
+            let keys = NovelObjectKeys::new("Site", "Book", true).unwrap();
+            let writer = test_origin(&downloader, &keys).await;
+            let mut index = crate::illustration_store::IllustrationIndex::default();
+            downloader.download_illustration(
+                &writer, &setting, &section, &keys, &mut index, None, &mut Default::default(),
+                episode_url, Some(&raw_html), &mut None, 0,
+            ).await.unwrap();
+            let mut requested: Vec<_> = http.sent_requests().into_iter().map(|(url, _)| url).collect();
+            requested.sort_unstable();
+            assert_eq!(requested, wanted, "{}", setting.domain);
+            assert_eq!(index.source_count(), wanted.len());
+            for &source in wanted {
+                let key = keys.illustration(index.filename_for_source(source).unwrap()).unwrap();
+                assert_eq!(store.read_small(&key).await.unwrap().as_deref(), Some(b"jpeg-bytes".as_slice()));
+            }
+        }
     }
 
     /// 実体確認の並行度と結果を観測する資産ストア。`stat` は 1 回だけ
@@ -4422,11 +4522,7 @@ is_narou: false
         );
     }
 
-    /// サイト定義に挿絵パターンが無いサイト (なろう等) でも、ダウンロード時に
-    /// narou.rb 既定の `<img>` パターンで挿絵を取得し、挿絵側のストア
-    /// (Worker では S3) へ保存すること。`SplitStore` で Worker と同じ配線にする。
-    #[tokio::test]
-    async fn default_img_pattern_stores_illustrations_in_the_illustration_store() {
+    fn illustration_test_site() -> SiteSetting {
         let mut setting: SiteSetting = serde_yaml::from_str(
             r#"
 name: Illustration Default Test
@@ -4445,8 +4541,15 @@ is_narou: false
         )
         .unwrap();
         setting.compile();
-        assert!(setting.illust_grep_pattern.is_none());
+        setting
+    }
 
+    /// A site without an illustration pattern still saves illustrations
+    /// to the illustration backend, not to the metadata store.
+    #[tokio::test]
+    async fn default_img_pattern_stores_illustrations_in_the_illustration_store() {
+        let setting = illustration_test_site();
+        assert!(setting.illust_grep_pattern.is_none());
 
         let target = "https://illust-default.test/n1234ab/";
         let http = Arc::new(MockHttpClient::new());
@@ -4583,6 +4686,165 @@ is_narou: false
         );
     }
 
+    #[tokio::test]
+    async fn failed_illustrations_are_skipped_only_for_the_current_download() {
+        let target = "https://illust-default.test/n1234ab/";
+        let urls = [
+            "https://illust-default.test/images/forbidden.jpg",
+            "https://illust-default.test/images/missing.jpg",
+            "https://illust-default.test/images/unreachable.jpg",
+        ];
+        let http = Arc::new(MockHttpClient::new());
+        http.add_text(
+            target,
+            200,
+            r#"<h1>挿絵テスト</h1><span>作者</span><a href="/n1234ab/1/">第1話</a><a href="/n1234ab/2/">第2話</a>"#,
+        );
+        let images = urls.iter().map(|url| format!(r#"<img src="{url}" />"#)).collect::<String>();
+        let available = "https://illust-default.test/images/available.jpg";
+        for episode in [1, 2] {
+            http.add_text(
+                format!("{target}{episode}/"),
+                200,
+                format!(r#"<div class="body">本文{episode}{images}<img src="{available}" /></div>"#),
+            );
+        }
+        http.add_text(urls[0], 403, "forbidden");
+        http.add_text(urls[1], 404, "missing");
+        // No response for urls[2]: the mock returns a transport error.
+        let allow_image = |url: &str| {
+            http.add_response(url, HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/jpeg".into())],
+                body: url.as_bytes().to_vec(),
+            });
+        };
+        allow_image(available);
+
+        let store = Arc::new(MemoryObjectStore::new());
+        let mut downloader = Downloader::with_platform_and_storage_and_settings_and_support(
+            DownloaderPlatform {
+                http: http.clone(),
+                rate_limiter: Arc::new(FakeRateLimiter::new()),
+                novels: Arc::new(MemoryNovelRepository::new().with_objects(store.clone())),
+                objects: store.clone(),
+                assets: store.clone(),
+                clock: Arc::new(SystemClock),
+            },
+            vec![illustration_test_site()],
+            HashMap::new(),
+            Arc::new(crate::downloader::settings::SnapshotDownloaderSettings::default()),
+        )
+        .unwrap();
+        let options = || DownloadExecutionOptions {
+            force: true,
+            budget: None,
+            resume_from_section: None,
+            access: None,
+            creation_reservation: None,
+        };
+        let image_count = || async {
+            let page = store.list_page(&ObjectListRequest::new(
+                ObjectPrefix::new("").unwrap(), std::num::NonZeroUsize::new(100).unwrap(),
+            )).await.unwrap();
+            page.objects.iter().filter(|entry| entry.key.as_ref().contains("/挿絵/")).count()
+        };
+        let result = downloader.download_novel_with_execution_options(target, options()).await.unwrap();
+        assert_eq!(result.updated_count, 2);
+        assert_eq!(image_count().await, 1, "an unrelated image must still be saved");
+        let hits = |url: &str| http.requested_urls().iter().filter(|request| request.ends_with(url)).count();
+        for url in urls {
+            assert_eq!(hits(url), 1, "{url} must not be retried in another episode");
+            allow_image(url);
+        }
+        let result = downloader.download_novel_with_execution_options(target, options()).await.unwrap();
+        assert_eq!(result.updated_count, 2);
+        for url in urls {
+            assert_eq!(hits(url), 2, "{url} must be retried on the next download");
+        }
+        assert_eq!(image_count().await, 4, "all recovered images must be saved");
+    }
+
+    #[tokio::test]
+    async fn anonymous_illustration_failure_does_not_hide_a_logged_in_attempt() {
+        use crate::platform::{HttpClient, HttpRequest, HttpStreamResponse};
+
+        #[derive(Default)]
+        struct Site(MockHttpClient);
+        impl HttpClient for Site {
+            fn send(&self, request: HttpRequest) -> PlatformFuture<'_, Result<HttpResponse>> {
+                if request.url.ends_with("/n1234ab/2/")
+                    && !request.headers.iter().any(|(name, value)| {
+                        name.eq_ignore_ascii_case("cookie") && value == "sid=valid"
+                    })
+                {
+                    return Box::pin(async {
+                        Ok(HttpResponse {
+                            status: 200,
+                            headers: Vec::new(),
+                            body: b"login needed".to_vec(),
+                        })
+                    });
+                }
+                self.0.send(request)
+            }
+
+            fn send_stream(&self, request: HttpRequest) -> PlatformFuture<'_, Result<HttpStreamResponse>> {
+                self.0.send_stream(request)
+            }
+        }
+
+        let mut setting = illustration_test_site();
+        setting.login_pattern = Some(SiteSettingValue::Single("login needed".into()));
+        setting.login_wall_error = super::site_setting::LoginWallError::Login;
+        setting.compile();
+        let http = Arc::new(Site::default());
+        let target = "https://illust-default.test/n1234ab/";
+        let image = "https://illust-default.test/images/forbidden.jpg";
+        http.0.add_text(
+            target,
+            200,
+            r#"<h1>挿絵テスト</h1><span>作者</span><a href="/n1234ab/1/">第1話</a><a href="/n1234ab/2/">第2話</a><a href="/n1234ab/3/">第3話</a>"#,
+        );
+        for index in 1..=3 {
+            http.0.add_text(
+                format!("{target}{index}/"),
+                200,
+                format!(r#"<div class="body">本文{index}<img src="{image}" /></div>"#),
+            );
+        }
+        http.0.add_text(image, 403, "forbidden");
+        let cookies = Arc::new(MemoryCookieStore::new());
+        let group = LoginGroup::new(&setting.domain, vec![HostCookie {
+            host: setting.domain.clone(),
+            cookie: "sid=valid".into(),
+        }]);
+        cookies.save_groups(&setting.domain, &[group]).await.unwrap();
+
+        let store = Arc::new(MemoryObjectStore::new());
+        let mut downloader = Downloader::with_platform_and_storage_and_settings_and_support(
+            DownloaderPlatform {
+                http: http.clone(),
+                rate_limiter: Arc::new(FakeRateLimiter::new()),
+                novels: Arc::new(MemoryNovelRepository::new().with_objects(store.clone())),
+                objects: store.clone(),
+                assets: store,
+                clock: Arc::new(SystemClock),
+            },
+            vec![setting],
+            HashMap::new(),
+            Arc::new(crate::downloader::settings::SnapshotDownloaderSettings::default()),
+        ).unwrap().with_cookie_store(cookies);
+        let result = downloader.download_novel(target).await.unwrap();
+        assert_eq!(result.updated_count, 3);
+        let image_cookies: Vec<_> = http.0.sent_requests().into_iter()
+            .filter(|(url, _)| url == image)
+            .map(|(_, headers)| headers.into_iter()
+                .find_map(|(name, value)| name.eq_ignore_ascii_case("cookie").then_some(value)))
+            .collect();
+        assert_eq!(image_cookies, [None, Some("sid=valid".into())]);
+    }
+
     #[test]
     fn sanitize_filename_removes_windows_trailing_dots_and_spaces() {
         assert_eq!(super::util::sanitize_filename("title. "), "title");
@@ -4705,6 +4967,83 @@ is_narou: false
             assert_eq!(downloader.site_key_for_target("42", known).await.unwrap(), "syosetu.com");
             assert!(matches!(downloader.site_key_for_target("N1234AB", known).await, Err(crate::error::NarouError::SiteSetting(_))));
         }
+    }
+
+    /// 暁の R-18 ゲート: TOC がサイト定義に一致しない `/novels/adult_check`
+    /// へ 302 しても、採用する toc_url は元の作品 URL のままにする。
+    /// 採用してしまうと認証リトライがゲート URL へ送られて必ず失敗する。
+    #[tokio::test]
+    async fn redirect_to_ungated_page_does_not_replace_toc_url() {
+        let sites = SiteSetting::load_bundled(&[include_str!("../../webnovel/www.akatsuki-novels.com.yaml")]).unwrap();
+        let toc_url = "https://www.akatsuki-novels.com/stories/index/novel_id~10044";
+        let gate_url = "https://www.akatsuki-novels.com/novels/adult_check?back=https%3A%2F%2Fwww.akatsuki-novels.com%2Fstories%2Findex%2Fnovel_id%7E10044";
+        let http = Arc::new(MockHttpClient::new());
+        http.add_response(
+            toc_url,
+            HttpResponse {
+                status: 302,
+                headers: vec![
+                    ("Location".into(), "/novels/adult_check?back=https%3A%2F%2Fwww.akatsuki-novels.com%2Fstories%2Findex%2Fnovel_id%7E10044".into()),
+                    ("Content-Type".into(), "text/html; charset=utf-8".into()),
+                ],
+                body: Vec::new(),
+            },
+        );
+        // ゲートの本文はサイト定義の login_pattern (「あなたは18歳以上ですか」) に一致する。
+        http.add_text(gate_url, 200, "<html>あなたは18歳以上ですか</html>");
+        // 年齢承認を済ませたログイン (akatsuki_adult_allowed) が保存されている。
+        let cookies = Arc::new(MemoryCookieStore::new());
+        cookies.save_groups(
+            "www.akatsuki-novels.com",
+            &[LoginGroup::new(
+                "www.akatsuki-novels.com",
+                vec![HostCookie {
+                    host: "www.akatsuki-novels.com".into(),
+                    cookie: "akatsuki_adult_allowed=on".into(),
+                }],
+            ).with_id("adult")],
+        ).await.unwrap();
+
+        let store = Arc::new(MemoryObjectStore::new());
+        let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+        let mut downloader = Downloader::with_platform_and_storage_and_settings(
+            DownloaderPlatform {
+                http: http.clone(),
+                rate_limiter: Arc::new(FakeRateLimiter::new()),
+                novels,
+                objects: store.clone(),
+                assets: store,
+                clock: Arc::new(SystemClock),
+            },
+            sites,
+            HashMap::new(),
+        )
+        .unwrap()
+        .with_cookie_store(cookies);
+
+        // モックは保存 Cookie でもゲートしか返せないので、壁として失敗するのは
+        // 従来どおり。ポイントは認証リトライがどの URL へ届くか。
+        let result = downloader.download_novel(toc_url).await;
+        assert!(result.is_err());
+        // 旧実装はゲート URL を toc_url に採用し、以後の要求がすべて
+        // `/novels/adult_check` になった。修正後は作品 URL へ認証リトライが届く。
+        let sent = http.sent_requests();
+        let urls: Vec<&str> = sent.iter().map(|(url, _)| url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![toc_url, gate_url, toc_url, gate_url, toc_url, gate_url],
+            "cookie リトライは作品の toc_url へ届く必要がある"
+        );
+        // 保存した年齢承認 Cookie が作品 URL のリクエストに乗っていること。
+        // 3 番目の要求 (index 2) は壁検出前の匿名フェッチ、5 番目 (index 4)
+        // が保存済みログインを送るリトライ。
+        let (_, retry_headers) = &sent[4];
+        assert!(
+            retry_headers.iter().any(|(name, value)|
+                name.eq_ignore_ascii_case("cookie")
+                    && value.contains("akatsuki_adult_allowed=on")),
+            "retry to the work URL must carry the stored adult cookie: {retry_headers:?}"
+        );
     }
 
     #[test]
@@ -6928,6 +7267,33 @@ is_narou: false
         assert_eq!(
             subtitles[1].subupdate.as_deref(),
             Some("2021-01-14T16:13:02Z")
+        );
+    }
+
+    #[test]
+    fn akatsuki_yaml_preprocess_keeps_body_paragraph_breaks() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings
+            .iter()
+            .find(|s| s.domain == "www.akatsuki-novels.com")
+            .expect("bundled www.akatsuki-novels.com.yaml should load");
+        assert!(setting.preprocess_pipeline().is_some());
+
+        // リニューアル後の本文は <br /> ではなく CSS whitespace-pre-line の
+        // 生改行で段落を表す。旧デザインと同じ <br> へ変換されなければならない。
+        let mut html = "<html><body><div class=\"whitespace-pre-line reading-body text-sm\">　はたから見ればほんの一瞬の事だったんだろう。\n\n　スマートフォンに目を落とし、</div></body></html>".to_string();
+        super::util::pretreatment_source(&mut html, "UTF-8", Some(setting));
+
+        assert!(html.contains("AkatsukiPreprocessMagicWord2026"));
+        assert!(html.contains(
+            "はたから見ればほんの一瞬の事だったんだろう。<br><br>　スマートフォンに目を落とし、"
+        ), "got: {html}");
+
+        let (element, _) = super::section::parse_section_html(setting, html).unwrap();
+        let aozora = super::html::to_aozora(&element.body);
+        assert_eq!(
+            aozora,
+            "　はたから見ればほんの一瞬の事だったんだろう。\n\n　スマートフォンに目を落とし、"
         );
     }
 

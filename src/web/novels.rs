@@ -716,7 +716,7 @@ async fn generate_epub_on_demand(
             let mut cached = None;
             if crate::converter::keep_converted_text_file() {
                 let relative = relative.to_str().ok_or_else(|| NarouError::Conversion("ebook filename is not UTF-8".into()))?.replace('\\', "/");
-                crate::native::materialization::block_on(crate::native::materialization::copy_asset(&objects, &mut lease, &keys.prefix().join(&relative)?, &text_path))?;
+                crate::native::materialization::block_on(crate::native::materialization::copy_asset(&objects, &mut lease, &keys.prefix().join(&relative)?, &text_path, None))?;
                 if !text_path.is_file() && matches!(stores.primary.as_ref(), crate::native::object_store::NativeStore::Sqlite(_)) {
                     cached = stores.primary.with_reader_transaction(&prefix, lease.lease(), |connection| crate::native::sqlite::content::load_output(connection, id, "converted_text"))?;
                 }
@@ -750,6 +750,10 @@ async fn generate_epub_on_demand(
                 assets_dir: crate::compat::aozora_assets_dir(), kindle: false,
                 rotate_image: crate::compat::load_local_setting_string("convert.rotate-image")
                     .and_then(|value| crate::converter::settings::ImageRotation::from_setting(&value)),
+                image_compress: crate::converter::image_compress::image_compress_options_from(|name| {
+                    crate::compat::load_local_setting_string(name)
+                        .or_else(|| crate::compat::load_global_setting_string(name))
+                }),
             });
             let book = crate::epub_lite::build_book(&text_path, &options)?;
             let mut bytes = Vec::new();

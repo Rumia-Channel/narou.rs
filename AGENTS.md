@@ -153,7 +153,8 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
   1. `cargo clippy --workspace --all-targets --all-features -- -D warnings` とビルドで警告を確認し、警告を解消する。依存更新で新しく出た警告も対象。
   2. `cargo update` でワークスペースの依存を更新する。`about-probe` も `cargo update --manifest-path about-probe/Cargo.toml` で更新し、両方の `Cargo.lock` を同じコミットに含める。
   3. 依存更新後に `cargo test --workspace` / clippy / Worker wasm / ライセンス再生成 (`cargo about`) を実行し、結果を確認する。更新で壊れた API はこの時点で直す。
-- **0.0.x（パッチ版）では、依存更新 (`cargo update`) とライセンス再生成 (`cargo about`) は必須ではない。** 既存依存のままリリースしてよい。依存を変更した場合に限り、`Cargo.lock` / `about-probe/Cargo.lock` と `Third-Party-License*.md` を同じコミットで更新する。
+- **0.0.x（パッチ版）では、依存更新 (`cargo update`) は必須ではない。** 依存を変更しない場合も、版数更新と同じコミットで `Cargo.lock` / `about-probe/Cargo.lock` と `Third-Party-License*.md` の自プロジェクトの版数を同期する。タグを push する前に、`about.hbs` の手順でライセンス生成結果が CI と一致することを確認する。
+  - **依存グラフを変更しない版数更新**では `python scripts/sync-license-versions.py`（Python 3.11+）で両ノーティスを一括更新する。各クレートの `Cargo.toml` を参照し、`Used by:` の自プロジェクトの版数だけを書き換える。差分の有無だけを確認する場合は `--check`。依存変更時の `cargo-about` による再生成やロックファイルの更新はこのツールでは行わない。
 - パッチ版でも `cargo clippy --workspace --all-targets --all-features -- -D warnings` と `cargo test --workspace` による確認は行う（依存更新を伴わないなら clippy の警告対応は不要だが、既存の警告がないことを確認する）。
 - 依存更新はリリースとは独立した単位でよい。依存更新だけのコミットをリリースのコミットに混在させない。
 
@@ -168,6 +169,7 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 - **変更履歴は `VERSION.md` に置く**。`README.md` には変更履歴の本文を書かず、`VERSION.md` への参照だけを置く。リリース時は `VERSION.md` の先頭へ新しいバージョンの節を追加し、`README.md` は触らない (バージョン更新そのものは `Cargo.toml` / `worker_entry/Cargo.toml` / `Cargo.lock` / `about-probe/Cargo.lock` / `Third-Party-License*.md` に行う)。
 - **版数の基準は GitHub の tag / Release とする**。ローカルの `Cargo.toml` や `VERSION.md` に未リリースの次版が書かれていても、それを公開済みとしてさらに版数を進めない。ユーザーから「バージョンを上げて」と指示されたら、GitHub の最新 tag / Release の次の版をリリースする（例: ローカルが 0.4.18 でも GitHub の最新が v0.4.17 なら v0.4.18 でリリースする）。公開前に追加する機能・修正・ツアーは同じ未リリース版へまとめる。ユーザーが版数を指定した場合はその指定を優先する（2026-10-17: 公開済み v0.4.12 に対する次版は v0.4.13）。
 - タグ作成はユーザーがバージョン番号を明示した場合だけ行う。`main` へ統合した後、`main` 上でのみタグ作成を許可する。タグは `main` のリリースコミットを指すようにし、作成後に push する。
+- **リリース CI は前の実行が終了してから起動する**。タグ push・手動起動・再実行の前に GitHub Actions の `Release` を確認し、タグやブランチを問わず未終了の run があれば、完了を待つか、やり直す run を `gh run cancel <run-id>` で止めてから `completed` になったことを確認する。キャンセル要求の受理だけでは次を起動しない。`release.yml` は同じ Certum 署名資格情報を使う全 run を固定の `narou-release` グループで直列化し、実行中の run を自動キャンセルしない。古いタグの workflow にはこの制御がない場合もあるため、起動前確認は省略しない。
 - 実装が一区切りついたら、機能単位で git commit する。無関係な変更をひとつの commit に混ぜず、レビューやロールバックがしやすい粒度に分ける。
 - commit 前には `git diff` / `git status` を確認し、ユーザー由来または別作業由来の変更を混ぜない。意図しない整形差分、改行だけの変更、import 並び替えだけの変更を含めない。
 - commit メッセージは英語の短い命令形または要約形にする。例: `Fix web download concurrency`, `Document release setup steps`。
@@ -392,6 +394,16 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - 後方互換: 旧ライブラリからの自動取込と `narou db export-yaml` によるロールバックを保証。`narou setting narou-compat=true` で `.narou/*.yaml` を維持する前方互換モードあり (既定 OFF)。`export-yaml --in-place` は実位置へ書き戻して YAML モードへ復帰する
 - **索引は SQLite モードでも全件データから作り直す (2026-09 修正)**: `Database::refresh` / `update_records` はリレーショナル側のレコードから `IndexStore` を再構築する。`get_by_toc_url` / `find_by_title` はこの索引しか見ないため、退避済みの `database_index.yaml` をそのまま使うと登録済み URL の再ダウンロードが重複レコードになっていた (issue #30)。ファイル出力は従来どおり (`narou-compat` 時のみ書き出し、通常の SQLite モードでは書かない)
 - **凍結状態も保存先は 1 つ (2026-10 修正、issue #35)**: YAML 管理は `.narou/freeze.yaml`、SQLite 管理は `app_state('inv','freeze')` で、どちらも `Inventory::update_yaml` を通す (`narou freeze` / `download --freeze` / Web UI の freeze 操作)。以前は `freeze` がファイルを直接書いており、SQLite 側の状態が更新されないうえ、次回起動のレガシー取込がその断片で在庫を丸ごと置換して他の凍結を失わせ、`freeze.yaml.imported-*` を増やし続けていた。取込は**和集合**になり (`state::merge_freeze_payload`)、SQLite では内容が `frozen_novels` へ投影される (`repository::sync_frozen_novels`、レコード取込後に `StateDb::resync_frozen_novels` で再投影) ため、状態検索式 (`status_search_expression.sql`) と `narou list` が一致する。既に失われた凍結は `narou db repair-freeze [--dry-run]` が `freeze.yaml.imported-*` の和集合から復旧する (解除はしない)。回帰テストは `tests/freeze_sqlite_state.rs`
+- **ゲートの読み取りは書き戻しをしない (issue #58, 2026-11-24)**: `NativeObjectStore` のネームスペースゲート (`小説データ/.objects/.narou-transfer/.gate/*`) は、従来 **読み取り系でも毎回 atomic write + fsync で書き戻していた**。変換はリース付き読み取りを 1 ファイルごとに行うため、話数の多い小説では convert が 10〜30 倍遅くなっていた (HDD 顕著)。`with_reader_gate_read` が新設され、`read_stream_leased` / `open_leased_asset` / `open_local_leased_asset` / `gate_info` は共有リーダーロックでの読み取りのみになり、書き戻すのは `admit_reader` / `renew_reader` / `release_reader` / `rebind_writer` / `close_gate` / `capture_writer` などの真の変異系だけになった。唯一の読み側書き戻しは `Superseded` の `migrated` 回復書き込み。**Writer 捕捉 (`NovelAccessFence::capture_writer`) は従来どおり write-back 経路 (`with_reader_gate`) でゲートファイルを生成する** (`namespace_state_locked` / origin bind が直接読むため、生成しないと新規作成が `Io(NotFound)` で失敗する)。
+- **変換スナップショットは Fs 実体をハードリンクする (issue #58)**: `materialization::copy_asset` は `ObjectStore::native_source_path` が返す実ファイルを `std::fs::hard_link` でコピーする。canonical 書き込みは temp+rename の atomic なので、リンクした inode はリースが認めた世代を保持する。Fs 以外 (SQLite 本文・S3 挿絵など `native_source_path` が `None` の側) は従来どおり `read_stream_leased` で逐次コピーする。`native_source_path` は `ObjectStore` の既定 `None` で、`NativeObjectStore` / `NativeStore::Fs` / `SplitStore` (ペア解決後の側に転送) が返す。
+- **no-change 更新の冪等書き込みを省く (issue #58)**: `save_toc` はシリアライズ済みバイト列が格納済みと一致するとき書き戻しをスキップする。`Downloader::download` の既存レコード upsert も `updated == existing` なら `apply_batch_guarded` を呼ばない (レコード比較のみ、`last_check_date` を含む別経路の書き込みは従来どおり)。
+- **canonical パスの大文字小文字 (issue #58 の調査で判明)**: Windows で CWD 綴り (`WebNovel`) と `resolve_existing_path_components` が返す on-disk 大文字小文字 (`Webnovel`) がずれると `Path::strip_prefix` が失敗し、`private_output_path` が正規の変換出力を「canonical 書き込み」と誤判定して `require_private_path` に落ちていた。`commands/convert.rs` の `private_output_path` は直接 strip に失敗したときだけ canonicalize 済みの両者で strip を再試する。
+- **ゲート走査は seqlock カウンタでキャッシュする (issue #58, 2026-11-25)**: 変更のない小説 1 件の update ごとに `.gate/` 全件走査 (ファイル 1 件ずつ open+read+parse) が 3 回走っていた (capture の `assert_source_namespace`、`update_records` の `record_claim_guard_conn`、ダウンロード経路)。報告者規模 (79 作品・HDD) では 1 作品あたり数秒の読み取りコストになる。
+  - **カウンタ**: `小説データ/.objects/.narou-transfer/gate-revision` に 64bit 整数を atomic rename で書く。**奇数 = 変異が進行中または crashed、偶数 = 全て公開済み**。`write_gate_file` が「走査対象の投影 (owner/epoch/origin/migrated) が変わったときだけ」奇数へ進めて書き込み、確定後に偶数へ戻す (seqlock)。 Writers は必ず **namespace ロック → revision ロック** の順で取得する (逆順は禁止)。
+  - **キャッシュ**: `native::object_store::FS_GATE_SCAN_CACHE` (プロセス内 `HashMap<archive_root, (revision, gates)>`)。走査は revision が偶数のときだけキャッシュを再利用し、**走査の前後で revision が同じ**ことを確認してから保存する。奇数 (crashed) の間はキャッシュを使わず、その値は次の実変異 writer が sealing する。crash しても「古すぎる結果を出さない」ことはなく、最悪でも従来の毎回走査に退行する。
+  - **走査に影響する差分だけを無効化**: `content_revision`・reader lease・`updated_at` だけの書き込み (通常の内容保存) はカウンタを進めない。`owner` / `epoch` / `origin_url_fold` / `migrated` / ファイルの有無が変わったときだけ進む。
+  - **DB アクセス削減**: `visit_namespace_gates` は handoff テーブルを行ごとに 2 クエリしていたのを、テーブルごとに 1 クエリ (存在確認 + 実体取得) に変えた。`fs_gate_handoffs` / `native_gate_handoffs` の判定は旧 `read_fs_gate_handoff` / `read_sql_gate_handoff` と同一の述語 (epoch 一致・origin 一致・regress は fail closed) を再現する。
+  - **ゲート書き込みは `write_gate_file` に集約**: `.gate/` への書き込み (with_gate / with_reader_gate の heal / adopt / migrate / retire / invalidate / origin bind) はすべて `write_gate_file` を通す。`.gate.pending/`・`.proof/`・ステージ台帳は走査対象外なのでカウンタ不要。
 
 ### プラットフォーム抽象化 (Phase 1-8 実装完了、2026-08)
 - **設計資料**: `docs/platform-abstraction.md` — Cloudflare Workers 対応のための全面プラットフォーム抽象化。Phase 4のsmall object / large asset境界、logical key、native mapping、remaining native FS、Phase 7のD1/Worker read-only adapter、Phase 8のQueue/crawler/scheduler境界も記録。
@@ -490,7 +502,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **変換の future は `Send`** (2026-10 修正): 調査ログ用に `NovelConverter` が保持する `Inspector` は `Arc<parking_lot::Mutex<Inspector>>` で共有する。`Rc<RefCell<_>>` のままだと `ConvertService::convert_and_store` / `convert_only` の future が非 `Send` になり、並列実行へ渡すと実行時 panic する (clippy `future_not_send` で検出)。非 `Send` の future があるときは `clippy::future_not_send` を ignore するのではなく、型を `Send` にして解消する。
 
 ### AozoraEpub3_Lite 組み込みエンジン (lite feature, 2026-09)
-- pin: `aozora_epub3_lite` = `cf234f569298f60a2f149d16ebb0643a3ba8fe01` (v0.1.6)。immutable source・エントリ逐次書き出し・有界画像変換に対応。更新時は Cargo 経由で git revision を指定し、`cargo update -p aozora_epub3_lite` と native / Worker の実出力を検証する。
+- pin: `aozora_epub3_lite` = `4ad439cd08acbdbb73f5b3a9fccd1989648af518` (v0.2.0)。immutable source・エントリ逐次書き出し・有界画像変換に対応。更新時は Cargo 経由で git revision を指定し、`cargo update -p aozora_epub3_lite` と native / Worker の実出力を検証する。v0.2.0 は標準外字フォント (濁点・半濁点の GlyphWiki 1 文字フォント 222 個) をクレートに内蔵し (`embedded-gaiji` feature、既定有効)、使用したフォントだけを `item/gaiji/` に埋め込む。解決順はメモリ登録 (`register_gaiji_font_bytes`) → `gaiji/` ファイル → 内蔵で、同梱のフォントは Java 版の `gaiji/dakuten/*.ttf` とバイト同一。破壊的変更は `EpubAsset::data` の `Option<EpubEntryData>` 化 (構造体リテラルのみ影響。`EpubAsset::new` / `lazy` と `as_deref()` は不変) と `append_gaiji_assets` のエラー型 (`std::io::Error`) で、narou の利用形 (new/lazy のみ) には触れない。v0.1.7 の画像圧縮 (`ImageCompress`) と `jpeg-encoder` 化は narou の設定 (`convert.image-compress`) で制御し、既定 OFF で byte パリティを維持する。
 - Worker の `download.epub` は `worker_entry/src/epub_stream.rs` → `src/epub_lite_stream.rs` を通り、変換テキスト・XHTML を stage から読み、完成した EPUB や画像エントリ全体を保持せずチャンクを流す。Lite の文法・画像計画を Native と共有し、画像の透過・16 bit・アニメーションの全フレームと表示時間を維持する。画像 codec の作業領域は事前に見積もり、巨大 PNG は行単位で処理する。
 - 組み立ては Lite CLI (`main.rs::convert_input`) と同じ公開 API を使う。独自実装 (挿絵の連番化・外字フォント収集・UUID 生成) は持たない。
   - `config_for(aozoraepub3dir)` = `AozoraConfig::load_from_dirs([dir], <dir>/AozoraEpub3.ini)`。Java 版と同じ注記表・外字フォント・INI を読む。INI が無ければ `preset/AozoraEpub3.ini.default` 相当のフラグ。
@@ -500,8 +512,9 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - `preset/AozoraEpub3.ini.default` も `include_str!` し、`aozoraepub3dir` が無いときの既定にする (`IniSettings::parse` → `AozoraConfig::from_ini`)。Java 版は常にこの INI (init がインストール先へコピーしたもの) を読むため、外部 AozoraEpub3 が無い環境でも `TitlePage` / `CoverPage` / `SpaceHyphenation` / `DakutenType` などのフラグが一致する。実測: 資産なしでも Java と 419/423 バイト一致。
 - **利用者設定と同梱の既定値は別ファイル (issue #45 の続き, 2026-10)**: `preset/` の設定は「利用者が作る `AozoraEpub3.ini` / `custom_chuki_tag.txt`」と「配布物が持つ `AozoraEpub3.ini.default` / `custom_chuki_tag.txt.default`」に分けた。**利用者設定は配布物に同梱しない** (`scripts/package-release.ps1` が `preset/` から除外する / `.github/workflows/build-linux.yml` も `.default` だけを配置する) ので、どのバージョンのセルフアップデートでも書き換わらない。`src/bin/updater.rs` も `preset/AozoraEpub3.ini` と `preset/custom_chuki_tag.txt` は既存があれば上書きしない。実行時の解決順は「利用者設定 → 同梱の既定値 → 埋め込みの既定値」で、共通定義は `src/preset.rs` に置く。
 - 同梱 `replace.txt` は読み込まない (削除済み)。Java は narou.rb 構成では `replace.txt` を持たない (配布物は `replace_sample.txt`) ため、読み込むと `－`→`―` など不要な文字置換が入り Java とずれる。
-- 残差: 外字フォント (`gaiji/dakuten/*.ttf`) は `aozoraepub3dir` が無いと格納できない。`AozoraConfig::gaiji_fonts` がパス指定のため、同梱資産 (バイト列) からは渡せない。Java は濁点外字に `<span class="glyph u30fc-u309a">` を出すが Lite は素の文字になる (この差は外字を使う小説でのみ発生)。
+- ~~残差: 外字フォント~~ (v0.2.0 で解消): 以前は `aozoraepub3dir` が無いと濁点外字が `<span class="glyph …">` にならず素の文字に落ちていたが、v0.2.0 の内蔵フォントで資産無しでも Java と同じく glyph span + フォント埋め込みになる (`src/epub_lite.rs` の `dakuten_gaiji_embedded_without_assets_dir` テストで固定)。narou の DMincho (`<span class="dakuten">` + `fonts/DMincho.ttf`、カスタム注記 `※［＃濁点］` 系) とは別系統で、上流の glyph 機構は `※［＃U+XXXX］` 系の外字と `DakutenType=2` の合成不能な濁点を担当する。
 - **フォント (濁点フォント / 本文フォント)**: 外部ツールには `DakutenFontGuard` が `aozoraepub3dir/template/OPS/fonts/DMincho.ttf` と `css_custom/vertical_font.css` を流し込んで効かせる。組み込み (Lite) にはその経路が無いので、narou は同じ内容を `EpubBuildOptions::extra_assets` の `style/vertical_font.css` + `fonts/DMincho.ttf` として渡し、crate 側が本文 (`item/xhtml/*.xhtml`) からその CSS をリンクする (組み込み CSS より後ろに置くので同じ詳細度ならこちらが勝つ)。設定 `convert.epub-font` (`auto` / `always`) で選び、`always` は本文全体を `DakutenAokinMincho` で組む — U+3000 (全角スペース) を描けない Reader (超縦書き など) 向けの回避策で、`auto` は従来どおり濁点注記のある小説だけ。
+- **挿絵の JPEG 圧縮 (Lite v0.1.7 由来, 2026-11)**: 設定 `convert.image-compress` (既定 OFF) で透過の無い静止画の PNG / BMP / WebP を JPEG へ変換し、JPEG は元より小さい場合だけ再圧縮する。`convert.image-jpeg-quality` (既定 80) / `convert.image-max-width` / `convert.image-max-height` (縮小上限、圧縮と独立) も同じ解決系で読む。解決は `epub_lite::image_compress_options_from` (local → global) が唯一の実装で、INI への写像は `image_compress_ini_pairs` / `ini_with_overrides`、外部 Lite exe への INI 差し替えは `device.rs::prepare_rotate_image_ini` (RotateImage と共用に一般化済み)。アニメーションと透過画像は形式を変えない (うごイラは従来どおり APNG)。Lite 上流が JPEG エンコーダを `jpeg-encoder` クレート (pure Rust, 4:2:0) へ切り替えたため、narou も streaming 経路の JPEG は同じクレートでエンコードする (バイト一致のため)。streaming 経路 (Worker) では透過判定は `compress_probe` (PNG color type 0/2/3 は tRNS のヘッダ走査、4/6 と BMP / WebP は 1 回デコードしてピクセル走査、アニメーション検出で除外)、JPEG 変換は `prepare_image` 内の `jpeg_still`、EPUB 内パスの `.jpg` リネームは `apply_jpeg_renames` (Lite `collect_assets` と同じ規則。cover の参照も追従する) が core にあり、`worker_entry/src/epub_stream.rs` がそれらを配線する。**デコード後の画像の透過判定は変換後のピクセルに対して行う Lite 上流と違い、streaming ではプローブ時の入力ピクセルで判定する** (実用上は同一。変換で透過が増減しないため)。JPEG 再圧縮の「変わったか」判定は Lite の幾何フラグの代わりに変換前後のピクセルバイト列ハッシュの比較で行う。`narou setting` / Web UI 設定ページ「一般」タブから切替できる。Java 版 AozoraEpub3.jar にはこの機能が無いので対象外。
 - **注意**: `aozoraepub3dir` を設定すると CLI は外部ツール (jar / Lite exe) を優先する (narou.rb と同じ)。エンジンは設定 `convert.epub-engine` (値: `auto` / `lite` / `external`) で選ぶ。解決順は環境変数 → ローカル設定 → グローバル設定で、ローカルの `lite` はグローバルの `aozoraepub3dir` より優先する (issue #42 追記)。未設定 = `auto` は従来どおり外部があれば外部・無ければ組み込み、`lite` は組み込みを強制 (組み込み入りでビルドされていなければエラー)、`external` は外部を強制する。設定ページの「一般」タブからも切り替えられ、Web UI の変換は子プロセスで走るためその設定がそのまま効く。1 回だけ試すときは環境変数 `NAROU_RS_EPUB_ENGINE=lite|external` (`builtin` / `java` も可) で上書きできる。
 - 実データ検証 (2026-09-15, v0.1.3): `WebNovel` の n0421du (401 セクション) で Java 版と **422/423 ファイルがバイト完全一致**、挿絵入りでも **425/426 がバイト完全一致**（単ページ画像化・連番・表紙処理を含む）。残差は `dcterms:modified` のみ（Java はローカル時刻に `Z`、Lite は UTC。Lite 側の意図的な非再現）。
 - 検証手順は `docs/aozora_lite_evaluation_2026-08-23.md` の「更新 (2026-09-15)」節。
@@ -558,11 +571,11 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 
 ### Worker の CI デプロイ (2026-09)
 
-- `.github/workflows/platform.yml` の `worker-deploy-{develop,production}`。きっかけは
-  `develop` push / タグ push（+ 手動 dispatch）。staging 環境は持たない。GitHub Environments は
-  用途で `Cloudflare`（Workers の secret と vars）と `CodeSining`（release の署名）の 2 つだけを使い、
-  target は `NAROU_DEPLOY_TARGET` で切り替える（一覧は
-  `docs/cloudflare-workers-migration-plan.md` §2.2.8）。
+- `.github/workflows/platform.yml` の `worker-deploy-{develop,production}` は、`develop` push で
+  develop へ、`main` push で production へ配備する。手動で production を選ぶ場合も `main` に限る。
+  いずれも同じ run の必須検査が通ってから配備し、リリースタグは検証だけを走らせる。
+  staging は持たず、GitHub Environments は `Cloudflare`（Workers）と `CodeSining`（署名）を用途別に使う。
+  target は `NAROU_DEPLOY_TARGET` で切り替える（`docs/cloudflare-workers-migration-plan.md` §2.2.8）。
 - 実体は `worker_entry/ci/deploy_worker.py`（provision → render → migrate → secret 投入 → deploy → smoke）。
   D1/Queue は環境名から導出して冪等に作るので、初回デプロイでも手作業が要らない。
 - 資格情報が無いリポジトリではデプロイだけ理由付きで省略する（テストは走る）。
@@ -729,8 +742,8 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - `worker_entry/tests/run.mjs` … ビルド → ローカル D1 へ migration → `wrangler dev` → 契約テスト。
   `.dev.vars`（無ければ `NAROU_ADMIN_TOKEN` を書き込む）と `wrangler.test.toml`（`wrangler.toml` から
   `[build]` を外した生成物）は gitignore 済み。
-- CI: `.github/workflows/platform.yml` の `worker-contract`（push で実行）。デプロイは手動トリガーの
-  `worker-deploy`（environment ゲート）で、必要な secret/vars はワークフローのコメント参照。
+- CI: `.github/workflows/platform.yml` の `worker-contract`。`worker-deploy-*` は契約テストを含む
+  必須検査の通過後に動く。配備トリガーは「Worker の CI デプロイ」を参照。
 
 ### Worker 内の変換 (2026-09)
 
@@ -776,6 +789,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - ハーメルン R18 (h.syosetu.org) は Cloudflare の managed challenge 配下にあり、ブラウザが必ず送る `Sec-Fetch-*` が無いリクエストは `403` + `Cf-Mitigated: challenge` で弾かれる。`webnovel/syosetu.org.yaml` の `headers:` で実ブラウザ相当の `Sec-Fetch-*` / `Upgrade-Insecure-Requests` / `Accept` / `Accept-Language` を明示して回避する（2026-09 対応）。
 - 同じホストで reqwest は 403、libcurl は 200 を返す（TLS/HTTP クライアント差）。そのため `send_manual`（リダイレクトを自前で辿るモード）も curl ティアを先に試すようにした。以前は reqwest 固定で、curl は 4xx/5xx 時のリダイレクト探索にしか使っておらず、challenge 下のサイトで本文ごと 403 になっていた。
 - Arcadia: `href` の `&amp;` デコード修正により本文取得修正済み
+- 暁 (`www.akatsuki-novels.com`, 2026-11-23 対応): リニューアル後の新基盤に合わせた定義を維持している。目次は「全N話 ・完結」行から `nt` (完結→`end`) と `ga` (話数) を取る (短編・連載は `・完結` が出ないので `nt` 未一致＝未完結扱い)。`/novels/view/N` の作品ページ URL もダウンロード対象 (PR #56)。作者追跡は `/users/aknXXXX` の「投稿作品」セクション内リンクだけを拾う (`author_novel_pattern` は `font-semibold` クラスで区別し、お気に入り作品のリンクを取り込まない)。R-18 作品は全ページが `302 → /novels/adult_check?back=<元URL>` へ跳ぶ年齢ゲート (一覧自体は `/novels/adult`、一般ページからリンクなし)。実効 Cookie は `akatsuki_adult_allowed` (7 日、CSRF 付き POST で発行) で、`login_pattern` の壁検出 → 保存ログインリトライで進む。旧基盤の `CakeCookie[ALLOWED_ADULT_NOVEL]` は無効なため定義から削除した。ゲートはサイト定義 `url:` に一致しないため、リダイレクト先がどの定義にも一致しない場合は元の `toc_url` を保持する (旧実装はゲート URL を採用し、認証リトライがゲートへ送られて必ず失敗していた。`src/downloader/mod.rs` の `redirected` 分岐)。`cookie_session: true` でリダイレクト経路のセッション Cookie を保持する (`cookie_session` / `preserve_missing_sections` は他の真偽値キーと同じく `yes/no/on/off` も受理する)。本文は CSS の `whitespace-pre-line` で生改行が段落を表すため、`preprocess:` DSL で生改行を `<br>` へ変換してから `body_pattern` で読む (生改行のまま拾うと `to_aozora` が改行を落とし段落が 1 行に潰れる)。
 
 ### YAML駆動サイト定義
 - 2026-05: 完了。`kakuyomu_preprocess` ハードコードは除去され、YAML の `preprocess:` DSL ブロック + pest 文法 + セーフインタプリタで駆動される。

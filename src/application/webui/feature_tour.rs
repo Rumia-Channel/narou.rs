@@ -259,6 +259,18 @@ pub const FEATURE_TOURS: &[FeatureTourEntry] = &[
             "サイトのブラウザ確認などにより、取得できない場合があります。",
         ],
     },
+    FeatureTourEntry {
+        version: "0.6.15",
+        title: "EPUB の挿絵圧縮に対応",
+        body: "EPUB 変換時の挿絵圧縮に対応しました (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。既定はオフです。",
+        items: &[
+            "環境設定の「一般」タブ、または `narou setting convert.image-compress=true` で有効化できます。",
+            "透過の無い PNG / BMP / WebP の挿絵は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用します。写真系の挿絵が多い作品では EPUB の容量を大きく減らせます。",
+            "圧縮率は `convert.image-jpeg-quality` (既定 80)、解像度の上限は `convert.image-max-width` / `convert.image-max-height` で調整できます。",
+            "組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker の EPUB ダウンロードに効きます。JPEG への変換自体は Lite 版の機能です。",
+            "Java 版 AozoraEpub3.jar は JPEG 変換の機能を持ちませんが、インストール先の `AozoraEpub3.ini` で `ResizeW` / `ResizeH` を `1` にし `ResizeNumW` / `ResizeNumH` の幅高さを設定すると、超過画像を縮小して同様に容量を減らせます (縮小時の JPEG 品質は `JpegQuality`)。"
+        ],
+    },
 ];
 
 /// 現在のバージョンまでに存在するツアー (表示対象になり得る全件)。
