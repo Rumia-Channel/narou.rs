@@ -13,6 +13,9 @@
 # `about-probe/Cargo.toml` (the same `narou_rs` without `lite`) and accepts no
 # GPL at all.
 
+# `IJG` is in the scan because aozora_epub3_lite 0.1.7 depends on jpeg-encoder
+# (`(MIT OR Apache-2.0) AND IJG`). It is permissive (BSD-like), so accepting it
+# does not widen copyleft.
 accepted = [
     "MIT",
     "Apache-2.0",
@@ -27,6 +30,7 @@ accepted = [
     "CC0-1.0",
     "CDLA-Permissive-2.0",
     "MPL-2.0",
+    "IJG",
 ]
 
 targets = [

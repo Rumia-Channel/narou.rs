@@ -103,11 +103,12 @@ dependencies = [
 
 [[package]]
 name = "aozora_epub3_lite"
-version = "0.1.6"
-source = "git+https://github.com/Rumia-Channel/AozoraEpub3_Lite?rev=cf234f569298f60a2f149d16ebb0643a3ba8fe01#cf234f569298f60a2f149d16ebb0643a3ba8fe01"
+version = "0.1.7"
+source = "git+https://github.com/Rumia-Channel/AozoraEpub3_Lite?rev=c6614d9a8793b61064d9732b248be9dd21395f4c#c6614d9a8793b61064d9732b248be9dd21395f4c"
 dependencies = [
  "encoding_rs",
  "image",
+ "jpeg-encoder",
  "js-sys",
  "md5",
  "png",
@@ -1650,6 +1651,12 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+
+[[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
 
 [[package]]
 name = "js-sys"

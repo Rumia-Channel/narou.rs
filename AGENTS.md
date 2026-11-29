@@ -502,7 +502,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **変換の future は `Send`** (2026-10 修正): 調査ログ用に `NovelConverter` が保持する `Inspector` は `Arc<parking_lot::Mutex<Inspector>>` で共有する。`Rc<RefCell<_>>` のままだと `ConvertService::convert_and_store` / `convert_only` の future が非 `Send` になり、並列実行へ渡すと実行時 panic する (clippy `future_not_send` で検出)。非 `Send` の future があるときは `clippy::future_not_send` を ignore するのではなく、型を `Send` にして解消する。
 
 ### AozoraEpub3_Lite 組み込みエンジン (lite feature, 2026-09)
-- pin: `aozora_epub3_lite` = `cf234f569298f60a2f149d16ebb0643a3ba8fe01` (v0.1.6)。immutable source・エントリ逐次書き出し・有界画像変換に対応。更新時は Cargo 経由で git revision を指定し、`cargo update -p aozora_epub3_lite` と native / Worker の実出力を検証する。
+- pin: `aozora_epub3_lite` = `c6614d9a8793b61064d9732b248be9dd21395f4c` (v0.1.7)。immutable source・エントリ逐次書き出し・有界画像変換に対応。更新時は Cargo 経由で git revision を指定し、`cargo update -p aozora_epub3_lite` と native / Worker の実出力を検証する。v0.1.7 は画像圧縮 (`ImageCompress` / `--compress`、透過なし PNG/WebP の JPEG 化と JPEG の再圧縮) と JPEG エンコーダの `jpeg-encoder` 化を追加したが、いずれも既定 OFF で byte パリティを維持する。narou 側は `collect_assets` の `compress` 引数に `false` を固定で渡し (`src/epub_lite.rs`)、Java 版との出力一致を優先する — 有効化する場合は出力差をユーザーが選べる設定として設計すること。
 - Worker の `download.epub` は `worker_entry/src/epub_stream.rs` → `src/epub_lite_stream.rs` を通り、変換テキスト・XHTML を stage から読み、完成した EPUB や画像エントリ全体を保持せずチャンクを流す。Lite の文法・画像計画を Native と共有し、画像の透過・16 bit・アニメーションの全フレームと表示時間を維持する。画像 codec の作業領域は事前に見積もり、巨大 PNG は行単位で処理する。
 - 組み立ては Lite CLI (`main.rs::convert_input`) と同じ公開 API を使う。独自実装 (挿絵の連番化・外字フォント収集・UUID 生成) は持たない。
   - `config_for(aozoraepub3dir)` = `AozoraConfig::load_from_dirs([dir], <dir>/AozoraEpub3.ini)`。Java 版と同じ注記表・外字フォント・INI を読む。INI が無ければ `preset/AozoraEpub3.ini.default` 相当のフラグ。
