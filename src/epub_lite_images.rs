@@ -229,11 +229,257 @@ pub async fn image_metadata(store: Arc<dyn AssetStore>, key: ObjectKey, size: u6
     Ok(value.map(|(width, height)| ImageDimensions { width, height }))
 }
 
+/// 圧縮 (`ImageCompress`) で JPEG 出力になることを計画段階で判定する。
+/// AozoraEpub3_Lite `image::compresses_to_jpeg` の streaming 版:
+/// 透過の無い静止画の PNG / BMP / WebP が変換対象で、GIF とアニメーションは
+/// 対象外。JPEG 入力は変換ではないのでここでは false (再圧縮の判定は
+/// [`prepare_image`] 側が media type から行う)。
+///
+/// PNG は color type 0/2/3 なら tRNS をヘッダ走査だけで判定し、4/6 だけ
+/// デコードしてピクセルを走査する (生成系の挿絵は RGBA だが実は不透明な
+/// ことが多いため)。WebP / BMP はデコードして走査する。読めないデータは
+/// 「透過あり (= 変換しない)」側に倒し、元のバイト列を残す安全側にする
+/// (Lite の `decode_scan_opaque` と同じフォールバック)。
+pub async fn compress_probe(store: Arc<dyn AssetStore>, source: &StagedAsset, media: &str) -> Result<bool> {
+    match media {
+        // JPEG / GIF は JPEG 変換の対象外 (Lite `converts_to_jpeg` と同じ)。
+        "image/jpeg" | "image/gif" => Ok(false),
+        "image/png" => png_compress_probe(store, source).await,
+        "image/webp" => {
+            let input = Input::stream(store.clone(), source.key.clone(), source.size).await?;
+            let (bytes, _) = read_all_bytes(input).await?;
+            // アニメーション WebP は変換しない (Lite `is_animated` と同じ)。
+            if webp_vp8x_flags(&bytes).is_some_and(|flags| flags & 0x02 != 0) {
+                return Ok(false);
+            }
+            decode_scan_opaque_result(&bytes, ImageFormat::WebP)
+        }
+        // BMP はアルファを持たない扱い (Lite の `scan_opaque` で alpha 無しは true)。
+        "image/bmp" => {
+            let input = Input::stream(store.clone(), source.key.clone(), source.size).await?;
+            let (bytes, _) = read_all_bytes(input).await?;
+            decode_scan_opaque_result(&bytes, ImageFormat::Bmp)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// PNG の JPEG 変換判定。チャンクをヘッダ走査し、color type 0/2/3 なら
+/// tRNS だけで判断する (Lite `png_opaque` と同じ保守的ルール: パレットは
+/// alpha < 255 のエントリ、gray/RGB は tRNS の存在自体を透過ありと見なす)。
+/// acTL があればアニメーションなので変換しない。
+async fn png_compress_probe(store: Arc<dyn AssetStore>, source: &StagedAsset) -> Result<bool> {
+    let mut input = Input::stream(store.clone(), source.key.clone(), source.size).await?;
+    if input.bytes(8).await? != b"\x89PNG\r\n\x1a\n" {
+        return Ok(false);
+    }
+    let mut color_type = None;
+    let mut transparent = false;
+    let mut animated = false;
+    loop {
+        if input.position == input.size { break; }
+        let header = input.bytes(8).await?;
+        let length = be32(&header[..4]) as usize;
+        let kind: [u8; 4] = header[4..8].try_into().unwrap();
+        match &kind {
+            b"IHDR" if length >= 10 => {
+                let payload = input.bytes(length + 4).await?;
+                color_type = Some(payload[9]);
+            }
+            b"tRNS" => {
+                let mut left = length;
+                while left > 0 {
+                    let bytes = input.bytes(left.min(CHUNK)).await?;
+                    if bytes.iter().any(|alpha| *alpha != 255) {
+                        transparent = true;
+                    }
+                    left -= bytes.len();
+                }
+                input.bytes(4).await?; // CRC
+            }
+            b"acTL" => {
+                animated = true;
+                input.skip((length + 4) as u64).await?;
+            }
+            b"IDAT" => break,
+            _ => {
+                input.skip((length + 4) as u64).await?;
+            }
+        }
+    }
+    if animated {
+        return Ok(false);
+    }
+    match color_type {
+        Some(0 | 2 | 3) => Ok(!transparent),
+        Some(4 | 6) => {
+            let input = Input::stream(store.clone(), source.key.clone(), source.size).await?;
+            let (bytes, _) = read_all_bytes(input).await?;
+            decode_scan_opaque_result(&bytes, ImageFormat::Png)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// WebP の VP8X チャンクのフラグバイト (ALPH/ANIM 等)。Lite の同名関数と同じ。
+fn webp_vp8x_flags(data: &[u8]) -> Option<u8> {
+    if data.len() < 30 || !data.starts_with(b"RIFF") || &data[8..12] != b"WEBP" {
+        return None;
+    }
+    if &data[12..16] != b"VP8X" {
+        return None;
+    }
+    Some(data[20])
+}
+
+/// デコードして全ピクセルのアルファが不透明か走査する。デコード不能は
+/// 「透過あり」側 (false = 変換しない) で Lite と同じ安全側に倒す。
+fn decode_scan_opaque_result(bytes: &[u8], format: ImageFormat) -> Result<bool> {
+    let image = match decode_pixels(bytes, format, bytes.len() as u64) {
+        Ok(image) => image,
+        Err(_) => return Ok(false),
+    };
+    Ok(scan_opaque_pixels(&image))
+}
+
+/// 全ピクセルのアルファが不透明か (Lite `scan_opaque` と同じ規則)。
+fn scan_opaque_pixels(image: &DynamicImage) -> bool {
+    if !image.color().has_alpha() {
+        return true;
+    }
+    match image {
+        DynamicImage::ImageLumaA8(buffer) => buffer.pixels().all(|pixel| pixel.0[1] == 255),
+        DynamicImage::ImageRgba8(buffer) => buffer.pixels().all(|pixel| pixel.0[3] == 255),
+        DynamicImage::ImageLumaA16(buffer) => buffer.pixels().all(|pixel| pixel.0[1] == u16::MAX),
+        DynamicImage::ImageRgba16(buffer) => buffer.pixels().all(|pixel| pixel.0[3] == u16::MAX),
+        DynamicImage::ImageRgba32F(buffer) => buffer.pixels().all(|pixel| pixel.0[3] >= 1.0),
+        _ => true,
+    }
+}
+
+/// Input を終端まで読み切る。`Input::bytes` の FRAME_BYTES (16 MiB) 制限を
+/// 受けないよう CHUNK 単位で読み、上限は `admit_image_memory` で管理する。
+async fn read_all_bytes(mut input: Input) -> Result<(Vec<u8>, Input)> {
+    let size = usize::try_from(input.size).map_err(conversion_error)?;
+    admit_image_memory(input.size + STORAGE_PART_BYTES + CODEC_SCRATCH_BYTES)?;
+    let mut out = Vec::with_capacity(size);
+    while out.len() < size {
+        let chunk = input.bytes((size - out.len()).min(CHUNK)).await?;
+        out.extend_from_slice(&chunk);
+    }
+    input.finish().await?;
+    Ok((out, input))
+}
+
+/// jpeg-encoder で 1 枚を JPEG にエンコードする (Lite `encode_jpeg` と同じ
+/// 規則: グレー系は Luma、それ以外は RGB、品質は JpegQuality)。
+fn encode_jpeg_still(image: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
+    use jpeg_encoder::{ColorType, Encoder};
+    let (data, width, height, color_type) = if matches!(
+        image.color(),
+        image::ColorType::L8 | image::ColorType::La8 | image::ColorType::L16 | image::ColorType::La16
+    ) {
+        let gray = image.to_luma8();
+        (gray.into_raw(), image.width(), image.height(), ColorType::Luma)
+    } else {
+        let rgb = image.to_rgb8();
+        (rgb.into_raw(), image.width(), image.height(), ColorType::Rgb)
+    };
+    let width = u16::try_from(width).map_err(|_| conversion_error("image width exceeds JPEG limit"))?;
+    let height = u16::try_from(height).map_err(|_| conversion_error("image height exceeds JPEG limit"))?;
+    admit_image_memory(data.len() as u64 + STORAGE_PART_BYTES + CODEC_SCRATCH_BYTES)?;
+    let mut output = Vec::new();
+    Encoder::new(&mut output, quality)
+        .encode(&data, width, height, color_type)
+        .map_err(|error| conversion_error(format!("JPEG encode failed: {error}")))?;
+    Ok(output)
+}
+
+/// `ImageCompress` 対象の静止画を JPEG へ変換/再圧縮する。Lite `image::process`
+/// の変換経路に対応:
+/// - 変換 (PNG/BMP/WebP → JPEG): ピクセル変換後に無条件で JPEG 化する
+/// - 再圧縮 (JPEG → JPEG): 変換が入った場合は必須なのでそのまま採用、
+///   無変換なら元より小さいときだけ採用する
+///
+/// `to_jpeg` は [`compress_probe`] の判定 (透過の無い静止画) で、JPEG 入力は
+/// 呼び出し側が media type から決める。デコードしたピクセルはこの処理の間
+/// だけ生存し、出力は staged に流して保持しない。
+async fn jpeg_still(
+    store: Arc<dyn AssetStore>,
+    source: &StagedAsset,
+    media: &str,
+    ini: &IniSettings,
+    cover: bool,
+    rotate: i32,
+    scratch: ImageScratch,
+) -> Result<Option<StagedAsset>> {
+    let input = Input::stream(store.clone(), source.key.clone(), source.size).await?;
+    let (bytes, _) = read_all_bytes(input).await?;
+    // Lite `detect_format` と同じくマジックバイトを優先する: 圧縮で
+    // EPUB 上の media type が先に JPEG へ切り替わっていても、入力バイト列は
+    // 元の形式のまま正しくデコードできる。
+    let fallback = match media {
+        "image/png" => Some(ImageFormat::Png),
+        "image/jpeg" => Some(ImageFormat::Jpeg),
+        "image/webp" => Some(ImageFormat::WebP),
+        "image/bmp" => Some(ImageFormat::Bmp),
+        _ => None,
+    };
+    let format = image::guess_format(&bytes).ok().or(fallback)
+        .ok_or_else(|| conversion_error(format!("unsupported compress source: {media}")))?;
+    let image = decode_pixels(&bytes, format, bytes.len() as u64)?;
+    drop(bytes);
+    let mut transform = AnimationTransform::new(ini, cover, rotate);
+    transform.observe(&image).map_err(conversion_error)?;
+    // Lite `transform` の changed 判定と同じ意味を、ピクセルを保持せずに
+    // 得る: 変換前のバイト列のハッシュと変換後を比較する (AutoMargin が
+    // 有効でも実際の余白が無い場合に「変わっていない」と正しく判定できる)。
+    let pre_hash = {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(image.as_bytes());
+        hasher.finalize()
+    };
+    let image = apply_transform(&transform, Arc::new(image))?;
+    let post_hash = {
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(image.as_bytes());
+        hasher.finalize()
+    };
+    let changed = pre_hash != post_hash;
+    let quality = ini.get("JpegQuality").and_then(|value| value.trim().parse::<u32>().ok()).unwrap_or(80).clamp(1, 100) as u8;
+    let encoded = encode_jpeg_still(&image, quality)?;
+    drop(image);
+    let is_jpeg = media == "image/jpeg";
+    if is_jpeg && !changed && encoded.len() as u64 >= source.size {
+        // 無変換の JPEG 再圧縮で小さくならなかった (Lite と同じ採用条件)。
+        return Ok(None);
+    }
+    let staged = store.stage_stream(crate::platform::staging::owned_bytes_stream(encoded)).await?;
+    scratch.remember(staged.key.clone());
+    Ok(Some(staged))
+}
+
+/// `prepare_image` 1 枚分の処理指定。アセット計画 (cover / rotate) と
+/// 圧縮プローブ (to_jpeg) の結果を束ねる。
+pub struct PrepareImageSpec<'a> {
+    /// 変換設定 (`ResizeW` / `RotateImage` / `ImageCompress` / `JpegQuality` 等)。
+    pub ini: &'a IniSettings,
+    /// 表紙として処理するか。
+    pub cover: bool,
+    /// 回転角 (度)。
+    pub rotate: i32,
+    /// 出力が JPEG になることがプローブで確定したか (透過の無い静止画の
+    /// PNG / BMP / WebP)。JPEG 入力の再圧縮判定は media type 側で行う。
+    pub to_jpeg: bool,
+}
+
 /// Returns a staged replacement only when pixels actually change. A two-pass
 /// margin scan uses the immutable source; unchanged animations are never decoded.
 /// Temporary WebP body stages are deleted explicitly (expiry covers cancellation).
-pub async fn prepare_image(store: Arc<dyn AssetStore>, source: &StagedAsset, media: &str, ini: &IniSettings, cover: bool, rotate: i32, scratch: ImageScratch) -> Result<Option<StagedAsset>> {
-    let result = prepare_image_inner(store.clone(), source, media, ini, cover, rotate, scratch.clone()).await;
+pub async fn prepare_image(store: Arc<dyn AssetStore>, source: &StagedAsset, media: &str, spec: PrepareImageSpec<'_>, scratch: ImageScratch) -> Result<Option<StagedAsset>> {
+    let result = prepare_image_inner(store.clone(), source, media, &spec, scratch.clone()).await;
     let keep = result.as_ref().ok().and_then(Option::as_ref).map(|asset| asset.key.clone());
     if let Err(error) = scratch.cleanup(store.as_ref(), keep.as_ref()).await {
         if let Some(key) = keep && store.delete(&key).await.is_ok() { scratch.forget(&key); }
@@ -243,7 +489,15 @@ pub async fn prepare_image(store: Arc<dyn AssetStore>, source: &StagedAsset, med
     result
 }
 
-async fn prepare_image_inner(store: Arc<dyn AssetStore>, source: &StagedAsset, media: &str, ini: &IniSettings, cover: bool, rotate: i32, scratch: ImageScratch) -> Result<Option<StagedAsset>> {
+async fn prepare_image_inner(store: Arc<dyn AssetStore>, source: &StagedAsset, media: &str, spec: &PrepareImageSpec<'_>, scratch: ImageScratch) -> Result<Option<StagedAsset>> {
+    let ini = spec.ini;
+    let (cover, rotate, to_jpeg) = (spec.cover, spec.rotate, spec.to_jpeg);
+    if ini.get_bool("ImageCompress").unwrap_or(false) && (media == "image/jpeg" || to_jpeg) {
+        // Lite `image::process` の圧縮経路: JPEG 入力は再圧縮、透過の無い
+        // 静止画の PNG / BMP / WebP (`to_jpeg`、プローブでアニメーションは
+        // 除外済み) は JPEG へ変換する。
+        return jpeg_still(store, source, media, ini, cover, rotate, scratch).await;
+    }
     let dim = image_metadata(store.clone(), source.key.clone(), source.size, media).await?
         .ok_or_else(|| conversion_error("image dimensions missing"))?;
     if !aozora_epub3_lite::image::needs_pixel_transform(ini, cover, rotate, (dim.width, dim.height)) { return Ok(None); }
@@ -729,7 +983,10 @@ impl Encoder {
                 let mut sink = FrameSink::new();
                 sink.set_limit(frame_output_limit(retained + allocation_bytes(&image))?)?;
                 if *format == ImageFormat::Jpeg {
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut sink, *jpeg_quality).write_image(image.as_bytes(), width, height, image.color().into()).map_err(conversion_error)?;
+                    // jpeg-encoder は同期パス (Lite `encode_jpeg`) と同じ出力を
+                    // 出す。グレーは単チャンネル、それ以外は RGB へ変換する。
+                    let encoded = encode_jpeg_still(&image, *jpeg_quality)?;
+                    std::io::Write::write_all(&mut sink, &encoded).map_err(conversion_error)?;
                 } else {
                     image::codecs::bmp::BmpEncoder::new(&mut sink).write_image(image.as_bytes(), width, height, image.color().into()).map_err(conversion_error)?;
                 }
@@ -778,7 +1035,7 @@ mod tests {
             bytes.extend(encoder.finish().unwrap());
             let source = stage(&store, bytes).await;
             let ini = IniSettings::parse("Gamma=0\nAutoMargin=0\nResizeW=0\nResizeH=0\n").unwrap();
-            let output = prepare_image(store.clone(), &source, "image/png", &ini, false, 90, ImageScratch::default()).await.unwrap().unwrap();
+            let output = prepare_image(store.clone(), &source, "image/png", PrepareImageSpec { ini: &ini, cover: false, rotate: 90, to_jpeg: false }, ImageScratch::default()).await.unwrap().unwrap();
             let mut decoder = Decoder::open(store.clone(), output.key.clone(), output.size, "image/png", ImageScratch::default()).await.unwrap();
             for index in 1..=2 {
                 let value = decoder.next().await.unwrap().unwrap();
@@ -810,7 +1067,7 @@ mod tests {
             writer.write_image_data(&[0, 255, 0, 255]).unwrap(); writer.finish().unwrap();
             let store = Arc::new(MemoryObjectStore::new());
             let source = stage(&store, bytes).await;
-            let output = prepare_image(store.clone(), &source, "image/png", &IniSettings::parse("").unwrap(), false, 90, ImageScratch::default()).await.unwrap().unwrap();
+            let output = prepare_image(store.clone(), &source, "image/png", PrepareImageSpec { ini: &IniSettings::parse("").unwrap(), cover: false, rotate: 90, to_jpeg: false }, ImageScratch::default()).await.unwrap().unwrap();
             let mut decoder = Decoder::open(store, output.key, output.size, "image/png", ImageScratch::default()).await.unwrap();
             let mut mixed = image::Rgba([255, 0, 0, 255]); mixed.blend(&image::Rgba([0, 0, 255, 128]));
             for (index, delay) in [3, 7, 11].into_iter().enumerate() {
@@ -840,7 +1097,7 @@ mod tests {
             writer.finish().unwrap();
             let store = Arc::new(MemoryObjectStore::new());
             let source = stage(&store, bytes).await;
-            let output = prepare_image(store.clone(), &source, "image/png", &IniSettings::parse("").unwrap(), false, 90, ImageScratch::default()).await.unwrap().unwrap();
+            let output = prepare_image(store.clone(), &source, "image/png", PrepareImageSpec { ini: &IniSettings::parse("").unwrap(), cover: false, rotate: 90, to_jpeg: false }, ImageScratch::default()).await.unwrap().unwrap();
             let mut decoder = Decoder::open(store, output.key, output.size, "image/png", ImageScratch::default()).await.unwrap();
             for (index, color) in [[80, 0, 0, 255], [0, 90, 0, 128], [0, 0, 100, 64]].into_iter().enumerate() {
                 let frame = decoder.next().await.unwrap().unwrap();
@@ -866,7 +1123,7 @@ mod tests {
             *bytes.last_mut().unwrap() ^= 1;
             let source = stage(&store, bytes).await;
             let objects_before = store.len();
-            assert!(prepare_image(store.clone(), &source, "image/png", &IniSettings::parse("").unwrap(), false, 90, ImageScratch::default()).await.is_err());
+            assert!(prepare_image(store.clone(), &source, "image/png", PrepareImageSpec { ini: &IniSettings::parse("").unwrap(), cover: false, rotate: 90, to_jpeg: false }, ImageScratch::default()).await.is_err());
             assert_eq!(store.len(), objects_before);
         });
     }
@@ -884,7 +1141,7 @@ mod tests {
                 bytes.extend(encoder.finish().unwrap());
                 if media == "image/webp" { bytes = riff(bytes).unwrap(); }
                 let source = stage(&store, bytes).await;
-                let output = prepare_image(store.clone(), &source, media, &IniSettings::parse("").unwrap(), false, 90, ImageScratch::default()).await.unwrap().unwrap();
+                let output = prepare_image(store.clone(), &source, media, PrepareImageSpec { ini: &IniSettings::parse("").unwrap(), cover: false, rotate: 90, to_jpeg: false }, ImageScratch::default()).await.unwrap().unwrap();
                 let mut decoder = Decoder::open(store.clone(), output.key, output.size, media, ImageScratch::default()).await.unwrap();
                 for index in 1..=2 {
                     let value = decoder.next().await.unwrap().unwrap();
@@ -914,7 +1171,7 @@ mod tests {
             assert_eq!(expected.dimensions(), (1024, 1024));
             let source = stage(&store, encoded).await;
             let scratch = ImageScratch::default();
-            let output = prepare_image(store.clone(), &source, "image/png", &ini, false, 0, scratch.clone()).await.unwrap().unwrap();
+            let output = prepare_image(store.clone(), &source, "image/png", PrepareImageSpec { ini: &ini, cover: false, rotate: 0, to_jpeg: false }, scratch.clone()).await.unwrap().unwrap();
             let mut stream = store.read_stream(&output.key).await.unwrap().unwrap();
             let mut encoded = Vec::new();
             while let Some(chunk) = stream.next().await { let chunk = chunk.unwrap(); assert!(chunk.len() <= CHUNK); encoded.extend(chunk); }
@@ -956,7 +1213,7 @@ mod tests {
             let source = store.stage_stream(stream).await.unwrap();
             assert!(source.size > 48 * 1024 * 1024);
             let ini = IniSettings::parse("Gamma=0\nAutoMargin=0\nResizeW=0\nResizeH=0\n").unwrap();
-            assert!(prepare_image(store.clone(), &source, "image/png", &ini, false, 0, ImageScratch::default()).await.unwrap().is_none());
+            assert!(prepare_image(store.clone(), &source, "image/png", PrepareImageSpec { ini: &ini, cover: false, rotate: 0, to_jpeg: false }, ImageScratch::default()).await.unwrap().is_none());
             let metadata = image_metadata(store.clone(), source.key.clone(), source.size, "image/png").await.unwrap().unwrap();
             assert_eq!((metadata.width, metadata.height), (512, 512));
             use std::io::{Read, Seek};
@@ -1008,6 +1265,116 @@ mod tests {
             }
             assert_eq!(frames, 48);
             assert_eq!(image.read(&mut [0; 1]).unwrap(), 0);
+        });
+    }
+
+    /// PNG エンコードのテスト用ヘルパ。不透明 / 半透明の小さい PNG を作る。
+    fn png_bytes(rgba: &[[u8; 4]], width: u32) -> Vec<u8> {
+        let height = rgba.len() as u32 / width;
+        let mut out = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut out)
+            .write_image(
+                rgba.iter().flatten().copied().collect::<Vec<u8>>().as_slice(),
+                width, height, image::ExtendedColorType::Rgba8,
+            ).unwrap();
+        out
+    }
+
+    #[test]
+    fn compress_probe_detects_opaque_and_transparent_png() {
+        futures::executor::block_on(async {
+            let store = Arc::new(MemoryObjectStore::new());
+            // 全ピクセル不透明 (alpha = 255) の RGBA PNG は変換対象
+            let opaque = png_bytes(&[[10, 20, 30, 255], [40, 50, 60, 255], [70, 80, 90, 255], [100, 110, 120, 255]], 2);
+            let source = stage(&store, opaque).await;
+            assert!(compress_probe(store.clone(), &source, "image/png").await.unwrap());
+            // 1 ピクセルでも alpha < 255 があれば変換しない
+            let transparent = png_bytes(&[[10, 20, 30, 255], [40, 50, 60, 128], [70, 80, 90, 255], [100, 110, 120, 255]], 2);
+            let source = stage(&store, transparent).await;
+            assert!(!compress_probe(store.clone(), &source, "image/png").await.unwrap());
+        });
+    }
+
+    #[test]
+    fn compress_probe_skips_animation_and_unsupported_types() {
+        futures::executor::block_on(async {
+            let store = Arc::new(MemoryObjectStore::new());
+            // アニメーション PNG (acTL あり) は変換しない
+            let mut encoder = Encoder::Png { animation: Some((2, 0)), sequence: 0, started: false };
+            let mut bytes = encoder.frame(frame(1)).unwrap();
+            bytes.extend(encoder.finish().unwrap());
+            let source = stage(&store, bytes).await;
+            assert!(!compress_probe(store.clone(), &source, "image/png").await.unwrap());
+            // JPEG / GIF は変換の対象外
+            let jpeg = encode_jpeg_still(&DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, image::Rgba([1, 2, 3, 255]))), 80).unwrap();
+            let source = stage(&store, jpeg).await;
+            assert!(!compress_probe(store.clone(), &source, "image/jpeg").await.unwrap());
+        });
+    }
+
+    #[test]
+    fn jpeg_conversion_outputs_jpeg_for_opaque_png() {
+        futures::executor::block_on(async {
+            let store = Arc::new(MemoryObjectStore::new());
+            let opaque = png_bytes(
+                &vec![[128, 64, 32, 255]; 64 * 48].into_iter().collect::<Vec<[u8; 4]>>(),
+                64,
+            );
+            let source = stage(&store, opaque).await;
+            let ini = IniSettings::parse("ImageCompress=1
+JpegQuality=90
+").unwrap();
+            let output = prepare_image(
+                store.clone(), &source, "image/png",
+                PrepareImageSpec { ini: &ini, cover: false, rotate: 0, to_jpeg: true },
+                ImageScratch::default(),
+            ).await.unwrap().expect("opaque PNG must convert to JPEG");
+            let bytes = store.read_range(&output.key, 0..output.size).await.unwrap().unwrap();
+            // JPEG マジックで始まること
+            assert_eq!(&bytes[..2], &[0xff, 0xd8], "output must be JPEG bytes");
+            // 圧縮 OFF なら変換されない
+            let off = IniSettings::parse("ImageCompress=0
+").unwrap();
+            let result = prepare_image(
+                store.clone(), &source, "image/png",
+                PrepareImageSpec { ini: &off, cover: false, rotate: 0, to_jpeg: true },
+                ImageScratch::default(),
+            ).await.unwrap();
+            assert!(result.is_none(), "compress off must keep the original");
+        });
+    }
+
+    #[test]
+    fn jpeg_recompression_shrinks_or_passes_through() {
+        futures::executor::block_on(async {
+            let store = Arc::new(MemoryObjectStore::new());
+            // 高品質 JPEG を作り、低品質での再圧縮が小さくなることを確認する
+            let image = DynamicImage::ImageRgb8(image::RgbImage::from_fn(96, 64, |x, y| {
+                image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+            }));
+            let big = encode_jpeg_still(&image, 100).unwrap();
+            let source = stage(&store, big.clone()).await;
+            let ini = IniSettings::parse("ImageCompress=1
+JpegQuality=20
+").unwrap();
+            let output = prepare_image(
+                store.clone(), &source, "image/jpeg",
+                PrepareImageSpec { ini: &ini, cover: false, rotate: 0, to_jpeg: false },
+                ImageScratch::default(),
+            ).await.unwrap().expect("JPEG must recompress when smaller");
+            assert!(output.size < big.len() as u64, "q20 output must be smaller than q100 input");
+            // 逆に高品質への再圧縮は大きくなるので素通し (None)
+            let ini2 = IniSettings::parse("ImageCompress=1
+JpegQuality=100
+").unwrap();
+            let small = encode_jpeg_still(&image, 20).unwrap();
+            let source2 = stage(&store, small).await;
+            let result = prepare_image(
+                store.clone(), &source2, "image/jpeg",
+                PrepareImageSpec { ini: &ini2, cover: false, rotate: 0, to_jpeg: false },
+                ImageScratch::default(),
+            ).await.unwrap();
+            assert!(result.is_none(), "larger recompression must pass through");
         });
     }
 }

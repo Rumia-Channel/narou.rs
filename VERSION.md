@@ -3,6 +3,12 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
+## v0.6.15 (未リリース) — 挿絵の JPEG 圧縮オプション
+
+- EPUB 変換時の挿絵圧縮に対応しました (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。`narou setting convert.image-compress=true` または設定ページの「一般」タブから有効にできます。透過を含まない静止画の PNG / BMP / WebP は JPEG に変換され、JPEG は元より小さくなる場合だけ再圧縮されます。アニメーション (うごイラ等) と透過を含む画像は形式を変えません。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Workers で利用できます (Java 版 AozoraEpub3.jar にはこの機能が無いため対象外です)。
+- 併せて `convert.image-jpeg-quality` (JPEG 品質、既定 80) と `convert.image-max-width` / `convert.image-max-height` (挿絵の縮小上限) を設定できるようになりました。縮小は圧縮とは独立に効きます。
+- 既定はオフで、無効時の EPUB 出力は従来と変わりません。写真系の大きな挿絵を含む作品では容量が大きく減りますが、JPEG への変換は非可逆です (元の挿絵ファイル自体はライブラリに残ります)。
+
 ## v0.6.14 — 挿絵取得の修正・更新の高速化
 
 - Native は、アルファポリスの通常のブラウザ確認でサイトが発行したトークンを使って取得を再試行できます。既定はオフ (`NAROU_RS_BROWSER_TOKEN=1` で有効)。ノベルアップ＋と保存・再試行処理を共有し、CAPTCHA は自動処理しません (issue #61)。

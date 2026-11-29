@@ -750,6 +750,10 @@ async fn generate_epub_on_demand(
                 assets_dir: crate::compat::aozora_assets_dir(), kindle: false,
                 rotate_image: crate::compat::load_local_setting_string("convert.rotate-image")
                     .and_then(|value| crate::converter::settings::ImageRotation::from_setting(&value)),
+                image_compress: crate::epub_lite::image_compress_options_from(|name| {
+                    crate::compat::load_local_setting_string(name)
+                        .or_else(|| crate::compat::load_global_setting_string(name))
+                }),
             });
             let book = crate::epub_lite::build_book(&text_path, &options)?;
             let mut bytes = Vec::new();

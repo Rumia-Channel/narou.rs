@@ -58,7 +58,7 @@ native-runtime = [
 # `lite`: embed AozoraEpub3_Lite (GPL-3.0-only) as the in-process EPUB
 # engine. Binaries built with this feature are distributed under GPL-3.0;
 # see assets/aozora_lite/LICENSE.md. The Worker runtime enables it always.
-lite = ["dep:aozora_epub3_lite", "dep:image", "dep:gif", "dep:png", "dep:image-webp"]
+lite = ["dep:aozora_epub3_lite", "dep:image", "dep:gif", "dep:png", "dep:image-webp", "dep:jpeg-encoder"]
 # At-rest credential decryption and encrypted-export import are needed on the
 # Worker too (credentials and envelopes may be written by a native library).
 # Argon2id, the AEAD stack and `getrandom` are all pure Rust, so they join this
@@ -157,6 +157,7 @@ png = { version = "0.18", optional = true }
 image-webp = { version = "0.2.4", path = "vendor/image-webp", optional = true }
 saphyr-parser = { version = "0.3.4", default-features = false, optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
+jpeg-encoder = { version = "0.7.1", optional = true }
 
 [build-dependencies]
 base64 = "0.23"

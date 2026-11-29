@@ -112,6 +112,10 @@ pub fn tab_for_setting(name: &str) -> Option<&'static str> {
         | "convert.add-dc-subject-to-epub"
         | "convert.dc-subject-exclude-tags"
         | "convert.rotate-image"
+        | "convert.image-compress"
+        | "convert.image-jpeg-quality"
+        | "convert.image-max-width"
+        | "convert.image-max-height"
         | "send.without-freeze"
         | "convert.section-cache"
         | "convert.keep-txt"
@@ -784,6 +788,34 @@ pub fn setting_variables() -> SettingVariables {
             sel(
                 "EPUB 変換時の挿絵自動回転 (AozoraEpub3 の RotateImage 相当)。auto: AozoraEpub3.ini の設定に従う / 0: 回転しない / 1: 横長を右へ90° / 2: 横長を左へ90°。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く (Java 版 AozoraEpub3.jar は INI 差し替えが出来ないため対象外)",
                 vec!["auto", "0", "1", "2"],
+            ),
+        ),
+        (
+            "convert.image-compress",
+            vis(
+                VarType::Boolean,
+                "EPUB 変換時に挿絵を圧縮する (既定 false)。透過の無い PNG / BMP / WebP は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く (Java 版 AozoraEpub3.jar にはこの機能が無い)",
+            ),
+        ),
+        (
+            "convert.image-jpeg-quality",
+            vis(
+                VarType::Integer,
+                "挿絵の JPEG 品質 (1〜100、既定 80)。AozoraEpub3 の JpegQuality 相当。convert.image-compress の JPEG 変換・再圧縮と、変換系画像処理 (回転・余白カット等) の再エンコードに使う。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+            ),
+        ),
+        (
+            "convert.image-max-width",
+            vis(
+                VarType::Integer,
+                "挿絵の横幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeW/ResizeNumW 相当)。圧縮とは独立に効く。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+            ),
+        ),
+        (
+            "convert.image-max-height",
+            vis(
+                VarType::Integer,
+                "挿絵の縦幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeH/ResizeNumH 相当)。圧縮とは独立に効く。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
             ),
         ),
         (

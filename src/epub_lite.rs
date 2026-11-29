@@ -33,7 +33,7 @@ use crate::illustration_refs::collect;
 
 #[path = "epub_lite_stream.rs"]
 mod streaming;
-pub use streaming::{ImageScratch, StreamingBuild, StreamingPreparation, image_metadata, prepare_image};
+pub use streaming::{ImageScratch, PrepareImageSpec, StreamingBuild, StreamingPreparation, apply_jpeg_renames, compress_probe, image_metadata, prepare_image};
 
 /// ライブラリ利用側 (Worker など) が入力源を実装するために使う。
 pub use aozora_epub3_lite::{FileSource, InputError};
@@ -183,7 +183,7 @@ fn config_for_preset_dir(dir: &Path) -> AozoraConfig {
     config
 }
 
-/// INI 1 項目だけ差し替えた `IniSettings` を返す。`RotateImage` は回転角の
+/// INI の任意キーだけ差し替えた `IniSettings` を返す。`RotateImage` は回転角の
 /// 決定時 (`pipeline::image_rotation` / `rotate_for_image`) に都度読まれる
 /// ので、`AozoraConfig::from_ini` の派生フィールドには影響しない。
 ///
@@ -192,15 +192,16 @@ fn config_for_preset_dir(dir: &Path) -> AozoraConfig {
 /// キーとして返し、`parse` はそのキーをそのまま保持するので往復で一致する。
 /// (考えられる限りのエッジケース: デコード済み値がリテラルな `\uXXXX` を含む
 /// と再パース時に 1 回展開される。実際の AozoraEpub3.ini には無い。)
-fn ini_with_rotate_image(ini: &IniSettings, value: &str) -> IniSettings {
+fn ini_with_overrides(ini: &IniSettings, overrides: &[(&str, String)]) -> IniSettings {
     let mut text = String::new();
-    let mut replaced = false;
+    let mut seen: Vec<bool> = vec![false; overrides.len()];
     for (key, item) in ini.iter() {
-        if key == "RotateImage" {
-            text.push_str("RotateImage=");
-            text.push_str(value);
+        if let Some(index) = overrides.iter().position(|(name, _)| *name == key) {
+            text.push_str(overrides[index].0);
+            text.push('=');
+            text.push_str(&overrides[index].1);
             text.push('\n');
-            replaced = true;
+            seen[index] = true;
         } else {
             text.push_str(key);
             text.push('=');
@@ -208,10 +209,13 @@ fn ini_with_rotate_image(ini: &IniSettings, value: &str) -> IniSettings {
             text.push('\n');
         }
     }
-    if !replaced {
-        text.push_str("RotateImage=");
-        text.push_str(value);
-        text.push('\n');
+    for (index, (name, value)) in overrides.iter().enumerate() {
+        if !seen[index] {
+            text.push_str(name);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        }
     }
     IniSettings::parse(&text).unwrap_or_else(|_| ini.clone())
 }
@@ -220,7 +224,39 @@ fn ini_with_rotate_image(ini: &IniSettings, value: &str) -> IniSettings {
 /// `RotateImage` へ反映する。
 fn apply_rotate_image(config: &mut AozoraConfig, rotation: Option<ImageRotation>) {
     if let Some(rotation) = rotation {
-        config.ini = ini_with_rotate_image(&config.ini, rotation.ini_value());
+        config.ini = ini_with_overrides(&config.ini, &[("RotateImage", rotation.ini_value().to_string())]);
+    }
+}
+
+/// `convert.image-*` (未指定 = INI に従う) を `config.ini` の
+/// `ImageCompress` / `JpegQuality` / `ResizeW` 系へ反映する (native / Worker 共通)。
+/// `max_width` / `max_height` は `Some(0)` で Resize を明示的に無効化する。
+/// [`ImageCompressOptions`] → INI キーと値の写像 (native / Worker / 外部
+/// Lite exe の INI 生成で共有する唯一の規則)。
+pub fn image_compress_ini_pairs(options: &ImageCompressOptions) -> Vec<(&'static str, String)> {
+    let mut pairs: Vec<(&'static str, String)> = Vec::new();
+    if let Some(compress) = options.compress {
+        pairs.push(("ImageCompress", if compress { "1" } else { "0" }.to_string()));
+    }
+    if let Some(quality) = options.jpeg_quality {
+        pairs.push(("JpegQuality", quality.clamp(1, 100).to_string()));
+    }
+    if let Some(width) = options.max_width {
+        pairs.push(("ResizeW", if width > 0 { "1" } else { "0" }.to_string()));
+        pairs.push(("ResizeNumW", width.to_string()));
+    }
+    if let Some(height) = options.max_height {
+        pairs.push(("ResizeH", if height > 0 { "1" } else { "0" }.to_string()));
+        pairs.push(("ResizeNumH", height.to_string()));
+    }
+    pairs
+}
+
+fn apply_image_compress(config: &mut AozoraConfig, options: Option<ImageCompressOptions>) {
+    let Some(options) = options else { return };
+    let overrides = image_compress_ini_pairs(&options);
+    if !overrides.is_empty() {
+        config.ini = ini_with_overrides(&config.ini, &overrides);
     }
 }
 
@@ -251,6 +287,68 @@ pub struct EpubBuildOptions {
     /// 角度自体ではなく本家の「回転する/しない・方向」の差し替え。回る条件
     /// (向き・大きさ・ページ種別) は AozoraEpub3 の規則のまま。
     pub rotate_image: Option<ImageRotation>,
+    /// `convert.image-*` の解決値 (INI へのオーバーライド)。
+    /// `None` は INI の `ImageCompress` / `JpegQuality` / `ResizeW` 系に従う。
+    pub image_compress: Option<ImageCompressOptions>,
+}
+
+/// EPUB 変換の画像圧縮オーバーライド (native / Worker 共通の設定形)。
+/// 各フィールドは INI の対応キーを上書きし、`None` は INI の値に従う。
+///
+/// 解決は呼び出し側 (native: local → global 設定、Worker: local 設定)
+/// が [`image_compress_options_from`] で行う。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ImageCompressOptions {
+    /// `convert.image-compress` → INI `ImageCompress`。
+    pub compress: Option<bool>,
+    /// `convert.image-jpeg-quality` → INI `JpegQuality`。
+    pub jpeg_quality: Option<u32>,
+    /// `convert.image-max-width` → INI `ResizeW` + `ResizeNumW`。
+    /// `Some(0)` は ResizeW を明示的に無効化する。
+    pub max_width: Option<u32>,
+    /// `convert.image-max-height` → INI `ResizeH` + `ResizeNumH`。
+    pub max_height: Option<u32>,
+}
+
+impl ImageCompressOptions {
+    /// すべて未指定なら `None` (オーバーライド不要) を返す。
+    pub fn from_parts(
+        compress: Option<bool>,
+        jpeg_quality: Option<u32>,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+    ) -> Option<Self> {
+        if compress.is_none() && jpeg_quality.is_none() && max_width.is_none() && max_height.is_none() {
+            return None;
+        }
+        Some(Self { compress, jpeg_quality, max_width, max_height })
+    }
+}
+
+/// 文字列の設定値を bool として解釈する (`setting_core::setting_bool_value`
+/// の文字列ルールと同じ)。解釈不能は `None`。
+fn parse_setting_bool_str(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// 設定値の読み出し関数から [`ImageCompressOptions`] を解決する
+/// (native / Worker 共通)。`get` は local → global など呼び出し側の
+/// 優先順位で値を返す。未設定・解釈不能の値は INI に従う (`None`)。
+pub fn image_compress_options_from(mut get: impl FnMut(&str) -> Option<String>) -> Option<ImageCompressOptions> {
+    let compress = get("convert.image-compress").and_then(|value| parse_setting_bool_str(&value));
+    let jpeg_quality = get("convert.image-jpeg-quality").and_then(|value| value.trim().parse::<u32>().ok());
+    let max_width = get("convert.image-max-width").and_then(|value| value.trim().parse::<u32>().ok());
+    let max_height = get("convert.image-max-height").and_then(|value| value.trim().parse::<u32>().ok());
+    ImageCompressOptions::from_parts(
+        compress,
+        jpeg_quality.map(|value| value.clamp(1, 100)),
+        max_width,
+        max_height,
+    )
 }
 
 /// 濁点注記のマーカー (変換側 `converter_base::convert_dakuten_char_to_font` が
@@ -293,6 +391,8 @@ pub struct EpubSettingsInput<'a> {
     pub kindle: bool,
     /// `convert.rotate-image`。
     pub rotate_image: Option<ImageRotation>,
+    /// `convert.image-*`。
+    pub image_compress: Option<ImageCompressOptions>,
 }
 
 impl EpubBuildOptions {
@@ -313,6 +413,7 @@ impl EpubBuildOptions {
             kindle: input.kindle,
             extra_assets: input.extra_assets,
             rotate_image: input.rotate_image,
+            image_compress: input.image_compress,
         }
     }
 }
@@ -548,6 +649,7 @@ impl EpubPreparation {
     fn from_input(input: Input, options: &EpubBuildOptions) -> Result<Self> {
         let mut config = config_for(options.assets_dir.as_deref());
         apply_rotate_image(&mut config, options.rotate_image);
+        apply_image_compress(&mut config, options.image_compress);
         config.vertical = options.vertical;
         let Some(entry) = input.text_entries().first() else {
             return Err(NarouError::Conversion(
@@ -932,9 +1034,11 @@ fn build_from_input(input: Input, options: &EpubBuildOptions) -> Result<EpubBuil
         &preparation.text,
         preparation.cover_setting,
         preparation.body_filter.as_deref(),
-        // v0.1.7 で追加された画像圧縮は Lite 独自機能 (Java 版に無い) で、
-        // 有効にすると出力が Java と一致しなくなる。既定は OFF に固定する。
-        false,
+        // 画像圧縮は Lite 独自機能 (Java 版に無い)。既定は INI の ImageCompress
+        // (同梱既定では OFF) で、`convert.image-compress` の解決値はここまでに
+        // `config.ini` へ反映済み。計画のファイル名決定と process が同じ値を
+        // 見るように、最終的な INI から読む。
+        preparation.config.ini.get_bool("ImageCompress").unwrap_or(false),
     )
     .map_err(|error| NarouError::Conversion(format!("挿絵を収集できません: {error}")))?;
     preparation.finish(assets, cover, options)
@@ -1038,6 +1142,7 @@ mod tests {
             kindle: false,
             extra_assets: Vec::new(),
             rotate_image: None,
+            image_compress: None,
         }
     }
 

@@ -12,9 +12,12 @@ If dependency versions change, regenerate both notices:
 ```sh
 # Regenerate on Linux (or WSL), matching CI exactly — cargo-about's license
 # block ordering is platform-dependent, and output generated on Windows does
-# NOT match the file the Ubuntu CI job produces. Do NOT add --offline: the CI
-# command has no --offline and resolves license text from `cargo fetch`'d
-# crate sources, which yields a different block order than the vendored path.
+# NOT match the file the Ubuntu CI job produces. Run `cargo fetch --locked`
+# first (exactly like CI) and do NOT add `--offline`: without the freshly
+# extracted crate sources the scan silently degrades into a different
+# grouping/order, producing a diff that can never pass CI. If even that
+# still differs, take the CI job's regenerated files as authoritative
+# instead of fighting the local environment.
 
 # GPL side: explicitly enable Lite for native binaries. about.toml also scans
 # the wasm32 Worker. Both AozoraEpub3_Lite and the Worker are GPL-3.0-only.
@@ -96,6 +99,7 @@ the time of this audit.
 | image | ^0.25 | MIT OR Apache-2.0 |
 | image-webp | ^0.2.4 | MIT OR Apache-2.0 |
 | indicatif | ^0.18 | MIT |
+| jpeg-encoder | ^0.7.1 | (MIT OR Apache-2.0) AND IJG |
 | lettre | ^0.11 | MIT |
 | libc | ^0.2 | MIT OR Apache-2.0 |
 | mailparse (dev) | ^0.18 | 0BSD |
