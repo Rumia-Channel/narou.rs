@@ -488,7 +488,7 @@ impl OutputManager {
         // 一時 INI を `-i` で渡す。対象は外部ツールが Lite の exe のときだけ
         // (Java jar は INI 差し替えオプションを持たない)。子プロセスの起動
         // より前に作り、関数が返るまで生存させる。
-        let image_compress_overrides = crate::epub_lite::image_compress_options_from(|name| {
+        let image_compress_overrides = crate::converter::image_compress::image_compress_options_from(|name| {
             crate::compat::load_local_setting_string(name)
                 .or_else(|| crate::compat::load_global_setting_string(name))
         });
@@ -858,7 +858,7 @@ impl OutputManager {
             kindle: matches!(self.device, Device::Mobi),
             extra_assets: super::dakuten_font::lite_font_assets(self.use_dakuten_font)?,
             rotate_image: rotate_image_override(),
-            image_compress: crate::epub_lite::image_compress_options_from(|name| {
+            image_compress: crate::converter::image_compress::image_compress_options_from(|name| {
                 crate::compat::load_local_setting_string(name)
                     .or_else(|| crate::compat::load_global_setting_string(name))
             }),
@@ -986,7 +986,7 @@ impl OutputManager {
     fn prepare_rotate_image_ini(
         &self,
         rotation: Option<crate::converter::settings::ImageRotation>,
-        compress: Option<crate::epub_lite::ImageCompressOptions>,
+        compress: Option<crate::converter::image_compress::ImageCompressOptions>,
     ) -> Result<Option<tempfile::NamedTempFile>> {
         let tool_path = self
             .aozora_epub3_path
@@ -1008,7 +1008,7 @@ impl OutputManager {
             text.push('\n');
         }
         if let Some(compress) = compress {
-            for (key, value) in crate::epub_lite::image_compress_ini_pairs(&compress) {
+            for (key, value) in crate::converter::image_compress::image_compress_ini_pairs(&compress) {
                 text.push_str(key);
                 text.push('=');
                 text.push_str(&value);

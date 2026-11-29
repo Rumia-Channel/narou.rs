@@ -39,6 +39,7 @@ pub use streaming::{ImageScratch, PrepareImageSpec, StreamingBuild, StreamingPre
 pub use aozora_epub3_lite::{FileSource, InputError};
 /// 1 エントリずつ書き出すための Lite の型 (Worker のストリーミング応答で使う)。
 pub use aozora_epub3_lite::{EpubEntryInfo, EpubStreamWriter};
+pub use crate::converter::image_compress::{ImageCompressOptions, image_compress_ini_pairs, image_compress_options_from};
 /// 画像を 1 枚ずつ非同期に調べるための上流の計画・寸法型。
 pub use aozora_epub3_lite::pipeline::{
     AssetMetadataRequest, AssetPlan, CollectedAsset, ImageDimensions, image_dimensions,
@@ -228,30 +229,6 @@ fn apply_rotate_image(config: &mut AozoraConfig, rotation: Option<ImageRotation>
     }
 }
 
-/// `convert.image-*` (未指定 = INI に従う) を `config.ini` の
-/// `ImageCompress` / `JpegQuality` / `ResizeW` 系へ反映する (native / Worker 共通)。
-/// `max_width` / `max_height` は `Some(0)` で Resize を明示的に無効化する。
-/// [`ImageCompressOptions`] → INI キーと値の写像 (native / Worker / 外部
-/// Lite exe の INI 生成で共有する唯一の規則)。
-pub fn image_compress_ini_pairs(options: &ImageCompressOptions) -> Vec<(&'static str, String)> {
-    let mut pairs: Vec<(&'static str, String)> = Vec::new();
-    if let Some(compress) = options.compress {
-        pairs.push(("ImageCompress", if compress { "1" } else { "0" }.to_string()));
-    }
-    if let Some(quality) = options.jpeg_quality {
-        pairs.push(("JpegQuality", quality.clamp(1, 100).to_string()));
-    }
-    if let Some(width) = options.max_width {
-        pairs.push(("ResizeW", if width > 0 { "1" } else { "0" }.to_string()));
-        pairs.push(("ResizeNumW", width.to_string()));
-    }
-    if let Some(height) = options.max_height {
-        pairs.push(("ResizeH", if height > 0 { "1" } else { "0" }.to_string()));
-        pairs.push(("ResizeNumH", height.to_string()));
-    }
-    pairs
-}
-
 fn apply_image_compress(config: &mut AozoraConfig, options: Option<ImageCompressOptions>) {
     let Some(options) = options else { return };
     let overrides = image_compress_ini_pairs(&options);
@@ -290,65 +267,6 @@ pub struct EpubBuildOptions {
     /// `convert.image-*` の解決値 (INI へのオーバーライド)。
     /// `None` は INI の `ImageCompress` / `JpegQuality` / `ResizeW` 系に従う。
     pub image_compress: Option<ImageCompressOptions>,
-}
-
-/// EPUB 変換の画像圧縮オーバーライド (native / Worker 共通の設定形)。
-/// 各フィールドは INI の対応キーを上書きし、`None` は INI の値に従う。
-///
-/// 解決は呼び出し側 (native: local → global 設定、Worker: local 設定)
-/// が [`image_compress_options_from`] で行う。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ImageCompressOptions {
-    /// `convert.image-compress` → INI `ImageCompress`。
-    pub compress: Option<bool>,
-    /// `convert.image-jpeg-quality` → INI `JpegQuality`。
-    pub jpeg_quality: Option<u32>,
-    /// `convert.image-max-width` → INI `ResizeW` + `ResizeNumW`。
-    /// `Some(0)` は ResizeW を明示的に無効化する。
-    pub max_width: Option<u32>,
-    /// `convert.image-max-height` → INI `ResizeH` + `ResizeNumH`。
-    pub max_height: Option<u32>,
-}
-
-impl ImageCompressOptions {
-    /// すべて未指定なら `None` (オーバーライド不要) を返す。
-    pub fn from_parts(
-        compress: Option<bool>,
-        jpeg_quality: Option<u32>,
-        max_width: Option<u32>,
-        max_height: Option<u32>,
-    ) -> Option<Self> {
-        if compress.is_none() && jpeg_quality.is_none() && max_width.is_none() && max_height.is_none() {
-            return None;
-        }
-        Some(Self { compress, jpeg_quality, max_width, max_height })
-    }
-}
-
-/// 文字列の設定値を bool として解釈する (`setting_core::setting_bool_value`
-/// の文字列ルールと同じ)。解釈不能は `None`。
-fn parse_setting_bool_str(value: &str) -> Option<bool> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" | "1" => Some(true),
-        "false" | "no" | "off" | "0" => Some(false),
-        _ => None,
-    }
-}
-
-/// 設定値の読み出し関数から [`ImageCompressOptions`] を解決する
-/// (native / Worker 共通)。`get` は local → global など呼び出し側の
-/// 優先順位で値を返す。未設定・解釈不能の値は INI に従う (`None`)。
-pub fn image_compress_options_from(mut get: impl FnMut(&str) -> Option<String>) -> Option<ImageCompressOptions> {
-    let compress = get("convert.image-compress").and_then(|value| parse_setting_bool_str(&value));
-    let jpeg_quality = get("convert.image-jpeg-quality").and_then(|value| value.trim().parse::<u32>().ok());
-    let max_width = get("convert.image-max-width").and_then(|value| value.trim().parse::<u32>().ok());
-    let max_height = get("convert.image-max-height").and_then(|value| value.trim().parse::<u32>().ok());
-    ImageCompressOptions::from_parts(
-        compress,
-        jpeg_quality.map(|value| value.clamp(1, 100)),
-        max_width,
-        max_height,
-    )
 }
 
 /// 濁点注記のマーカー (変換側 `converter_base::convert_dakuten_char_to_font` が
@@ -1423,6 +1341,58 @@ mod tests {
         let config = config_for(Some(&preset));
         assert!(config.toc_page, "埋め込みの既定値が使われていない");
         assert_eq!(config.ini.get("TitlePage"), Some("2"));
+    }
+    /// Lite v0.2.0: 標準外字フォントがクレート内蔵になったため、`aozoraepub3dir`
+    /// が無くても濁点外字注記が `<span class="glyph …">` になり、使用した
+    /// フォントが `item/gaiji/` に埋め込まれる (Java に `gaiji/` がある場合と
+    /// 同じ結果)。フォント無しで素の文字に落ちていた従来の差が消えていることを
+    /// 固定する。
+    #[test]
+    fn dakuten_gaiji_embedded_without_assets_dir() {
+        let text = format!("{SAMPLE}\n　濁点外字※［＃濁点付き平仮名え、1-5-4］の本文。\n");
+        let (_directory, path) = text_file(&text, None);
+        let mut opts = options();
+        // 内蔵フォントの埋め込みは `aozoraepub3dir` に依存しないことが主眼。
+        opts.assets_dir = None;
+        let build = build_book(&path, &opts).unwrap();
+
+        let section_markup: String = build
+            .book
+            .sections
+            .iter()
+            .map(|section| section.body_fragment.as_str())
+            .collect();
+        assert!(
+            section_markup.contains("class=\"glyph u3048-u3099\""),
+            "濁点外字が glyph span になっていない: {section_markup}"
+        );
+        let font_entry = build
+            .book
+            .assets
+            .iter()
+            .find(|asset| asset.path == "gaiji/u3048-u3099.ttf")
+            .expect("使用したフォントが埋め込まれていない");
+        let font_data = font_entry.data.as_deref().expect("フォントのバイト列が無い");
+        assert!(font_data.len() > 500, "フォントのバイト列が小さすぎる");
+        // 使っていないフォントは埋め込まれない (最初に使ったものだけ)。
+        assert!(
+            !build.book.assets.iter().any(|asset| asset.path.starts_with("gaiji/") && asset.path != "gaiji/u3048-u3099.ttf"),
+            "未使用のフォントが埋め込まれている"
+        );
+
+        // `text.css` に対応する @font-face が差し込まれる (ZIP エントリは
+        // deflate 圧縮されるため、展開して確認する)。
+        let mut bytes = Vec::new();
+        stream_epub(&build.book, &mut bytes, |path| build.resolve(path)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut css = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("item/style/text.css").unwrap(), &mut css).unwrap();
+        assert!(
+            css.contains("font-family:\"u3048-u3099\""),
+            "text.css に @font-face が無い: {css}"
+        );
+        // フォント本体も EPUB に入る。
+        assert!(archive.by_name("item/gaiji/u3048-u3099.ttf").is_ok(), "フォントのエントリが無い");
     }
 
     /// 1 エントリずつ書き出す経路 (Worker の `download.epub` と同じ手順) が

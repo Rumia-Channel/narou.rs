@@ -137,7 +137,7 @@ fs2 = { version = "0.4", optional = true }
 libc = { version = "0.2", optional = true }
 url = { version = "2", optional = true }
 rusqlite = { version = "0.41", features = ["bundled"], optional = true }
-aozora_epub3_lite = { optional = true, version = "0.1.7", git = "https://github.com/Rumia-Channel/AozoraEpub3_Lite", rev = "c6614d9a8793b61064d9732b248be9dd21395f4c" }
+aozora_epub3_lite = { optional = true, version = "0.2.0", git = "https://github.com/Rumia-Channel/AozoraEpub3_Lite", rev = "4ad439cd08acbdbb73f5b3a9fccd1989648af518" }
 base64 = { version = "0.23", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 brotli = { version = "9.0", optional = true }

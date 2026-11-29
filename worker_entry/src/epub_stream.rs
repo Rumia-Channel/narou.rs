@@ -157,7 +157,7 @@ pub(crate) async fn build_epub_with_services(
             has_cover_image: cover_image.is_some(), extra_assets: Vec::new(), assets_dir: None, kindle: false,
             rotate_image: local_map.get("convert.rotate-image").and_then(setting_text)
                 .and_then(|value| narou_rs::converter::settings::ImageRotation::from_setting(&value)),
-            image_compress: epub_lite::image_compress_options_from(|name| {
+            image_compress: narou_rs::converter::image_compress::image_compress_options_from(|name| {
                 local_map.get(name).and_then(setting_text)
             }),
         });

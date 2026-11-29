@@ -8,6 +8,7 @@
 - EPUB 変換時の挿絵圧縮に対応しました (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。`narou setting convert.image-compress=true` または設定ページの「一般」タブから有効にできます。透過を含まない静止画の PNG / BMP / WebP は JPEG に変換され、JPEG は元より小さくなる場合だけ再圧縮されます。アニメーション (うごイラ等) と透過を含む画像は形式を変えません。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Workers で利用できます (Java 版 AozoraEpub3.jar にはこの機能が無いため対象外です)。
 - 併せて `convert.image-jpeg-quality` (JPEG 品質、既定 80) と `convert.image-max-width` / `convert.image-max-height` (挿絵の縮小上限) を設定できるようになりました。縮小は圧縮とは独立に効きます。
 - 既定はオフで、無効時の EPUB 出力は従来と変わりません。写真系の大きな挿絵を含む作品では容量が大きく減りますが、JPEG への変換は非可逆です (元の挿絵ファイル自体はライブラリに残ります)。
+- 組み込み EPUB エンジン (AozoraEpub3_Lite) を v0.2.0 に更新しました。濁点・半濁点合成用の標準外字フォントがエンジン内蔵になったため、外部 AozoraEpub3 の資産が無い環境でも `※［＃濁点付き平仮名え］` のような外字が EPUB にフォント埋め込み付きで出力されるようになりました (従来は素の文字に落ちていました)。使用したフォントだけが埋め込まれます。
 
 ## v0.6.14 — 挿絵取得の修正・更新の高速化
 

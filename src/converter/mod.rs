@@ -1,4 +1,6 @@
 pub mod converter_base;
+/// EPUB 変換の画像圧縮設定 (lite ゲートの外 — 外部 Lite exe の INI にも使う)。
+pub mod image_compress;
 #[cfg(feature = "native-runtime")]
 pub mod dakuten_font;
 pub mod device;
