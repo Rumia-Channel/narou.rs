@@ -794,7 +794,7 @@ pub fn setting_variables() -> SettingVariables {
             "convert.image-compress",
             vis(
                 VarType::Boolean,
-                "EPUB 変換時に挿絵を圧縮する (既定 false)。透過の無い PNG / BMP / WebP は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く (Java 版 AozoraEpub3.jar にはこの機能が無い)",
+                "EPUB 変換時に挿絵を圧縮する (既定 false)。透過の無い PNG / BMP / WebP は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く。Java 版 AozoraEpub3.jar は JPEG 変換の機能を持たないが、インストール先の AozoraEpub3.ini で ResizeW/ResizeH=1 と ResizeNumW/ResizeNumH を設定すれば超過画像の縮小で容量を減らせる",
             ),
         ),
         (
