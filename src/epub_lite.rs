@@ -932,6 +932,9 @@ fn build_from_input(input: Input, options: &EpubBuildOptions) -> Result<EpubBuil
         &preparation.text,
         preparation.cover_setting,
         preparation.body_filter.as_deref(),
+        // v0.1.7 で追加された画像圧縮は Lite 独自機能 (Java 版に無い) で、
+        // 有効にすると出力が Java と一致しなくなる。既定は OFF に固定する。
+        false,
     )
     .map_err(|error| NarouError::Conversion(format!("挿絵を収集できません: {error}")))?;
     preparation.finish(assets, cover, options)
