@@ -53,7 +53,7 @@ impl Server {
         let log = std::fs::File::create(&log_path).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_narou_rs"));
         command.env_clear();
-        for name in ["PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP"] {
+        for name in ["PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "MALLOC_CHECK_", "MALLOC_PERTURB_"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
