@@ -282,6 +282,8 @@ fn illustration_migration_cli_preserves_bytes_and_dry_run_boundaries() {
             .env_clear()
             .envs(std::env::vars().filter(|(name, _)| [
                 "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT", "SYSTEMDRIVE",
+                // glibc のヒープ検査は子プロセスの検出手段なので落とさない (issue #64)
+                "MALLOC_CHECK_", "MALLOC_PERTURB_",
             ].iter().any(|allowed| name.eq_ignore_ascii_case(allowed))))
             .env("HOME", root)
             .env("USERPROFILE", root)

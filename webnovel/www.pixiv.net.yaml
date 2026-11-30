@@ -51,7 +51,7 @@ headers:
   Referer: \k<top_url>/
 confirm_over18: no
 append_title_to_folder_name: yes
-version: 1.9
+version: 2.0
 
 # ------------------------------------------------------------
 # 作品属性 (未一致は小説)。a は単体イラスト・漫画、c は漫画シリーズ。
@@ -165,7 +165,10 @@ preprocess: |-
           end
         else
           # うごイラは公開作品でも original が null。公開範囲と API の結果で判断する。
-          let needs_cookie = work.body.restrict == 2 || (work.body.illustType == 2 && work.body.xRestrict != null && work.body.xRestrict != 0)
+          # sl 4 以上 (R-15 相当) は非ログインでは urls がすべて null になり、
+          # 画像を一切取得できないのでログインが必要とみなす。
+          let sl_sensitive = work.body.sl != null && work.body.sl != "" && work.body.sl != 0 && work.body.sl != 1 && work.body.sl != 2
+          let needs_cookie = work.body.restrict == 2 || (work.body.illustType == 2 && work.body.xRestrict != null && work.body.xRestrict != 0) || sl_sensitive
           if work.body.title && (work.body.urls.original || work.body.illustType == 2) && (has_cookie || !needs_cookie)
             let readable = 1
             if needs_cookie
@@ -214,7 +217,7 @@ preprocess: |-
               end
             end
           else
-            if work.body.title && (work.body.restrict == 2 || work.body.isMasked || (work.body.xRestrict != null && work.body.xRestrict != 0))
+            if work.body.title && (work.body.restrict == 2 || work.body.isMasked || sl_sensitive || (work.body.xRestrict != null && work.body.xRestrict != 0))
               emit "login_partial::1"
             else
               fail "作品情報 API の形式を認識できません (illust/${entry.workId})"
