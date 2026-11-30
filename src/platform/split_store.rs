@@ -30,7 +30,15 @@ const ILLUSTRATION_EXTENSIONS: &[&str] = &[
 ];
 
 /// 挿絵（うごイラの APNG を含む）のキーか。
+///
+/// `.narou-transfer/`・`.narou-staging/` 以下の内部メタデータ (refs の JSON
+/// など) は挿絵キーの末尾と同じ形をしているが挿絵ではないので除く。
+/// 除かないと移行の突き合わせ対象に混入し、内部ファイルが S3 に無いことを
+/// 偽の失敗として報告する (issue #64)。
 pub fn is_illustration_key(key: &ObjectKey) -> bool {
+    if super::staging::is_reserved_key(key) {
+        return false;
+    }
     let mut segments = key.as_ref().rsplit('/');
     let Some(file) = segments.next() else {
         return false;
@@ -344,6 +352,22 @@ mod tests {
         assert!(!is_illustration_key(&key(
             "novels/site/title/illustration_cache.yaml"
         )));
+    }
+
+    #[test]
+    fn reserved_namespace_keys_are_not_illustrations() {
+        // `.narou-transfer/.refs/` の JSON は挿絵キーと同じ末尾だが挿絵では
+        // ない (issue #64: 移行の突き合わせに混入して偽の missing を出した)。
+        assert!(!is_illustration_key(&key(
+            ".narou-transfer/.refs/novels/site/title/挿絵/0001.jpg"
+        )));
+        assert!(!is_illustration_key(&key(
+            ".narou-transfer/.proof/novels/site/title/挿絵/0001.png"
+        )));
+        assert!(!is_illustration_key(&key(
+            ".narou-staging/x/挿絵/0001.apng"
+        )));
+        assert!(is_illustration_key(&key("novels/site/title/挿絵/0001.jpg")));
     }
 
     #[test]

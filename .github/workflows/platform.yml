@@ -82,6 +82,10 @@ jobs:
       # 1 つのテストバイナリが失敗しても残りを走らせる。どのバイナリで
       # 止まったかをログから追えるようにするため。
       - run: cargo test --workspace --all-targets --no-fail-fast
+        env:
+          # glibc のヒープ検査を有効化し、破壊が起きた場合に確実な abort と
+          # なってテスト結果に現れるようにする (issue #64)。
+          MALLOC_CHECK_: "3"
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Documentation warnings
         run: cargo doc --workspace --all-features --no-deps
