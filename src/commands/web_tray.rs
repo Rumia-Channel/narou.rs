@@ -31,7 +31,7 @@ fn run_web_tray(host: String, port: u16, control_token: String) -> Result<(), St
     let exit_id = exit_item.id().clone();
     let action_host = host.clone();
     let action_token = control_token.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
         let endpoint = if event.id == restart_id {
             Some("/api/reboot")
         } else if event.id == exit_id {
@@ -46,7 +46,7 @@ fn run_web_tray(host: String, port: u16, control_token: String) -> Result<(), St
                 PostQuitMessage(0);
             }
         }
-    }));
+    })));
 
     let _tray_icon = TrayIconBuilder::new()
         .with_tooltip("narou_rs web")
@@ -58,7 +58,7 @@ fn run_web_tray(host: String, port: u16, control_token: String) -> Result<(), St
         .map_err(|error| error.to_string())?;
 
     run_message_loop();
-    MenuEvent::set_event_handler(None::<fn(MenuEvent)>);
+    MenuEvent::set_event_handler(None);
     Ok(())
 }
 
