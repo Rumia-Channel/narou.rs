@@ -102,18 +102,18 @@ the time of this audit.
 | jpeg-encoder | ^0.7.1 | (MIT OR Apache-2.0) AND IJG |
 | lettre | ^0.11 | MIT |
 | libc | ^0.2 | MIT OR Apache-2.0 |
-| mailparse (dev) | ^0.18 | 0BSD |
+| mailparse (dev) | ^0.19 | 0BSD |
 | miniz_oxide | ^0.9 | MIT OR Zlib OR Apache-2.0 |
 | open | ^5 | MIT |
 | parking_lot | ^0.13 | MIT OR Apache-2.0 |
-| pest | ^2.8 | MIT OR Apache-2.0 |
-| pest_derive | ^2.8 | MIT OR Apache-2.0 |
+| pest | ^2.9 | MIT OR Apache-2.0 |
+| pest_derive | ^2.9 | MIT OR Apache-2.0 |
 | png | ^0.18 | MIT OR Apache-2.0 |
 | psl | ^2.1.241 | MIT/Apache-2.0 |
 | regex | ^1 | MIT OR Apache-2.0 |
 | reqwest | ^0.13 | MIT OR Apache-2.0 |
-| rusqlite | ^0.41 | MIT |
-| saphyr-parser | ^0.3.4 | MIT OR Apache-2.0 |
+| rusqlite | ^0.43 | MIT |
+| saphyr-parser | ^0.4 | MIT OR Apache-2.0 |
 | serde | ^1 | MIT OR Apache-2.0 |
 | serde_json | ^1.0.154 | MIT OR Apache-2.0 |
 | serde_json (build) | ^1 | MIT OR Apache-2.0 |
@@ -122,7 +122,7 @@ the time of this audit.
 | sha2 (build) | ^0.11 | MIT OR Apache-2.0 |
 | sha3 (build) | ^0.12 | MIT OR Apache-2.0 |
 | shell-words | ^1.1 | MIT/Apache-2.0 |
-| similar | ^3.1 | Apache-2.0 |
+| similar | ^3.2 | Apache-2.0 |
 | socket2 | ^0.6 | MIT OR Apache-2.0 |
 | subtle | ^2.6 | BSD-3-Clause |
 | tempfile | ^3.27 | MIT OR Apache-2.0 |
@@ -130,14 +130,14 @@ the time of this audit.
 | tokio | ^1 | MIT |
 | tracing | ^0.1 | MIT |
 | tracing-subscriber | ^0.3 | MIT |
-| tray-icon (Windows) | ^0.26 | MIT OR Apache-2.0 |
+| tray-icon (Windows) | ^0.27 | MIT OR Apache-2.0 |
 | tungstenite | ^0.30 | MIT OR Apache-2.0 |
 | ua_generator | ^0.5 | MIT |
 | unicode-normalization | ^0.1 | MIT OR Apache-2.0 |
 | url | ^2 | MIT OR Apache-2.0 |
 | uuid | ^1 | MIT OR Apache-2.0 |
-| windows-sys (Windows) | ^0.61 | MIT OR Apache-2.0 |
-| zip | ^9.1 | MIT |
+| windows-sys (Windows) | ^0.101 | MIT OR Apache-2.0 |
+| zip | ^9.9 | MIT |
 
 
 ## 4. Cargo dependency license overview
@@ -150,9 +150,9 @@ dependency).
 
 | License | Used by |
 | --- | ---: |
-| MIT License | 358 |
+| MIT License | 366 |
 | Unicode License v3 | 20 |
-| Apache License 2.0 | 12 |
+| Apache License 2.0 | 13 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 8 |
 | BSD 2-Clause &quot;Simplified&quot; License | 3 |
 | BSD Zero Clause License | 2 |
@@ -166,7 +166,7 @@ dependency).
 ### BSD Zero Clause License (`0BSD`)
 
 Used by:
-- mailparse 0.18.0
+- mailparse 0.19.0
 - quoted_printable 0.5.2
 
 ```text
@@ -1468,11 +1468,12 @@ Apache License
 ### Apache License 2.0 (`Apache-2.0`)
 
 Used by:
+- constant_time_eq 0.6.2
 - ryu 1.0.23
 - sync_wrapper 1.0.2
-- worker-macros 0.8.7
-- worker-sys 0.8.7
-- worker 0.8.7
+- worker-macros 0.9.0
+- worker-sys 0.9.0
+- worker 0.9.0
 
 ```text
 Apache License
@@ -1554,7 +1555,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.6.15
+- narou_rs 0.7.0
 
 ```text
 BSD 2-Clause License
@@ -1587,8 +1588,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_relay 0.6.0
-- narou_transfer_wasm 0.6.12
+- narou_relay 0.7.0
+- narou_transfer_wasm 0.7.0
 
 ```text
 Copyright (c) <year> <owner> 
@@ -1824,7 +1825,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 - aozora_epub3_lite 0.2.0
-- narou_worker 0.6.15
+- narou_worker 0.7.0
 
 ```text
 GNU GENERAL PUBLIC LICENSE
@@ -2715,8 +2716,8 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- libsqlite3-sys 0.39.1
-- rusqlite 0.41.1
+- libsqlite3-sys 0.40.0
+- rusqlite 0.43.0
 
 ```text
 Copyright (c) 2014 The rusqlite developers
@@ -4983,6 +4984,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 - chacha20 0.10.2
 - chacha20poly1305 0.11.0
+- zeroize_derive 1.5.0
 
 ```text
 Copyright (c) 2019-2026 The RustCrypto Project Developers
@@ -6441,37 +6443,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- async_zip 0.0.19
-
-```text
-MIT License
-
-Copyright (c) 2021 Harry
-Copyright (c) 2023 Cognite AS
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License (`MIT`)
-
-Used by:
 - psl-types 2.0.11
 
 ```text
@@ -6563,8 +6534,8 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- muda 0.21.2
-- tray-icon 0.26.1
+- muda 0.22.0
+- tray-icon 0.27.0
 
 ```text
 MIT License
@@ -6685,7 +6656,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- sqlite-wasm-rs 0.6.2
+- sqlite-wasm-rs 0.6.3
 
 ```text
 MIT License
@@ -6733,15 +6704,22 @@ Used by:
 - objc2 0.6.5
 - parse-zoneinfo 0.4.1
 - rsqlite-vfs 0.2.0
-- saphyr-parser 0.3.4
+- saphyr-parser 0.4.1
 - windows-core 0.62.2
 - windows-implement 0.60.2
 - windows-interface 0.59.3
+- windows-link 0.101.0
 - windows-link 0.2.1
 - windows-registry 0.6.1
 - windows-result 0.4.1
 - windows-strings 0.5.1
+- windows-sys 0.101.0
+- windows-sys 0.52.0
 - windows-sys 0.61.2
+- windows-targets 0.52.6
+- windows_aarch64_msvc 0.52.6
+- windows_x86_64_gnu 0.52.6
+- windows_x86_64_msvc 0.52.6
 
 ```text
 MIT License
@@ -6929,7 +6907,6 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- image-webp 0.2.4
 - fdeflate 0.3.7
 - image 0.25.10
 
@@ -7016,6 +6993,71 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+```
+
+### MIT License (`MIT`)
+
+Used by:
+- async_zip 0.0.19
+
+```text
+MIT License
+
+Copyright (c) 2021 Harry
+Copyright (c) 2023 Cognite AS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License (`MIT`)
+
+Used by:
+- image-webp 0.2.4
+
+```text
+MIT License
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 
 ```
 
@@ -7191,7 +7233,7 @@ THE SOFTWARE.
 
 Used by:
 - tracing-core 0.1.36
-- zip 9.3.0
+- zip 9.9.0
 
 ```text
 The MIT License (MIT)
