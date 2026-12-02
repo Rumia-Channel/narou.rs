@@ -445,20 +445,29 @@ impl NovelActionService {
             let illustration_prefix = ObjectPrefix::new(format!("{}/挿絵", prefix.as_ref().trim_end_matches('/'))).map_err(ApplicationError::platform)?;
             let mut remaining = max_files;
             for listed_prefix in [prefix.clone(), illustration_prefix] {
+                // The closed gate excludes all writers, so one full listing is a
+                // stable snapshot. Native stores walk the prefix once here instead
+                // of once per page (issue #65); remote stores fall back to paging.
                 let mut request = ObjectListRequest::new(listed_prefix, std::num::NonZeroUsize::new(remaining.clamp(1, 100)).expect("bounded non-zero page"));
+                #[cfg(feature = "native-runtime")]
+                let mut page = objects.list_for_native_operation(&request).await.map_err(ApplicationError::platform)?;
+                #[cfg(not(feature = "native-runtime"))]
+                let mut page = objects.list_page(&request).await.map_err(ApplicationError::platform)?;
                 loop {
-                    access.renew_gate(prefix, owner, epoch).await.map_err(ApplicationError::platform)?;
-                    let page = objects.list_page(&request).await.map_err(ApplicationError::platform)?;
                     let keys: Vec<_> = page.objects.into_iter().map(|object| object.key)
                         .filter(|key| !is_reserved_key(key)).collect();
-                    let count = keys.len().min(remaining);
-                    objects.delete_closed_many(prefix, owner, epoch, &keys[..count]).await.map_err(ApplicationError::platform)?;
-                    remaining -= count;
-                    if count < keys.len() { return Ok(false); }
+                    for chunk in keys.chunks(100) {
+                        access.renew_gate(prefix, owner, epoch).await.map_err(ApplicationError::platform)?;
+                        let count = chunk.len().min(remaining);
+                        objects.delete_closed_many(prefix, owner, epoch, &chunk[..count]).await.map_err(ApplicationError::platform)?;
+                        remaining -= count;
+                        if count < chunk.len() { return Ok(false); }
+                    }
                     match page.next_cursor {
                         Some(next) => {
                             request.cursor = Some(next);
                             request.limit = std::num::NonZeroUsize::new(remaining.clamp(1, 100)).expect("bounded non-zero page");
+                            page = objects.list_page(&request).await.map_err(ApplicationError::platform)?;
                         }
                         None => break,
                     }
