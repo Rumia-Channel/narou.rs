@@ -449,12 +449,12 @@ impl NovelActionService {
                 loop {
                     access.renew_gate(prefix, owner, epoch).await.map_err(ApplicationError::platform)?;
                     let page = objects.list_page(&request).await.map_err(ApplicationError::platform)?;
-                    for object in page.objects {
-                        if is_reserved_key(&object.key) { continue; }
-                        if remaining == 0 { return Ok(false); }
-                        objects.delete_closed(prefix, owner, epoch, &object.key).await.map_err(ApplicationError::platform)?;
-                        remaining -= 1;
-                    }
+                    let keys: Vec<_> = page.objects.into_iter().map(|object| object.key)
+                        .filter(|key| !is_reserved_key(key)).collect();
+                    let count = keys.len().min(remaining);
+                    objects.delete_closed_many(prefix, owner, epoch, &keys[..count]).await.map_err(ApplicationError::platform)?;
+                    remaining -= count;
+                    if count < keys.len() { return Ok(false); }
                     match page.next_cursor {
                         Some(next) => {
                             request.cursor = Some(next);
@@ -982,6 +982,9 @@ mod tests {
             let body = keys.section("1", "body");
             let illustration = keys.illustration("0001.jpg").unwrap();
             for key in [&keys.toc(), &body, &illustration] { writer.write_small(key, b"old bytes".to_vec()).await.unwrap(); }
+            for index in 3..=103 {
+                writer.write_small(&keys.section(&index.to_string(), "body"), b"old bytes".to_vec()).await.unwrap();
+            }
             let access = objects.access_fence().unwrap();
             let reader = access.admit_reader(&prefix, "removal-reader", crate::platform::READER_LEASE_SECS).await.unwrap();
             assert!(service.remove(&RemoveRequest { ids: vec![NovelId(1)], delete_files: true }).await.is_err());
@@ -996,11 +999,11 @@ mod tests {
             assert!(!objects.exists(&late).await.unwrap());
             access.release_reader(&prefix, &reader).await.unwrap();
 
-            service.recover_removals(None, 100, 1).await.unwrap();
+            service.recover_removals(None, 100, 101).await.unwrap();
             assert_eq!(access.gate_info(&prefix).await.unwrap().state, GateState::Closed);
             assert!(repo.get_current(NovelId(1)).await.unwrap().is_some(), "a bounded unfinished cleanup must not remove metadata or reopen");
             let listing = ObjectListRequest::new(prefix.clone(), std::num::NonZeroUsize::new(100).unwrap());
-            assert_eq!(objects.list_page(&listing).await.unwrap().objects.len(), 2);
+            assert_eq!(objects.list_page(&listing).await.unwrap().objects.len(), 3);
             service.recover_removals(None, 100, usize::MAX).await.unwrap();
             assert!(repo.get_current(NovelId(1)).await.unwrap().is_none());
             assert!(objects.list_page(&listing).await.unwrap().objects.is_empty());
