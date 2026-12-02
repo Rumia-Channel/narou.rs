@@ -467,6 +467,10 @@ fn print_download_status(dl: &narou_rs::downloader::DownloadResult, sink: &Arc<d
     ) {
         sink.emit(Stream::Stdout, &line);
     }
+    // Web キュー経由の実行では、1 件ごとの完了情報を構造化イベントで親
+    // プロセスへ返す (外部 API のジョブ結果の元データ。Web モード以外では
+    // no-op)。
+    narou_rs::progress::emit_job_outcome(dl);
 }
 
 fn after_process(target: &str, opts: &DownloadOptions, sink: &Arc<dyn MessageSink>) {

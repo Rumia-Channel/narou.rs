@@ -38,6 +38,7 @@ READER_NAME_SUFFIX = "-reader"
 # パスの境界は Worker が検証し、既存ドメインの URL と Access を維持する。
 READER_ROUTE_PREFIXES = (
     "/api/v1",
+    "/api/v2",
     "/api/read/v1",
     "/api/novels",
     "/api/virtual_novels",

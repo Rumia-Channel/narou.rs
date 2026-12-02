@@ -271,7 +271,7 @@ mod tests {
 
     fn database() -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE worker_jobs (job_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', site_key TEXT, normalized_target TEXT, admission_waiting INTEGER NOT NULL DEFAULT 0, execution_token TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, recovery_attempts INTEGER NOT NULL DEFAULT 0, checkpoint_json TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE novels(id INTEGER PRIMARY KEY); CREATE TABLE novel_target_aliases(target TEXT, novel_id INTEGER);").unwrap();
+        db.execute_batch("CREATE TABLE worker_jobs (job_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', site_key TEXT, normalized_target TEXT, admission_waiting INTEGER NOT NULL DEFAULT 0, execution_token TEXT, lease_until TEXT, attempts INTEGER NOT NULL DEFAULT 0, attempt_started INTEGER NOT NULL DEFAULT 0, recovery_attempts INTEGER NOT NULL DEFAULT 0, checkpoint_json TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL); CREATE TABLE novels(id INTEGER PRIMARY KEY); CREATE TABLE novel_target_aliases(target TEXT, novel_id INTEGER);").unwrap();
         db.execute_batch(include_str!("../../worker_entry/migrations/0020_acquisition_lanes.sql")).unwrap();
         db
     }

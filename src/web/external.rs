@@ -528,6 +528,189 @@ fn application_error(error: crate::application::error::ApplicationError) -> Resp
 }
 
 
+// ---------------------------------------------------------------------------
+// API v2: ジョブの投入と状態確認 (issue #63)。
+//
+// v1 の読み取りエンドポイントはそのまま `/api/v2` にも載る (ルート登録は
+// `src/web/mod.rs`)。ここには v2 固有のジョブ API だけを置く。認証は v1 と
+// 同じ Bearer トークンで、保存形式 (キュー meta の outcome JSON) は
+// Worker の台帳が返す結果と同じ共有契約
+// (`application::job_status`) を使う。
+// ---------------------------------------------------------------------------
+
+/// v2 のエンドポイント一覧。
+pub async fn api_index_v2(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    Json(json!({
+        "name": "narou.rs external API",
+        "version": crate::version::VERSION,
+        "authentication": "Bearer",
+        "endpoints": [
+            { "path": "/api/v2/novels", "description": "一覧 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}", "description": "作品 1 件の情報 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/toc", "description": "作品 1 件の目次 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/sections", "description": "作品 1 件の全話の本文 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/sections/{key}", "description": "作品 1 件の 1 話の本文 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/epub", "description": "作品 1 件の EPUB (v1 と同じ)" },
+            { "path": "/api/v2/tags", "description": "タグの一覧 (v1 と同じ)" },
+            { "path": "/api/v2/mcp", "description": "MCP (JSON-RPC 2.0) の窓口 (v1 と同じ)" },
+            { "path": "/api/v2/jobs", "description": "取得・更新ジョブの投入 (POST)" },
+            { "path": "/api/v2/jobs/{id}", "description": "ジョブの状態・進捗・結果" }
+        ],
+        "formats": ["json", "jsonl", "xml"]
+    }))
+    .into_response()
+}
+
+/// `POST /api/v2/jobs` — download / update ジョブを対象ごとに 1 件ずつ投入する。
+///
+/// 応答は対象ごとに `queued` / `already_active` / `invalid` を分ける。
+/// 既に同じジョブが待機・実行中なら新しいジョブは作らず既存の ID を返す
+/// (Worker の台帳 dedupe と同じ意味付け)。
+pub async fn api_v2_create_jobs(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let request = match serde_json::from_slice::<crate::application::job_status::JobsCreateRequest>(&body) {
+        Ok(request) => request,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, "bad_request", &format!("JSON を解釈できません: {error}")),
+    };
+    let planned = match crate::application::job_status::plan_create_jobs(request) {
+        Ok(planned) => planned,
+        Err(error) => return application_error(error),
+    };
+    let mut entries = Vec::with_capacity(planned.plans.len());
+    for plan in planned.plans {
+        let target = plan.target.as_str();
+        let (job_type, legacy_cmd) = match plan.kind {
+            crate::application::JobKind::Download => (crate::queue::JobType::Download, "download"),
+            crate::application::JobKind::Update => (crate::queue::JobType::Update, "update"),
+            _ => unreachable!("shared planner only produces download/update"),
+        };
+        let legacy_args = plan.options.into_iter().chain(std::iter::once(target.clone()))
+            .map(serde_yaml::Value::String).collect();
+        let mut meta = serde_yaml::Mapping::new();
+        meta.insert(serde_yaml::Value::String("external_api_v2".into()), serde_yaml::Value::Bool(true));
+        match state.queue.push_with_legacy_ex(job_type, &target, legacy_cmd, legacy_args, meta) {
+            Ok(push) => entries.push(crate::application::job_status::JobsCreateEntry {
+                target,
+                status: if push.created { "queued".into() } else { "already_active".into() },
+                job_id: Some(push.job_id),
+                reason: None,
+            }),
+            Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("ジョブの投入に失敗しました: {error}")),
+        }
+    }
+    Json(crate::application::job_status::JobsCreateResponse {
+        jobs: entries, invalid: planned.invalid, duplicates: planned.duplicates,
+    }).into_response()
+}
+
+/// `GET /api/v2/jobs/{id}` — ジョブの状態・進捗・完了結果を返す。
+pub async fn api_v2_job_status(
+    State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let Some(view) = state.queue.job_view(&id) else {
+        return error_response(StatusCode::NOT_FOUND, "not_found", "ジョブが見つかりません");
+    };
+    match native_job_status_view(&state, &view) {
+        Ok(mut status) => {
+            if status.results.is_empty() && status.raw_status == "completed"
+                && matches!(view.job.job_type, crate::queue::JobType::Download | crate::queue::JobType::Update)
+                && let Ok(id) = view.job.target.parse::<i64>()
+            {
+                match state.services.library.get(crate::platform::NovelId(id)).await {
+                    Ok(Some(record)) if crate::virtual_novel::is_virtual_record(&record) => {
+                        status.status = crate::application::job_status::UnifiedJobStatus::Blocked;
+                        status.error = Some("バーチャル小説は取得・更新の対象外です。メンバー作品を指定してください".into());
+                    }
+                    Err(error) => return application_error(error),
+                    _ => {}
+                }
+            }
+            Json(status).into_response()
+        }
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &error),
+    }
+}
+
+fn native_job_status_view(
+    state: &AppState, view: &crate::queue::QueueJobView,
+) -> Result<crate::application::job_status::JobStatusResponse, String> {
+    use crate::application::job_status::{JobOutcomeReport, UnifiedJobStatus, merge_outcome};
+    let mut unified = crate::application::job_status::unified_from_native_queue_state(view.state);
+    let meta_string = |key: &str| {
+        view.meta.get(serde_yaml::Value::String(key.to_string()))
+            .and_then(|value| value.as_str()).map(str::to_string)
+    };
+    let mut results: Vec<JobOutcomeReport> = match meta_string(crate::queue::JOB_OUTCOME_META_KEY) {
+        Some(json) => serde_json::from_str(&json).map_err(|error| format!("ジョブ結果を読めません: {error}"))?,
+        None => Vec::new(),
+    };
+    if unified == UnifiedJobStatus::Running
+        && let Some(reports) = state.job_outcomes.lock().get(&view.job.id)
+    {
+        for report in reports { merge_outcome(&mut results, report.clone()); }
+    }
+    crate::application::job_status::normalize_outcomes(&mut results);
+    let progress = if unified == UnifiedJobStatus::Running {
+        state.job_progress.lock().get(&view.job.id).cloned()
+    } else { None };
+    if unified == UnifiedJobStatus::Partial && results.is_empty() {
+        unified = UnifiedJobStatus::Failed;
+    }
+    let no_result = unified == UnifiedJobStatus::Succeeded
+        && view.meta.get(serde_yaml::Value::String("external_api_v2".into())).and_then(serde_yaml::Value::as_bool) == Some(true)
+        && matches!(view.job.job_type, crate::queue::JobType::Download | crate::queue::JobType::Update)
+        && results.is_empty();
+    if no_result { unified = UnifiedJobStatus::Failed; }
+    let error = meta_string(crate::queue::JOB_ERROR_DETAIL_META_KEY).or_else(|| {
+        no_result.then(|| "取得・更新の結果がありません。対象が存在しないか処理がスキップされました".to_string())
+    }).or_else(|| {
+        (view.state == "cancelled").then(|| "cancelled".to_string())
+    });
+    let created_at = chrono::DateTime::from_timestamp(view.job.created_at, 0)
+        .map(|time| time.to_rfc3339());
+    Ok(crate::application::job_status::JobStatusResponse {
+        job_id: view.job.id.clone(),
+        kind: match view.job.job_type {
+            crate::queue::JobType::Download => "download",
+            crate::queue::JobType::Update => "update",
+            crate::queue::JobType::AutoUpdate => "auto_update",
+            crate::queue::JobType::Convert => "convert",
+            crate::queue::JobType::Send => "send",
+            crate::queue::JobType::Backup => "backup",
+            crate::queue::JobType::Mail => "mail",
+        }.to_string(),
+        target: display_target(&view.job.target),
+        status: unified, raw_status: view.state.to_string(),
+        progress, results, error,
+        attempts: view.job.retry_count.saturating_add(u32::from(view.started_at.is_some())),
+        created_at,
+        updated_at: meta_string(crate::queue::JOB_UPDATED_AT_META_KEY).or_else(|| view.started_at.clone()),
+    })
+}
+
+/// キューの対象文字列 (タブ区切りトークン列を含む) から表示用の対象を
+/// 取り出す。v2 経由で投入されたジョブは最後のトークンが正規化済みの
+/// 対象で、それ以外 (オプションフラグ) は除く。
+fn display_target(target: &str) -> String {
+    let mut fallback = target.trim().to_string();
+    for token in target.split('\t') {
+        let token = token.trim();
+        if token.is_empty() || token.starts_with("--") {
+            continue;
+        }
+        fallback = token.to_string();
+    }
+    fallback
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -543,6 +726,120 @@ mod tests {
     use crate::web::AppState;
 
     const TOKEN: &str = "nrt_test_token_value";
+
+    #[tokio::test]
+    async fn v2_virtual_update_reports_blocked_instead_of_inventing_acquisition() {
+        let mut virtual_record = record(10, "結合作品", "結合作品");
+        virtual_record.ncode = Some("vs_10".into());
+        let mut state = build_state(vec![virtual_record], VirtualNovelMembers::default());
+        let temp = tempfile::tempdir().unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let queue = state.queue.clone();
+        let (base, server) = serve(state).await;
+        let client = client();
+        let created = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+            .body(r#"{"kind":"update","targets":["10"]}"#).send().await.unwrap().json_value().await;
+        let id = created["jobs"][0]["job_id"].as_str().unwrap();
+        queue.pop().unwrap();
+        queue.complete(id).unwrap();
+        let view = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(view["status"], "blocked");
+        assert_eq!(view["raw_status"], "completed");
+        assert!(view.get("results").is_none());
+        assert!(view["error"].as_str().unwrap().contains("メンバー作品"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_preserves_reads_and_requires_bearer_for_job_creation() {
+        let mut state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let temp = tempfile::tempdir().unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let queue = state.queue.clone();
+        let (base, server) = serve(state).await;
+        let client = client();
+        for version in ["v1", "v2"] {
+            let document = client.get(format!("{base}/api/{version}/novels"))
+                .bearer_auth(TOKEN).send().await.unwrap().json_value().await;
+            assert_eq!(document["data"][0]["title"], "通常");
+        }
+        let request = r#"{"kind":"download","targets":["N123AB","n123ab","--force"]}"#;
+        let denied = client.post(format!("{base}/api/v2/jobs")).body(request).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(queue.pending_count(), 0);
+        let create = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+            .body(request).send().await.unwrap().json_value().await;
+        assert_eq!(create["jobs"][0]["status"], "queued");
+        assert_eq!(create["jobs"][0]["target"], "n123ab");
+        assert_eq!(create["duplicates"][0], "n123ab");
+        assert_eq!(create["invalid"][0], "--force");
+        let again = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+            .body(request).send().await.unwrap().json_value().await;
+        assert_eq!(again["jobs"][0]["status"], "already_active");
+        assert_eq!(again["jobs"][0]["job_id"], create["jobs"][0]["job_id"]);
+        let id = create["jobs"][0]["job_id"].as_str().unwrap();
+        let pending = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["attempts"], 0);
+        for body in [r#"{"kind":"convert","targets":["1"]}"#, r#"{"kind":"update","targets":[]}"#] {
+            let invalid = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+                .body(body).send().await.unwrap();
+            assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(queue.pending_count(), 1);
+        let missing = client.get(format!("{base}/api/v2/jobs/missing")).bearer_auth(TOKEN).send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_results_survive_retry_and_reload_with_failure_detail() {
+        use crate::application::job_status::{JobNewSection, JobOutcomeReport};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("queue.yaml");
+        let mut state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&path).unwrap());
+        let id = state.queue.push(crate::queue::JobType::Update, "1").unwrap();
+        state.queue.pop().unwrap();
+        let first = JobOutcomeReport {
+            novel_id: 1, title: "通常".into(), status: "partial".into(),
+            new_sections: vec![JobNewSection { index: "2".into(), subtitle: "第二話".into() }],
+            total_sections: 3, updated_count: 1,
+        };
+        state.queue.record_execution_details(&id, vec![first], Some("temporary fetch failure")).unwrap();
+        state.queue.requeue(&id, None).unwrap();
+        state.queue.pop().unwrap();
+        let last = JobOutcomeReport {
+            novel_id: 1, title: "通常".into(), status: "ok".into(),
+            new_sections: vec![JobNewSection { index: "3".into(), subtitle: "第三話".into() }],
+            total_sections: 3, updated_count: 1,
+        };
+        state.queue.record_execution_details(&id, vec![last], None).unwrap();
+        state.queue.complete(&id).unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&path).unwrap());
+        let failed_id = state.queue.push(crate::queue::JobType::Download, "n999zz").unwrap();
+        state.queue.pop().unwrap();
+        state.queue.record_execution_details(&failed_id, Vec::new(), Some("novel not found")).unwrap();
+        state.queue.fail(&failed_id).unwrap();
+        let (base, server) = serve(state).await;
+        let client = client();
+        let completed = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(completed["status"], "succeeded");
+        assert_eq!(completed["attempts"], 2);
+        assert_eq!(completed["results"][0]["novel_id"], 1);
+        assert_eq!(completed["results"][0]["new_sections"], serde_json::json!([
+            {"index":"2","subtitle":"第二話"}, {"index":"3","subtitle":"第三話"},
+        ]));
+        assert!(completed.get("error").is_none());
+        let failed = client.get(format!("{base}/api/v2/jobs/{failed_id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"], "novel not found");
+        server.abort();
+    }
 
     fn record(id: i64, title: &str, file_title: &str) -> NovelRecord {
         NovelRecord {

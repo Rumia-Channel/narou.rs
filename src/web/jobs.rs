@@ -2938,6 +2938,8 @@ mod tests {
             running_child_pids: Arc::new(Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(Mutex::new(None)),
+            job_outcomes: Default::default(),
+            job_progress: Default::default(),
         };
 
         let summary = queue_status(State(state.clone())).await.0;

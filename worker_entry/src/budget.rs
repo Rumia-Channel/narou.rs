@@ -20,6 +20,8 @@ use narou_rs::application::JobQueue;
 use narou_rs::downloader::SectionBudget;
 use narou_rs::application::novel_access::AccessOrigin;
 use narou_rs::error::Result;
+use narou_rs::application::job_status::JobOutcomeReport;
+use crate::ledger::{DownloadProgress, SectionOutcome};
 
 
 /// Soft yield point for one job. Leaves headroom for the ledger writes,
@@ -80,6 +82,11 @@ struct CheckpointSink<'a> {
     creation_reservation: Option<(narou_rs::platform::NovelId, i64)>,
     last_saved_index: u64,
     latest_boundary: Option<u64>,
+    resume_index: u64,
+    progress: Option<DownloadProgress>,
+    sections: Vec<SectionOutcome>,
+    completed_since_flush: u64,
+    progress_dirty: bool,
 }
 
 impl CheckpointSink<'_> {
@@ -97,17 +104,32 @@ impl CheckpointSink<'_> {
     /// Only remember the latest boundary. Persistence is awaited at the next
     /// async boundary, never spawned into an unbounded receiver/task backlog.
     fn save(&mut self, next_section_index: u64) {
-        self.latest_boundary = Some(next_section_index);
+        self.latest_boundary = Some(self.latest_boundary.unwrap_or(0).max(next_section_index));
     }
 
-    async fn flush(&mut self) -> Result<()> {
+    async fn flush(&mut self, force: bool) -> Result<()> {
         let Some(next) = self.latest_boundary else { return Ok(()) };
-        if next < self.last_saved_index.saturating_add(CHECKPOINT_EVERY_SECTIONS) {
+        if !force && next < self.last_saved_index.saturating_add(CHECKPOINT_EVERY_SECTIONS)
+            && self.completed_since_flush < CHECKPOINT_EVERY_SECTIONS
+        {
+            return Ok(());
+        }
+        if next == self.last_saved_index && !self.progress_dirty {
             return Ok(());
         }
         let checkpoint = self.checkpoint();
-        self.ledger.save_checkpoint(self.job_id, self.owner.execution_token(), &checkpoint).await?;
+        match &self.progress {
+            Some(progress) => self.ledger.save_download_progress(
+                self.job_id, self.owner.execution_token(), progress, &self.sections, &checkpoint,
+            ).await?,
+            None => self.ledger.save_checkpoint(
+                self.job_id, self.owner.execution_token(), &checkpoint,
+            ).await?,
+        }
         self.last_saved_index = next;
+        self.sections.clear();
+        self.completed_since_flush = 0;
+        self.progress_dirty = false;
         Ok(())
     }
 }
@@ -151,6 +173,11 @@ impl<'a> WorkerBudget<'a> {
             creation_reservation: None,
             last_saved_index: 0,
             latest_boundary: None,
+            resume_index: 0,
+            progress: None,
+            sections: Vec::new(),
+            completed_since_flush: 0,
+            progress_dirty: false,
         });
         self
     }
@@ -163,6 +190,7 @@ impl<'a> WorkerBudget<'a> {
             // Numeric-only planned creation ownership has no cursor to adopt.
             sink.latest_boundary = checkpoint.write_origin.as_ref().and(checkpoint.next_section_index);
             sink.last_saved_index = sink.latest_boundary.unwrap_or(0);
+            sink.resume_index = sink.last_saved_index;
         }
         self
     }
@@ -170,7 +198,7 @@ impl<'a> WorkerBudget<'a> {
     /// Wait for periodic writes before replacing or finalizing the cursor.
     pub(crate) async fn drain_checkpoint_writes(&mut self) -> Result<()> {
         match &mut self.sink {
-            Some(sink) => sink.flush().await,
+            Some(sink) => sink.flush(true).await,
             None => Ok(()),
         }
     }
@@ -178,15 +206,7 @@ impl<'a> WorkerBudget<'a> {
     /// Persist the latest completed boundary before recording a retryable error.
     /// A failure before any boundary preserves the incoming resume checkpoint.
     pub async fn save_retry_progress(&mut self) -> Result<()> {
-        self.drain_checkpoint_writes().await?;
-        let Some(sink) = &self.sink else {
-            return Ok(());
-        };
-        if sink.latest_boundary.is_none() { return Ok(()); }
-        let checkpoint = sink.checkpoint();
-        sink.ledger
-            .save_checkpoint(sink.job_id, sink.owner.execution_token(), &checkpoint)
-            .await
+        self.drain_checkpoint_writes().await
     }
 
     pub fn write_origin(&self) -> Option<&AccessOrigin> {
@@ -213,6 +233,65 @@ impl<'a> WorkerBudget<'a> {
 impl SectionBudget for WorkerBudget<'_> {
     fn job_owner(&self) -> Option<Arc<narou_rs::platform::JobExecutionOwner>> {
         self.sink.as_ref().map(|sink| Arc::clone(&sink.owner))
+    }
+
+    fn record_section_progress<'a>(
+        &'a mut self,
+        id: i64,
+        title: &'a str,
+        total_sections: usize,
+        next_section_index: usize,
+        subtitle: &'a narou_rs::downloader::SubtitleInfo,
+        changed: bool,
+        new_arrival: bool,
+    ) -> narou_rs::platform::PlatformFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let Some(sink) = &mut self.sink else { return Ok(()) };
+            let next = next_section_index as u64;
+            if sink.progress.as_ref().is_some_and(|progress| progress.report.novel_id != id) {
+                return Err(narou_rs::error::NarouError::Platform("download progress changed its novel identity".into()));
+            }
+            let progress = sink.progress.get_or_insert_with(|| DownloadProgress {
+                report: JobOutcomeReport {
+                    novel_id: id,
+                    title: title.to_owned(),
+                    status: "none".into(),
+                    new_sections: Vec::new(),
+                    total_sections: total_sections as u64,
+                    updated_count: 0,
+                },
+                done: next.max(sink.resume_index),
+            });
+            if progress.report.title != title {
+                progress.report.title.clear();
+                progress.report.title.push_str(title);
+            }
+            progress.report.total_sections = total_sections as u64;
+            progress.done = next.max(sink.resume_index);
+            // The downloader reconstructs changed flags for its resumed prefix.
+            // Those saves already have receipts from the original execution.
+            if changed && next > sink.resume_index {
+                if progress.report.status != "ok" {
+                    progress.report.status.clear();
+                    progress.report.status.push_str("ok");
+                }
+                if sink.sections.capacity() == 0 {
+                    sink.sections.reserve(CHECKPOINT_EVERY_SECTIONS as usize);
+                }
+                sink.sections.push(SectionOutcome {
+                    index: subtitle.index.clone(),
+                    subtitle: subtitle.subtitle.clone(),
+                    position: next.saturating_sub(1),
+                    new_arrival,
+                });
+            }
+            sink.save(next);
+            sink.completed_since_flush += 1;
+            sink.progress_dirty = true;
+            // Publish the tail before the downloader can commit a new TOC;
+            // otherwise a crash there could turn this attempt into "no change".
+            sink.flush(next_section_index == total_sections).await
+        })
     }
 
     fn allocate_creation_id<'a>(&'a mut self, novels: &'a dyn narou_rs::platform::NovelRepository) -> narou_rs::platform::PlatformFuture<'a, Result<(narou_rs::platform::NovelIdReservation, bool)>> {
@@ -290,7 +369,7 @@ impl SectionBudget for WorkerBudget<'_> {
         Box::pin(async move {
             narou_rs::application::messages::ready().await;
             if let Some(sink) = &mut self.sink {
-                sink.flush().await?;
+                sink.flush(false).await?;
                 sink.ledger.ensure_execution_active(sink.job_id, sink.owner.execution_token()).await?;
             }
             Ok(())

@@ -150,6 +150,12 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
     let running_child_pids = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let cancelled_job_ids = Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
     let auto_update_scheduler = Arc::new(parking_lot::Mutex::new(None));
+    // 外部 API (`/api/v2/jobs`) が参照するジョブの進捗・完了情報のメモリ捕捉。
+    // キュー worker (子プロセスの stdout 解析) と HTTP 層で共有する。
+    let job_outcomes: web::worker::JobOutcomeCapture =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let job_progress: web::worker::JobProgressCapture =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let app_state = web::AppState {
         port: address.port,
         // 併設リスナーを切っているときは本体ポートで受ける (`/ws` は本体のルータにもある)。
@@ -170,6 +176,8 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
         cancelled_job_ids: cancelled_job_ids.clone(),
         auto_update_scheduler: auto_update_scheduler.clone(),
         library_backup: Arc::new(web::library_backup::LibraryBackupState::new()),
+        job_outcomes: job_outcomes.clone(),
+        job_progress: job_progress.clone(),
     };
     let app = web::create_router(app_state.clone());
     let local_auth_required = app_state.local_ui_auth_required();
@@ -241,6 +249,8 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
             running_jobs: running_jobs.clone(),
             running_child_pids,
             cancelled_job_ids,
+            job_outcomes,
+            job_progress,
         },
         narou_rs::compat::load_local_setting_bool("concurrency"),
     );
