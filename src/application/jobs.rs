@@ -244,7 +244,7 @@ pub mod worker_ledger {
             sql: format!(
                 "UPDATE worker_jobs \
                  SET status = 'running', updated_at = ?, lease_until = ?, execution_token = ?, \
-                     site_key = NULLIF(?, ''), normalized_target = ?, admission_waiting = 0 \
+                     site_key = NULLIF(?, ''), normalized_target = ?, admission_waiting = 0, attempt_started = 1 \
                  WHERE job_id = ? AND status IN ('pending', 'retryable') \
                    AND (lease_until IS NULL OR lease_until <= ?) AND recovery_attempts <= {MAX_RECOVERY_ATTEMPTS} \
                  {clause}"
@@ -278,7 +278,7 @@ pub mod worker_ledger {
                 "UPDATE worker_jobs \
                  SET status = 'running', updated_at = ?, lease_until = ?, execution_token = ?, \
                      site_key = NULLIF(?, ''), normalized_target = ?, admission_waiting = 0, \
-                     recovery_attempts = recovery_attempts + 1 \
+                     recovery_attempts = recovery_attempts + 1, attempt_started = 1 \
                  WHERE job_id = ? AND status = 'running' \
                    AND (lease_until IS NULL OR lease_until <= ?) AND recovery_attempts < {MAX_RECOVERY_ATTEMPTS} \
                  {clause}"
@@ -2149,6 +2149,7 @@ mod tests {
                     status TEXT NOT NULL DEFAULT 'pending',
                     dedupe_key TEXT NOT NULL,
                     attempts INTEGER NOT NULL DEFAULT 0,
+                    attempt_started INTEGER NOT NULL DEFAULT 0,
                     recovery_attempts INTEGER NOT NULL DEFAULT 0,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
@@ -2199,6 +2200,28 @@ mod tests {
 
         const NOW: &str = "2026-01-01T00:10:00Z";
         const LEASE: &str = "2026-01-01T00:25:00Z";
+
+        #[test]
+        fn claims_preserve_logical_attempt_count_across_continuations_and_recovery() {
+            let conn = db();
+            insert(&conn, "tracked", "42", "pending", None);
+            let counts = || conn.query_row(
+                "SELECT attempts, attempt_started FROM worker_jobs WHERE job_id = 'tracked'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ).unwrap();
+            assert_eq!(counts(), (0, 0));
+            assert_eq!(apply(&conn, claim_fresh(NOW, LEASE, "first", "tracked", "42", None)), 1);
+            assert_eq!(counts(), (0, 1));
+            conn.execute("UPDATE worker_jobs SET status = 'pending', lease_until = NULL, execution_token = NULL WHERE job_id = 'tracked'", []).unwrap();
+            assert_eq!(apply(&conn, claim_fresh(NOW, LEASE, "continued", "tracked", "42", None)), 1);
+            assert_eq!(counts(), (0, 1));
+            conn.execute("UPDATE worker_jobs SET status = 'retryable', attempts = 1, attempt_started = 0, lease_until = NULL, execution_token = NULL WHERE job_id = 'tracked'", []).unwrap();
+            assert_eq!(apply(&conn, claim_fresh(NOW, LEASE, "retried", "tracked", "42", None)), 1);
+            assert_eq!(counts(), (1, 1));
+            assert_eq!(apply(&conn, claim_reclaim("2026-01-01T00:30:00Z", "2026-01-01T00:45:00Z", "recovered", "tracked", "42", None)), 1);
+            assert_eq!(counts(), (1, 1));
+        }
 
         #[test]
         fn same_novel_cannot_run_twice_across_kinds() {

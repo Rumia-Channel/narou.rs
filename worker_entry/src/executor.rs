@@ -379,6 +379,16 @@ pub async fn execute_job(
         }
         other => other,
     };
+    // Flush exact completed-section observations on success, budget yields and
+    // failures alike. A final no-change retry must retain earlier saved work.
+    if let Err(error) = budget.drain_checkpoint_writes().await {
+        return JobOutcome::from_error(error);
+    }
+    if let Ok(downloaded) = &result
+        && let Err(error) = runtime.ledger.record_download_result(job_id, execution_token, downloaded).await
+    {
+        return JobOutcome::from_error(error);
+    }
     // 1 件分の結果行は native `commands::{download,update}` と同じ文言を
     // 共有実装 (`download_result_line`) で出す。エラー系も native と
     // 同じ行を使う (download は `  {error}`、update は `ID:{id} {title} の

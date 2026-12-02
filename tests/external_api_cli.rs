@@ -215,3 +215,81 @@ fn the_stdio_mcp_server_answers_tool_calls() {
     assert_eq!(call["result"]["isError"], false);
     assert!(call["result"]["content"][0]["text"].is_string());
 }
+
+struct WebServer(std::process::Child);
+
+impl Drop for WebServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn v2_jobs_execute_and_persist_failure_in_both_backends() {
+    use std::time::{Duration, Instant};
+    for sqlite in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join(".narou")).unwrap();
+        std::fs::create_dir_all(root.join("home/.narousetting")).unwrap();
+        std::fs::write(root.join("home/.narousetting/global_setting.yaml"),
+            "server-ws-port: 0\nserver-bind: 127.0.0.1\n").unwrap();
+        if sqlite { std::fs::write(root.join(".narou/storage-backend"), "sqlite").unwrap(); }
+        let created = run(root, &["api", "create", "v2 fixture"]);
+        assert!(created.status.success(), "{}", stdout(&created));
+        let token = stdout(&created).lines()
+            .find_map(|line| line.trim().strip_prefix("トークン: ").map(str::to_string)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut server = WebServer(Command::new(env!("CARGO_BIN_EXE_narou_rs"))
+            .current_dir(root).env("USERPROFILE", root.join("home")).env("HOME", root.join("home"))
+            .env_remove("NAROU_RS_LEGACY_YAML")
+            .args(["web", "--no-browser", "--port", &port.to_string()])
+            .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null()).spawn().unwrap());
+        let client = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let ready = Instant::now() + Duration::from_secs(10);
+        loop {
+            if client.get(format!("{base}/api/v2")).bearer_auth(&token).send()
+                .is_ok_and(|response| response.status().is_success()) { break; }
+            assert!(server.0.try_wait().unwrap().is_none(), "web server exited");
+            assert!(Instant::now() < ready, "web server did not become ready");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // An unsupported loopback source fails before any outbound fetch.
+        let response = client.post(format!("{base}/api/v2/jobs")).bearer_auth(&token)
+            .body(r#"{"kind":"download","targets":["http://127.0.0.1:1/novel"]}"#)
+            .send().unwrap();
+        assert!(response.status().is_success());
+        let queued: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+        let id = queued["jobs"][0]["job_id"].as_str().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let failed = loop {
+            let response = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(&token).send().unwrap();
+            let status: serde_json::Value = serde_json::from_str(&response.text().unwrap()).unwrap();
+            if status["status"] == "failed" { break status; }
+            assert!(Instant::now() < deadline, "job did not fail: {status}");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(!failed["error"].as_str().unwrap().is_empty(), "{failed}");
+        assert_eq!(failed["attempts"], 1);
+        assert!(failed["results"].as_array().is_none_or(|results| results.is_empty()));
+        // Read the actual backing store, not an inactive database left over
+        // from a previous storage mode.
+        let stored = if sqlite {
+            let db = rusqlite::Connection::open(root.join(".narou/db.sqlite")).unwrap();
+            db.query_row("SELECT value_yaml FROM app_state WHERE scope='inv' AND key='queue'", [],
+                |row| row.get::<_, String>(0)).unwrap()
+        } else {
+            std::fs::read_to_string(root.join(".narou/queue.yaml")).unwrap()
+        };
+        let stored: serde_yaml::Value = serde_yaml::from_str(&stored).unwrap();
+        let bucket = failed["raw_status"].as_str().unwrap();
+        let entry = stored[bucket].as_sequence().unwrap().iter()
+            .find(|entry| entry["job"]["id"].as_str() == Some(id)).unwrap();
+        assert_eq!(entry["legacy"]["meta"]["job_error_detail"].as_str(), failed["error"].as_str());
+    }
+}

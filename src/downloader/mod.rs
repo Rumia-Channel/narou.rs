@@ -103,6 +103,22 @@ pub trait SectionBudget: Send {
     fn check_active(&mut self) -> crate::platform::PlatformFuture<'_, Result<()>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Observe a fully acquired section, including restored prefix metadata.
+    /// Durable adapters flush these observations before publishing a result.
+    #[allow(clippy::too_many_arguments)]
+    fn record_section_progress<'a>(
+        &'a mut self,
+        _id: i64,
+        _title: &'a str,
+        _total_sections: usize,
+        _next_section_index: usize,
+        _subtitle: &'a SubtitleInfo,
+        _changed: bool,
+        _new_arrival: bool,
+    ) -> crate::platform::PlatformFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Execution options for a resumable download.
@@ -2559,6 +2575,18 @@ impl Downloader {
                 if changed && is_new_arrival {
                     new_arrivals = true;
                     new_arrival_subtitles.push(sub.clone());
+                }
+                if let Some(observer) = budget.as_deref_mut() {
+                    observer.record_section_progress(
+                        display_id, &title, subtitles.len(), section_index + 1,
+                        &sub, changed, changed && is_new_arrival,
+                    ).await?;
+                }
+                if let Some(progress) = self.progress.as_deref() {
+                    progress.section_completed(
+                        display_id, &title, subtitles.len(), section_index + 1, &sub, changed,
+                        changed && is_new_arrival,
+                    );
                 }
                 final_subtitles.push(sub);
 
@@ -5503,6 +5531,70 @@ is_narou: false
             "a failed first cache move cannot create a marker");
         assert!(store.read_small(&keys.section("1", "第1話")).await.unwrap().is_some());
     }
+
+    /// 掲載日のキャプチャを持たないサイト定義では、narou.rb の
+    /// `update_body_check` が `next true unless old_subdate` に従って毎回
+    /// 本文を取得し直す。日付が無いからといって「変化なし」とみなすと
+    /// そのサイトの更新を永久に取りこぼすため、再取得する挙動を固定する。
+    #[tokio::test]
+    async fn dateless_site_update_redownloads_sections_like_narou_rb() {
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd_guard = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir_all(temp.path().join(".narou")).unwrap();
+        let mut setting: SiteSetting = serde_yaml::from_str(
+            r#"
+name: Dateless Test
+domain: example.com
+top_url: https://example.com
+url: https?://example\.com/(?<ncode>n\d+[a-z]+)/?
+sitename: Dateless Test
+toc_url: 'https://example.com/\k<ncode>/'
+subtitles: |-
+  <a href="(?<href>/n1234ab/(?<index>\d+)/)">(?<subtitle>[^<]+)</a>
+body_pattern: '<div class="body">(?<body>.+?)</div>'
+title: '<h1>(?<title>[^<]+)</h1>'
+author: '<span>(?<author>[^<]+)</span>'
+is_narou: false
+"#,
+        )
+        .unwrap();
+        setting.compile();
+        let target = "https://example.com/n1234ab/";
+        let section_url = "https://example.com/n1234ab/1/";
+        let store = Arc::new(MemoryObjectStore::new());
+        let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+        let http = Arc::new(MockHttpClient::new());
+        http.add_text(
+            target,
+            200,
+            r#"<h1>Dateless Test</h1><span>Author</span><a href="/n1234ab/1/">第1話</a>"#,
+        );
+        http.add_text(section_url, 200, r#"<div class="body">本文</div>"#);
+        let make = || {
+            Downloader::with_platform_and_storage_and_settings_and_support(
+                DownloaderPlatform {
+                    http: http.clone(),
+                    rate_limiter: Arc::new(FakeRateLimiter::new()),
+                    novels: novels.clone(),
+                    objects: store.clone(),
+                    assets: store.clone(),
+                    clock: Arc::new(SystemClock),
+                },
+                vec![setting.clone()],
+                HashMap::new(),
+                Arc::new(crate::downloader::settings::SnapshotDownloaderSettings::default()),
+            )
+            .unwrap()
+        };
+        let initial = make().download_novel(target).await.unwrap();
+        assert!(initial.new_novel);
+        assert_eq!(initial.updated_count, 1);
+        // 日付キャプチャの無いサイトでは narou.rb と同じく再取得する。
+        let unchanged = make().download_novel(target).await.unwrap();
+        assert_eq!(unchanged.updated_count, 1);
+    }
+
+
 
     #[tokio::test]
     async fn renamed_subtitle_and_chapter_preserve_history_and_allow_later_updates() {

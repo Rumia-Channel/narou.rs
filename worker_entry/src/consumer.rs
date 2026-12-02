@@ -576,6 +576,20 @@ async fn load_update_record(
 }
 
 
+async fn virtual_update_outcome(
+    runtime: &WorkerRuntime,
+    job_id: &JobId,
+    execution_token: &str,
+) -> JobOutcome {
+    match runtime.ledger.record_no_acquisition(
+        job_id, execution_token,
+        "virtual novels are excluded from acquisition; update their member novels individually",
+    ).await {
+        Ok(()) => JobOutcome::Succeeded,
+        Err(error) => JobOutcome::from_error(error),
+    }
+}
+
 async fn process_discrete(
     runtime: &WorkerRuntime,
     downloader: &mut Option<Downloader>,
@@ -663,7 +677,7 @@ async fn process_discrete(
     let outcome = if virtual_update {
         // Old queued plans and the generic jobs API use the same successful
         // no-op as native update: no site lookup, pacing or upstream request.
-        JobOutcome::Succeeded
+        virtual_update_outcome(runtime, &job_id, execution_token).await
     } else if let Some(error) = admission_error {
         JobOutcome::from_error(error)
     } else if job.kind == JobKind::Convert {
@@ -846,7 +860,7 @@ async fn execute_assigned(
     } else { (None, None) };
     let virtual_update = update_record.as_ref().is_some_and(narou_rs::virtual_novel::is_virtual_record);
     let outcome = if virtual_update {
-        JobOutcome::Succeeded
+        virtual_update_outcome(runtime, &envelope.job_id, execution_token).await
     } else if let Some(error) = record_error {
         JobOutcome::from_error(error)
     } else {

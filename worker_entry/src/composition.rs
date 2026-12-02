@@ -43,6 +43,8 @@ use reader_storage::ReaderStores;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchOutcome {
     pub job_id: String,
+    /// Whether an active ledger row, including a concurrent insert, won dedupe.
+    pub already_active: bool,
     pub sent: bool,
     pub blocked: Option<String>,
 }
@@ -907,6 +909,7 @@ impl WorkerRuntime {
                 }
                 results.push(Ok(DispatchOutcome {
                     job_id: job_id.as_str().to_string(),
+                    already_active: !enqueued[index].created,
                     sent: false,
                     blocked: None,
                 }));
@@ -943,6 +946,7 @@ impl WorkerRuntime {
                 }
                 results.push(Ok(DispatchOutcome {
                     job_id: job_id.as_str().to_string(),
+                    already_active: !enqueued[index].created,
                     sent: false,
                     blocked: Some(reason),
                 }));
@@ -954,6 +958,7 @@ impl WorkerRuntime {
             ) {
                 results.push(Ok(DispatchOutcome {
                     job_id: job_id.as_str().to_string(),
+                    already_active: !enqueued[index].created,
                     sent: false,
                     blocked: None,
                 }));
@@ -963,6 +968,7 @@ impl WorkerRuntime {
                 converts.push(index);
                 results.push(Ok(DispatchOutcome {
                     job_id: job_id.as_str().to_string(),
+                    already_active: !enqueued[index].created,
                     sent: false,
                     blocked: None,
                 }));
@@ -983,6 +989,7 @@ impl WorkerRuntime {
             acquisitions += 1;
             results.push(Ok(DispatchOutcome {
                 job_id: job_id.as_str().to_string(),
+                already_active: !enqueued[index].created,
                 sent: true,
                 blocked: None,
             }));

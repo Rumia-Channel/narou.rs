@@ -22,6 +22,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..");
 const release = process.argv.includes("--release");
 const keep = process.argv.includes("--keep");
+const testPattern = process.env.CONTRACT_TEST_PATTERN;
 const port = process.env.PORT ?? "8787";
 const token = "local-contract-token";
 const isWindows = process.platform === "win32";
@@ -156,7 +157,7 @@ dev = spawn(
 
   // 6. 契約テスト本体（`node --test`）。
   const runContract = (extraEnv) =>
-    spawnSync(process.execPath, ["--test", join(here, "contract.mjs")], {
+    spawnSync(process.execPath, ["--test", ...(testPattern ? ["--test-name-pattern", testPattern] : []), join(here, "contract.mjs")], {
       cwd: root,
       stdio: "inherit",
       env: { ...process.env, BASE_URL: base, NAROU_ADMIN_TOKEN: token, ...extraEnv },
@@ -171,7 +172,7 @@ dev = spawn(
   exitCode = contract.status ?? 1;
 
   // タグの登録順 (連番表) は作品と同じ batch で確定する。
-  if (exitCode === 0) {
+  if (exitCode === 0 && !testPattern) {
     const tagSequence = spawnSync(process.execPath, [join(here, "tag_sequence.mjs")], {
       cwd: root, stdio: "inherit",
       env: {
@@ -183,7 +184,7 @@ dev = spawn(
     exitCode = tagSequence.status ?? 1;
   }
   for (const name of ["list_snapshot.mjs", "freeze.mjs", "virtual_attributes.mjs", "virtual_membership.mjs", "virtual_updates.mjs"]) {
-    if (exitCode !== 0) break;
+    if (exitCode !== 0 || testPattern) break;
     const virtual = spawnSync(process.execPath, [join(here, name)], {
       cwd: root, stdio: "inherit",
       env: {
@@ -264,7 +265,7 @@ dev = spawn(
 
 // Author tracking needs a fresh library and controlled HTTP source, not the
 // developer's persistent contract-test database.
-if (exitCode === 0) {
+if (exitCode === 0 && !testPattern) {
   const authors = spawnSync(process.execPath, [join(here, "author_tracking.mjs")], {
     cwd: root, stdio: "inherit", env: { ...process.env, AUTHOR_SMOKE_KEEP: "0" },
   });
@@ -273,7 +274,7 @@ if (exitCode === 0) {
 
 // Persisted progress must recover even when a crashed invocation never sent
 // its terminal event; the fixture uses its own DO storage and D1.
-if (exitCode === 0) {
+if (exitCode === 0 && !testPattern) {
   const progress = spawnSync(process.execPath, [join(here, "progress_replay.mjs")], {
     cwd: root, stdio: "inherit",
   });
@@ -282,7 +283,7 @@ if (exitCode === 0) {
 
 // Transfer archives are verified against two isolated databases (export from
 // one, import into a fresh one), so they never touch the persistent state.
-if (exitCode === 0) {
+if (exitCode === 0 && !testPattern) {
   const transfer = spawnSync(process.execPath, [join(here, "transfer.mjs")], {
     cwd: root, stdio: "inherit",
   });

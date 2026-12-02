@@ -77,6 +77,11 @@ pub(crate) fn acquisition_lane(env: &Env) -> Result<Option<u8>> {
 /// Only these routes may execute locally in a delivery isolate. Cloudflare's
 /// prefix routes also capture edits; forward those without reading their body.
 pub(crate) fn owns_request(path: &str, method: Method) -> bool {
+    if crate::webui::external::api_prefix(path) == Some("/api/v2") {
+        // Queue writes and status polling must use the writer's primary
+        // ledger, never the delivery Worker's read-only composition.
+        return crate::webui::external::path_segments(path).next() != Some("jobs");
+    }
     if path == "/api/v1" || path.starts_with("/api/v1/")
         || narou_rs::application::read_api::is_read_path(path)
     {
