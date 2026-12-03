@@ -263,7 +263,7 @@ narou_rs api list
 curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels?limit=20&format=jsonl"
 ```
 
-MCP の設定例やエンドポイント一覧、ブラウザ連携用 `/api/read/v1` の詳細は [FEATURES.md](FEATURES.md) および [docs/external-api.md](https://www.google.com/search?q=docs/external-api.md) を参照してください。
+MCP の設定例やエンドポイント一覧、ブラウザ連携用 `/api/read/v1` の詳細は [FEATURES.md](FEATURES.md) および [docs/external-api.md](docs/external-api.md) を参照してください。
 
 ### Web 公開時の上級者向け設定
 

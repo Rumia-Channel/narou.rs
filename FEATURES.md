@@ -55,11 +55,11 @@ narou_rs setting queue.retry-backoff=...
 
 ### セルフアップデートのエディション選択
 
-Web UI や自動更新で取得するバイナリの種類を、`self-update.variant` で通常版・non-GPL 版から選択できます。Linux サーバー上で systemd サービスとして動かしている場合の自動更新手順は [docs/systemd-self-update.md](https://www.google.com/search?q=docs/systemd-self-update.md) にまとまっています。
+Web UI や自動更新で取得するバイナリの種類を、`self-update.variant` で通常版・non-GPL 版から選択できます。Linux サーバー上で systemd サービスとして動かしている場合の自動更新手順は [docs/systemd-self-update.md](docs/systemd-self-update.md) にまとまっています。
 
 ## 外部連携：MCP サーバー & 外部公開 API
 
-外部のツール（表計算・自動化スクリプト・LLM・自作リーダーなど）から、ライブラリの読み取りと、API v2 の取得・更新ジョブの投入・状態確認ができます。仕様の詳細は [docs/external-api.md](https://www.google.com/search?q=docs/external-api.md) を参照してください。
+外部のツール（表計算・自動化スクリプト・LLM・自作リーダーなど）から、ライブラリの読み取りと、API v2 の取得・更新ジョブの投入・状態確認ができます。仕様の詳細は [docs/external-api.md](docs/external-api.md) を参照してください。
 
 ### LLM からローカル蔵書を読む（MCP サーバー）
 
@@ -118,7 +118,7 @@ curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels/1/s
 
 ### バーチャル小説（複数作品を 1 冊にまとめる）
 
-シリーズものの短編集や複数に分かれた作品を、1 つの仮想的な作品（Nコード `vs_<ID>`）としてまとめて管理・EPUB 化できます。詳細は [docs/v0.5.0-virtual-novels.md](https://www.google.com/search?q=docs/v0.5.0-virtual-novels.md) を参照してください。
+シリーズものの短編集や複数に分かれた作品を、1 つの仮想的な作品（Nコード `vs_<ID>`）としてまとめて管理・EPUB 化できます。詳細は [docs/v0.5.0-virtual-novels.md](docs/v0.5.0-virtual-novels.md) を参照してください。
 
 ```powershell
 # 作品 ID 1, 2, 3 を 1 つのバーチャル小説にまとめる
@@ -261,7 +261,7 @@ narou_rs import novels.zip --overwrite
 ```
 
 - バーチャル小説を指定した場合も、メンバー作品をまとめて同梱し、取り込み先で親子関係を再構築します。
-- ZIP 書式の詳細は [docs/transfer-archive-format.md](https://www.google.com/search?q=docs/transfer-archive-format.md) を参照してください。
+- ZIP 書式の詳細は [docs/transfer-archive-format.md](docs/transfer-archive-format.md) を参照してください。
 
 ### 別マシン間でのログイン Cookie 共有 (`narou_rs_login`)
 
@@ -283,6 +283,6 @@ narou_rs login import login.yaml --passphrase <パスフレーズ>
 
 - **LAN 公開・リバースプロキシ**: `server-bind`、`server-add-accepted-hosts`（`*.example.com` 形式のワイルドカード対応）、`server-reverse-proxy.enable`（CLI 専用）、外部公開時の Basic 認証強制ガード `server-basic-auth.require-for-external-bind`（既定 `true`）を備えています。
 - **自宅 Relay / VPS Relay / Cloudflare Workers / Zero Trust**: 構成ごとの手順は以下のドキュメントにまとまっています。
-  - [relay.md](relay.md) / [docs/home-relay.md](https://www.google.com/search?q=docs/home-relay.md) / [docs/vps-relay.md](https://www.google.com/search?q=docs/vps-relay.md)
-  - [docs/zero-trust-service-token.md](https://www.google.com/search?q=docs/zero-trust-service-token.md)
-  - [docs/cloudflare-workers-migration-plan.md](https://www.google.com/search?q=docs/cloudflare-workers-migration-plan.md)
+  - [relay.md](relay.md) / [docs/home-relay.md](docs/home-relay.md) / [docs/vps-relay.md](docs/vps-relay.md)
+  - [docs/zero-trust-service-token.md](docs/zero-trust-service-token.md)
+  - [docs/cloudflare-workers-migration-plan.md](docs/cloudflare-workers-migration-plan.md)
