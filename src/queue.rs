@@ -293,6 +293,33 @@ impl PersistentQueue {
         Ok(())
     }
 
+    /// Replace the whole in-memory state with the persisted snapshot.
+    ///
+    /// Observer processes only: a process that merely watches the queue from
+    /// the outside (the stdio MCP server reading another `narou web`
+    /// instance's queue) has no in-flight mutations of its own, so reloading
+    /// is always safe and is the only way to see transitions performed by
+    /// other processes. An owner process (the web server) must never call
+    /// this — it can drop in-memory changes whose save has not completed.
+    pub fn reload_from_disk(&self) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
+        let content = self.read_payload()?;
+        let mut state = self.state.lock();
+        match content {
+            Some(content) => {
+                let loaded = load_queue_state(&content)?;
+                validate_queue_state(&loaded)?;
+                *state = loaded;
+            }
+            None => {
+                // ファイル/行が無ければ空の状態とみなす (外部で queue が
+                // 消えた場合に古い表示を残さない)。
+                *state = PersistentQueueState::default();
+            }
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
         let _publication = self.persistence_lock.lock();
         self.save_locked()

@@ -216,6 +216,100 @@ fn the_stdio_mcp_server_answers_tool_calls() {
     assert!(call["result"]["content"][0]["text"].is_string());
 }
 
+/// Spawn the stdIO MCP server in `root` and return the responses for the
+/// given newline-delimited JSON-RPC requests (one response object per line).
+fn mcp_session(root: &Path, requests: &str) -> Vec<serde_json::Value> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_narou_rs_mcp"))
+        .current_dir(root)
+        .env_remove("NAROU_RS_LEGACY_YAML")
+        .env("USERPROFILE", root.join("home"))
+        .env("HOME", root.join("home"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(requests.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// The stdIO MCP server enqueues jobs into the persistent queue and a later
+/// observer process can read the same job back (the v2 submit/poll model
+/// works across processes while `narou web` is down).
+#[test]
+fn the_stdio_mcp_job_tools_share_the_persistent_queue() {
+    for sqlite in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join(".narou")).unwrap();
+        if sqlite {
+            std::fs::write(root.join(".narou/storage-backend"), "sqlite").unwrap();
+        }
+
+        let first = mcp_session(root, concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_job","arguments":{"kind":"download","targets":["n123ab"]}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_job_status","arguments":{"job_id":"missing"}}}"#, "\n",
+        ));
+        let names: Vec<&str> = first[0]["result"]["tools"].as_array().unwrap()
+            .iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"create_job"), "{names:?}");
+        assert!(names.contains(&"get_job_status"), "{names:?}");
+
+        let created = &first[1];
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        let created_body: serde_json::Value = serde_json::from_str(
+            created["result"]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(created_body["jobs"][0]["status"], "queued", "{created_body}");
+        assert_eq!(created_body["jobs"][0]["target"], "n123ab");
+        let job_id = created_body["jobs"][0]["job_id"].as_str().unwrap().to_string();
+
+        // Unknown jobs are tool errors, not JSON-RPC errors.
+        assert!(first[2].get("error").is_none(), "{}", first[2]);
+        assert_eq!(first[2]["result"]["isError"], true);
+
+        // The job is in the persistent queue, and a second observer process
+        // (started after the write) sees the same state.
+        let stored = if sqlite {
+            let db = rusqlite::Connection::open(root.join(".narou/db.sqlite")).unwrap();
+            db.query_row("SELECT value_yaml FROM app_state WHERE scope='inv' AND key='queue'", [],
+                |row| row.get::<_, String>(0)).unwrap()
+        } else {
+            std::fs::read_to_string(root.join(".narou/queue.yaml")).unwrap()
+        };
+        assert!(stored.contains(&job_id), "{stored}");
+
+        let status_request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"get_job_status","arguments":{{"job_id":"{}"}}}}}}"#,
+            job_id,
+        ) + "\n";
+        let second = mcp_session(root, &status_request);
+        let status = &second[0];
+        assert_eq!(status["result"]["isError"], false, "{status}");
+        let status_body: serde_json::Value = serde_json::from_str(
+            status["result"]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(status_body["target"], "n123ab");
+        assert_eq!(status_body["kind"], "download");
+        assert_eq!(status_body["status"], "pending", "{status_body}");
+    }
+}
+
 struct WebServer(std::process::Child);
 
 impl Drop for WebServer {

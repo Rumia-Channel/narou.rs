@@ -74,15 +74,9 @@ enum WorkerLane {
     Secondary,
 }
 
-/// ジョブ ID → 子プロセスの `job.outcome` イベントから集約した 1 件ごとの
-/// 完了情報 (実行中の間のメモリ保持。terminal 遷移時にキューの meta へ
-/// 永続化される)。`Vec` の dedupe は novel_id で行う (再試行で同一小説が
-/// 再送されても最後の結果だけ残る)。
-pub type JobOutcomeCapture = Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<crate::application::job_status::JobOutcomeReport>>>>;
-
-/// ジョブ ID → 直近の進捗スナップショット (progressbar イベント由来の
-/// 実行中のみのメモリ保持。`done` / `total` は取得時点の値)。
-pub type JobProgressCapture = Arc<parking_lot::Mutex<std::collections::HashMap<String, crate::application::job_status::JobProgressView>>>;
+// 型は application 層が所有する (native の外部ジョブ API アダプタも参照する
+// ため)。ここでは既存の参照パス (`web::worker::JobOutcomeCapture`) を保つ。
+pub use crate::application::job_status::{JobOutcomeCapture, JobProgressCapture};
 
 #[derive(Clone)]
 pub struct QueueWorkerContext {

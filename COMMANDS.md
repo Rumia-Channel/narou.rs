@@ -496,7 +496,7 @@ Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検
 ---
 
 ### 3.z `api` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
-外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークンを管理する。v1 の一覧・目次・本文・EPUB・MCP は v2 でも同じパス末尾・引数・出力形式で利用でき、v2 は `POST /api/v2/jobs`（取得・更新の投入）と `GET /api/v2/jobs/{id}`（状態・話数進捗・失敗理由・管理 ID と新着話の結果）を追加する。同じトークンで利用し、取得結果は再試行後も保持する。仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
+外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークンを管理する。v1 の一覧・目次・本文・EPUB・MCP は v2 でも同じパス末尾・引数・出力形式で利用でき、v2 は `POST /api/v2/jobs`（取得・更新の投入）と `GET /api/v2/jobs/{id}`（状態・話数進捗・失敗理由・管理 ID と新着話の結果）を追加する。MCP は v2 と同じ面をツールとして公開し、読み取り系のツールに加えて `create_job`（投入）と `get_job_status`（状態・結果）を備える。HTTP の `/api/v2/jobs` と MCP のツールは同じアダプタを通るため、同じ要求には同じ結果が返る。stdIO 版 (`narou_rs_mcp`) でも投入でき、実行は `narou web` のキューワーカーが行う（未起動なら待機のまま残る）。同じトークンで利用し、取得結果は再試行後も保持する。仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
 
 | サブコマンド | 内容 |
 |---|---|
@@ -998,7 +998,7 @@ narou setting name         # 読み取り
 - Worker の取得は `NAROU_JOBS`（最大 4）、変換は `CONVERT_QUEUE`（最大 1）に実行枠を分ける。取得枠が埋まっても別作品の変換を開始でき、同じ作品の取得・変換は共通 D1 台帳で排他する。実効 YAML のサイト単位では取得を 1 件に制限し、別ホスト表記・作者確認も同じサイトへ揃える。
 - Worker の排他待ちは待機として永続化して ACK し、失敗回数や provider retry を消費しない。完了・毎分 cron で同じ job ID を再投入し、旧レーンの envelope も正しい Queue へ転送する。作品の別 URL と ID は YAML 解決後の TOC URL で照合し、元の target と再開用 checkpoint は変更しない。
 - 同じ isolate 内ではダウンロード・変換・EPUB・転送等の重い処理を 1 件に制限する。HTTP の容量待ちは `503 memory_capacity` と `Retry-After: 5`、Queue は実行 lease と試行回数を消費する前の延期とする。応答 stream の完了・失敗・キャンセルまで枠を保持する。別 isolate の実行と D1 のサイト・作品排他は維持する。
-- Workers の配備は管理・更新用と配信用 (`-reader`) に分ける。外部 API (`/api/v1`)・ブラウザ連携 API (`/api/read/v1`)・Web UI の EPUB 取得を配信用へ直接振り分け、既存 URL と認証を維持する。作品の D1 / S3 は共有・読み取り専用とし、EPUB の非公開 stage だけ書き込みを許可する。更新・設定変更・Queue・cron は管理側に残し、重い処理のメモリ枠を共有しない。
+- Workers の配備は管理・更新用と配信用 (`-reader`) に分ける。外部 API (`/api/v1`)・ブラウザ連携 API (`/api/read/v1`)・Web UI の EPUB 取得を配信用へ直接振り分け、既存 URL と認証を維持する。作品の D1 / S3 は共有・読み取り専用とし、EPUB の非公開 stage だけ書き込みを許可する。更新・設定変更・Queue・cron は管理側に残し、重い処理のメモリ枠を共有しない。MCP (`/api/v1/mcp`・`/api/v2/mcp`) は 1 エンドポイントで読み取りとジョブ投入を扱うため分割できず、POST はツール全体ごと管理側へ転送する (reader はキュー binding を持たず `create_job` が成立しないため)。
 - Worker の EPUB 終端検証は、初読で照合済みの immutable 本文の SHA-256 を D1 primary の参照と100件ずつ比較し、全話の S3 再取得を省く。差し替え・削除・初読時の破損は引き続き拒否する。同じ欠落挿絵の存在確認もリクエスト内で共用する（記録は最大512参照）。1話ずつの本文処理、非公開 stage、`convert.keep-txt` の設定・既定値は変更しない。
 - Workers の外部 API による EPUB 配信は、認証に使った `ReadServices` を共用して重複初期化を省く。EPUB の HEAD は本文取得・変換・一時 stage・heavy permit を使わずメタデータを返し、続く GET の実行枠を塞がない。外部 API の末尾 `/`・連続 `/` もルータと同じ空要素除去で判定する。生成後のサイズを知らない HEAD では Content-Length / Accept-Ranges を付けない。通常 GET は UI と同じ生成器・整合性検証を通る（`docs/external-api.md`）。
 - 容量待ちの再投入では期限切れ lease を取り除き、再配信直後に同じ cron が配送喪失として回収することを防ぐ。未到来の backoff と並行実行が取得済みの lease は維持する。

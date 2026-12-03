@@ -19,6 +19,10 @@
 //!   the raw value is still reported for debugging.
 //! - [`JobStatusResponse`] / [`JobsCreateRequest`] / [`JobsCreateResponse`]:
 //!   the endpoint bodies shared verbatim by both platforms.
+//! - [`ExternalJobService`]: the port every job API surface (the v2 HTTP
+//!   endpoints and the MCP tools) goes through, so `POST /api/v2/jobs`,
+//!   `GET /api/v2/jobs/{id}` and the MCP `create_job` / `get_job_status`
+//!   tools always answer identically on one platform.
 
 use serde::{Deserialize, Serialize};
 
@@ -202,6 +206,17 @@ impl JobProgressView {
     }
 }
 
+/// ジョブ ID → 子プロセスの `job.outcome` イベントから集約した 1 件ごとの
+/// 完了情報 (実行中の間のメモリ保持。terminal 遷移時にキューの meta へ
+/// 永続化される)。`Vec` の dedupe は novel_id で行う (再試行で同一小説が
+/// 再送されても最後の結果だけ残る)。native の queue worker と外部ジョブ
+/// API のアダプタが共有する。
+pub type JobOutcomeCapture = std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<JobOutcomeReport>>>>;
+
+/// ジョブ ID → 直近の進捗スナップショット (progressbar イベント由来の
+/// 実行中のみのメモリ保持。`done` / `total` は取得時点の値)。
+pub type JobProgressCapture = std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<String, JobProgressView>>>;
+
 /// `GET /api/v2/jobs/{id}` の応答本体。両プラットフォームで同一の形。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobStatusResponse {
@@ -299,6 +314,35 @@ pub fn plan_create_jobs(
         return Err(ApplicationError::InvalidRequest("targets は空でない対象を指定してください".into()));
     }
     Ok(planned)
+}
+
+/// Platform port behind every v2 job surface.
+///
+/// The HTTP endpoints (`POST /api/v2/jobs`, `GET /api/v2/jobs/{id}`) and the
+/// MCP tools (`create_job` / `get_job_status`) share this port, so the same
+/// request yields the same response whichever surface it arrives through.
+/// Each platform supplies one adapter: native maps the `PersistentQueue`
+/// (child-process queue), the Worker maps the D1 ledger.
+///
+/// Validation ([`plan_create_jobs`]) happens inside the adapters so MCP
+/// callers receive exactly the HTTP behavior; implementations return
+/// [`super::error::ApplicationError`] and leave HTTP status mapping to the
+/// transport layer.
+pub trait ExternalJobService: crate::platform::PlatformService {
+    /// Validate and enqueue one job per target. Equivalent of
+    /// `POST /api/v2/jobs`.
+    fn create_jobs(
+        &self,
+        request: JobsCreateRequest,
+    ) -> crate::platform::PlatformFuture<'_, Result<JobsCreateResponse, super::error::ApplicationError>>;
+
+    /// Read one job's status, progress and per-novel outcomes. Equivalent of
+    /// `GET /api/v2/jobs/{id}`; unknown ids yield
+    /// [`super::error::ApplicationError::NotFound`].
+    fn job_status(
+        &self,
+        job_id: &str,
+    ) -> crate::platform::PlatformFuture<'_, Result<JobStatusResponse, super::error::ApplicationError>>;
 }
 
 #[cfg(test)]

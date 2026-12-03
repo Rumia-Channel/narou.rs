@@ -59,7 +59,7 @@ Web UI や自動更新で取得するバイナリの種類を、`self-update.var
 
 ## 外部連携：MCP サーバー & 外部公開 API
 
-外部のツール（表計算・自動化スクリプト・LLM・自作リーダーなど）から、ライブラリの読み取り専用データへアクセスできます。仕様の詳細は [docs/external-api.md](https://www.google.com/search?q=docs/external-api.md) を参照してください。
+外部のツール（表計算・自動化スクリプト・LLM・自作リーダーなど）から、ライブラリの読み取りと、API v2 の取得・更新ジョブの投入・状態確認ができます。仕様の詳細は [docs/external-api.md](https://www.google.com/search?q=docs/external-api.md) を参照してください。
 
 ### LLM からローカル蔵書を読む（MCP サーバー）
 
@@ -89,6 +89,8 @@ MCP で利用できるツール:
 | `get_novel_toc` | `id` | 指定した作品の目次を取得 |
 | `get_novel_section` | `id`, `key` | 指定した 1 話の本文を取得 |
 | `list_tags` | なし | ライブラリ内のタグ一覧を取得 |
+| `create_job` | `kind` (`download` / `update`), `targets`, `force` | 取得・更新ジョブを投入（`POST /api/v2/jobs` と同じ）。stdIO 版では `narou_rs web` のキューワーカーが実行し、未起動なら待機のまま残ります |
+| `get_job_status` | `job_id` | 投入したジョブの状態・進捗・作品ごとの結果を取得（`GET /api/v2/jobs/{id}` と同じ） |
 
 ### スクリプト・自動化向けの読み取り専用 HTTP API (`/api/v1`)
 

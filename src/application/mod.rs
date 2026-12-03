@@ -64,8 +64,8 @@ pub use jobs::{
     job_limits, validate_request_limits, worker_ledger,
 };
 pub use job_status::{
-    JobNewSection, JobOutcomeReport, JobProgressView, JobStatusResponse, JobsCreateEntry,
-    JobsCreateRequest, JobsCreateResponse, UnifiedJobStatus, JOB_OUTCOME_EVENT,
+    ExternalJobService, JobNewSection, JobOutcomeReport, JobProgressView, JobStatusResponse,
+    JobsCreateEntry, JobsCreateRequest, JobsCreateResponse, UnifiedJobStatus, JOB_OUTCOME_EVENT,
     parse_create_kind, unified_from_ledger_status, unified_from_native_queue_state,
 };
 pub use novel_actions::{

@@ -77,6 +77,15 @@ pub(crate) fn acquisition_lane(env: &Env) -> Result<Option<u8>> {
 /// Only these routes may execute locally in a delivery isolate. Cloudflare's
 /// prefix routes also capture edits; forward those without reading their body.
 pub(crate) fn owns_request(path: &str, method: Method) -> bool {
+    // MCP は 1 つのエンドポイントで読み取りとジョブ投入 (create_job) を
+    // 混ぜて扱うため、経路を read/write に分割できない。キュー binding を
+    // 持たない reader では投入が必ず失敗するので、MCP はツール全体を
+    // writer で処理する (読み取りツールの結果はどちらで実行しても同じ)。
+    if crate::webui::external::api_prefix(path).is_some()
+        && crate::webui::external::path_segments(path).next() == Some("mcp")
+    {
+        return false;
+    }
     if crate::webui::external::api_prefix(path) == Some("/api/v2") {
         // Queue writes and status polling must use the writer's primary
         // ledger, never the delivery Worker's read-only composition.
@@ -85,7 +94,7 @@ pub(crate) fn owns_request(path: &str, method: Method) -> bool {
     if path == "/api/v1" || path.starts_with("/api/v1/")
         || narou_rs::application::read_api::is_read_path(path)
     {
-        // The existing API handlers reject unsupported methods; MCP uses POST.
+        // The existing API handlers reject unsupported methods.
         return true;
     }
     if !matches!(method, Method::Get | Method::Head) {

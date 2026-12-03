@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::application::external_api::{
     parse_format, render, ExternalListRequest, OutputFormat, RenderOptions,
 };
+use crate::application::job_status::ExternalJobService;
 use crate::application::mcp::McpServer;
 use crate::platform::NovelId;
 use crate::web::AppState;
@@ -300,7 +301,8 @@ pub async fn api_mcp(
         }
     };
     let hidden = crate::native::hidden::load().unwrap_or_default();
-    let server = McpServer::new(&state.services.external_api);
+    let server = McpServer::new(&state.services.external_api)
+        .with_jobs(std::sync::Arc::new(external_jobs(&state)));
     let mut reads = state.services.content.read_scope("http-mcp");
     let result = server.handle(&mut reads, &request, Some(hidden)).await;
     let response = match result {
@@ -577,35 +579,10 @@ pub async fn api_v2_create_jobs(State(state): State<AppState>, headers: HeaderMa
         Ok(request) => request,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, "bad_request", &format!("JSON を解釈できません: {error}")),
     };
-    let planned = match crate::application::job_status::plan_create_jobs(request) {
-        Ok(planned) => planned,
-        Err(error) => return application_error(error),
-    };
-    let mut entries = Vec::with_capacity(planned.plans.len());
-    for plan in planned.plans {
-        let target = plan.target.as_str();
-        let (job_type, legacy_cmd) = match plan.kind {
-            crate::application::JobKind::Download => (crate::queue::JobType::Download, "download"),
-            crate::application::JobKind::Update => (crate::queue::JobType::Update, "update"),
-            _ => unreachable!("shared planner only produces download/update"),
-        };
-        let legacy_args = plan.options.into_iter().chain(std::iter::once(target.clone()))
-            .map(serde_yaml::Value::String).collect();
-        let mut meta = serde_yaml::Mapping::new();
-        meta.insert(serde_yaml::Value::String("external_api_v2".into()), serde_yaml::Value::Bool(true));
-        match state.queue.push_with_legacy_ex(job_type, &target, legacy_cmd, legacy_args, meta) {
-            Ok(push) => entries.push(crate::application::job_status::JobsCreateEntry {
-                target,
-                status: if push.created { "queued".into() } else { "already_active".into() },
-                job_id: Some(push.job_id),
-                reason: None,
-            }),
-            Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("ジョブの投入に失敗しました: {error}")),
-        }
+    match external_jobs(&state).create_jobs(request).await {
+        Ok(created) => Json(created).into_response(),
+        Err(error) => application_error(error),
     }
-    Json(crate::application::job_status::JobsCreateResponse {
-        jobs: entries, invalid: planned.invalid, duplicates: planned.duplicates,
-    }).into_response()
 }
 
 /// `GET /api/v2/jobs/{id}` — ジョブの状態・進捗・完了結果を返す。
@@ -615,101 +592,28 @@ pub async fn api_v2_job_status(
     if let Some(response) = authorize(&state, &headers).await {
         return response;
     }
-    let Some(view) = state.queue.job_view(&id) else {
-        return error_response(StatusCode::NOT_FOUND, "not_found", "ジョブが見つかりません");
-    };
-    match native_job_status_view(&state, &view) {
-        Ok(mut status) => {
-            if status.results.is_empty() && status.raw_status == "completed"
-                && matches!(view.job.job_type, crate::queue::JobType::Download | crate::queue::JobType::Update)
-                && let Ok(id) = view.job.target.parse::<i64>()
-            {
-                match state.services.library.get(crate::platform::NovelId(id)).await {
-                    Ok(Some(record)) if crate::virtual_novel::is_virtual_record(&record) => {
-                        status.status = crate::application::job_status::UnifiedJobStatus::Blocked;
-                        status.error = Some("バーチャル小説は取得・更新の対象外です。メンバー作品を指定してください".into());
-                    }
-                    Err(error) => return application_error(error),
-                    _ => {}
-                }
-            }
-            Json(status).into_response()
-        }
-        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &error),
+    match external_jobs(&state).job_status(&id).await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => application_error(error),
     }
 }
 
-fn native_job_status_view(
-    state: &AppState, view: &crate::queue::QueueJobView,
-) -> Result<crate::application::job_status::JobStatusResponse, String> {
-    use crate::application::job_status::{JobOutcomeReport, UnifiedJobStatus, merge_outcome};
-    let mut unified = crate::application::job_status::unified_from_native_queue_state(view.state);
-    let meta_string = |key: &str| {
-        view.meta.get(serde_yaml::Value::String(key.to_string()))
-            .and_then(|value| value.as_str()).map(str::to_string)
-    };
-    let mut results: Vec<JobOutcomeReport> = match meta_string(crate::queue::JOB_OUTCOME_META_KEY) {
-        Some(json) => serde_json::from_str(&json).map_err(|error| format!("ジョブ結果を読めません: {error}"))?,
-        None => Vec::new(),
-    };
-    if unified == UnifiedJobStatus::Running
-        && let Some(reports) = state.job_outcomes.lock().get(&view.job.id)
-    {
-        for report in reports { merge_outcome(&mut results, report.clone()); }
-    }
-    crate::application::job_status::normalize_outcomes(&mut results);
-    let progress = if unified == UnifiedJobStatus::Running {
-        state.job_progress.lock().get(&view.job.id).cloned()
-    } else { None };
-    if unified == UnifiedJobStatus::Partial && results.is_empty() {
-        unified = UnifiedJobStatus::Failed;
-    }
-    let no_result = unified == UnifiedJobStatus::Succeeded
-        && view.meta.get(serde_yaml::Value::String("external_api_v2".into())).and_then(serde_yaml::Value::as_bool) == Some(true)
-        && matches!(view.job.job_type, crate::queue::JobType::Download | crate::queue::JobType::Update)
-        && results.is_empty();
-    if no_result { unified = UnifiedJobStatus::Failed; }
-    let error = meta_string(crate::queue::JOB_ERROR_DETAIL_META_KEY).or_else(|| {
-        no_result.then(|| "取得・更新の結果がありません。対象が存在しないか処理がスキップされました".to_string())
-    }).or_else(|| {
-        (view.state == "cancelled").then(|| "cancelled".to_string())
-    });
-    let created_at = chrono::DateTime::from_timestamp(view.job.created_at, 0)
-        .map(|time| time.to_rfc3339());
-    Ok(crate::application::job_status::JobStatusResponse {
-        job_id: view.job.id.clone(),
-        kind: match view.job.job_type {
-            crate::queue::JobType::Download => "download",
-            crate::queue::JobType::Update => "update",
-            crate::queue::JobType::AutoUpdate => "auto_update",
-            crate::queue::JobType::Convert => "convert",
-            crate::queue::JobType::Send => "send",
-            crate::queue::JobType::Backup => "backup",
-            crate::queue::JobType::Mail => "mail",
-        }.to_string(),
-        target: display_target(&view.job.target),
-        status: unified, raw_status: view.state.to_string(),
-        progress, results, error,
-        attempts: view.job.retry_count.saturating_add(u32::from(view.started_at.is_some())),
-        created_at,
-        updated_at: meta_string(crate::queue::JOB_UPDATED_AT_META_KEY).or_else(|| view.started_at.clone()),
-    })
+/// このサーバーのキューを処理する外部ジョブサービス。オーナーインスタン
+/// スなので永続化された状態の再読み込みは行わない (インメモリが正)。
+///
+/// HTTP の `/api/v2/jobs` ハンドラと MCP のツールで同じアダプタを使い、
+/// 同じ要求へ同じ結果を返す。
+fn external_jobs(state: &AppState) -> crate::native::external_jobs::NativeExternalJobService {
+    crate::native::external_jobs::NativeExternalJobService::new(
+        state.queue.clone(),
+        state.job_outcomes.clone(),
+        state.job_progress.clone(),
+        state.services.library.clone(),
+        false,
+    )
 }
 
-/// キューの対象文字列 (タブ区切りトークン列を含む) から表示用の対象を
-/// 取り出す。v2 経由で投入されたジョブは最後のトークンが正規化済みの
-/// 対象で、それ以外 (オプションフラグ) は除く。
-fn display_target(target: &str) -> String {
-    let mut fallback = target.trim().to_string();
-    for token in target.split('\t') {
-        let token = token.trim();
-        if token.is_empty() || token.starts_with("--") {
-            continue;
-        }
-        fallback = token.to_string();
-    }
-    fallback
-}
+
 
 #[cfg(test)]
 mod tests {
@@ -791,6 +695,77 @@ mod tests {
         assert_eq!(queue.pending_count(), 1);
         let missing = client.get(format!("{base}/api/v2/jobs/missing")).bearer_auth(TOKEN).send().await.unwrap();
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_job_tools_match_the_http_v2_job_api() {
+        let mut state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let temp = tempfile::tempdir().unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let queue = state.queue.clone();
+        let (base, server) = serve(state).await;
+        let client = client();
+        let rpc = |id: i64, method: &str, params: serde_json::Value| {
+            serde_json::to_string(&serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+            })).unwrap()
+        };
+        // tools/list exposes the job tools on both versions of the endpoint.
+        for version in ["v1", "v2"] {
+            let listed = client.post(format!("{base}/api/{version}/mcp")).bearer_auth(TOKEN)
+                .header("content-type", "application/json").body(rpc(1, "tools/list", serde_json::json!({})))
+                .send().await.unwrap().json_value().await;
+            let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap()
+                .iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+            assert!(names.contains(&"create_job"), "{version}: {names:?}");
+            assert!(names.contains(&"get_job_status"), "{version}: {names:?}");
+        }
+        // create_job through MCP goes through the same adapter as the REST API:
+        // the same request shape is enqueued and the job id round-trips.
+        let created = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json").body(rpc(2, "tools/call", serde_json::json!({
+                "name": "create_job",
+                "arguments": { "kind": "download", "targets": ["n123ab"] },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        let created_text = created["result"]["content"][0]["text"].as_str().unwrap();
+        let created_body: serde_json::Value = serde_json::from_str(created_text).unwrap();
+        assert_eq!(created_body["jobs"][0]["status"], "queued");
+        assert_eq!(created_body["jobs"][0]["target"], "n123ab");
+        assert_eq!(queue.pending_count(), 1);
+        let job_id = created_body["jobs"][0]["job_id"].as_str().unwrap();
+        // The REST status endpoint and the MCP tool agree on the same job.
+        let rest = client.get(format!("{base}/api/v2/jobs/{job_id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        let status = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json").body(rpc(3, "tools/call", serde_json::json!({
+                "name": "get_job_status", "arguments": { "job_id": job_id },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert_eq!(status["result"]["isError"], false, "{status}");
+        let status_body: serde_json::Value = serde_json::from_str(
+            status["result"]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(status_body["target"], rest["target"]);
+        assert_eq!(status_body["status"], rest["status"]);
+        // An unknown job id is a tool error (isError), not a JSON-RPC error.
+        let missing = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json").body(rpc(4, "tools/call", serde_json::json!({
+                "name": "get_job_status", "arguments": { "job_id": "missing" },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert!(missing.get("error").is_none(), "{missing}");
+        assert_eq!(missing["result"]["isError"], true);
+        // Non-string targets are tool errors, matching the REST 400.
+        let mistyped = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json")
+            .body(rpc(5, "tools/call", serde_json::json!({
+                "name": "create_job", "arguments": { "kind": "download", "targets": [1] },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert_eq!(mistyped["result"]["isError"], true, "{mistyped}");
         server.abort();
     }
 

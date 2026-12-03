@@ -1,10 +1,10 @@
 # 外部公開 API と MCP
 
-外部ツールから作品一覧・目次・本文・EPUB を取得する API と、取得・更新ジョブを開始して結果を確認する API v2 について説明します。MCP は読み取り専用です。
+外部ツールから作品一覧・目次・本文・EPUB を取得する API と、取得・更新ジョブを開始して結果を確認する API v2 について説明します。MCP は v2 と同じ面 (読み取り + ジョブの投入・状態確認) をツールとして公開します。
 
 - HTTP API: `/api/v1`（既存の読み取り）、`/api/v2`（v1 と同じ読み取り + 取得・更新ジョブ）。Native の `narou web` と Workers で利用できます。
 - ブラウザ連携: `/api/read/v1`（既存の Web UI / Access ユーザー認証を利用）
-- MCP: `POST /api/v1/mcp` (HTTP) と `narou_rs_mcp` (stdIO)
+- MCP: `POST /api/v1/mcp` / `POST /api/v2/mcp` (HTTP) と `narou_rs_mcp` (stdIO)
 
 ## Workers の配信用 Worker
 
@@ -15,7 +15,7 @@ Native の API と EPUB 生成経路は変更しません。
 | Worker | 担当 |
 |---|---|
 | 管理・更新用 (`NAROU_WORKER_ROLE=writer`) | download / update / convert、設定・タグ・作品の変更、Queue、定期更新 |
-| 配信用 (`NAROU_WORKER_ROLE=reader`) | `/api/v1`・`/api/v2` の読み取り、`/api/read/v1`、作品情報・挿絵、EPUB 生成。v2 のジョブ要求は管理側へ転送 |
+| 配信用 (`NAROU_WORKER_ROLE=reader`) | `/api/v1`・`/api/v2` の読み取り、`/api/read/v1`、作品情報・挿絵、EPUB 生成。v2 のジョブ要求と MCP (`/api/v1/mcp`・`/api/v2/mcp`) は管理側へ転送 |
 
 同じ公開ホストの対象パスを Cloudflare の Route で配信用 Worker へ直接振り分けるため、
 連携ソフトの URL・Cookie・Bearer トークン・Access の設定は変更不要です。
@@ -24,6 +24,7 @@ Web UI の `/novels/{id}/download`、既存の `/api/novels/{id}/download.epub`�
 ワイルドカードにできないため、同じプレフィックスにある編集要求は
 `NAROU_WRITER` Service Binding 経由で管理側へ転送します。認証・本文はそのまま引き継ぎ、
 配信側で編集ハンドラを実行しません。トークンの発行・削除も管理側のままです。
+MCP (`/api/v1/mcp`・`/api/v2/mcp`) は 1 つのエンドポイントで読み取りとジョブ投入を扱うため経路を分割できず、POST はツール全体ごと管理側へ転送します (読み取りツールの結果はどちらで実行しても同じです)。
 
 配信側では作品・設定・保存方式マーカーの書き換えや旧データの補完を行いません。
 ただし EPUB の有界ストリーム生成には、非公開 stage と
@@ -145,7 +146,7 @@ EPUB の単一範囲 `Range: bytes=0-0` または通常 GET を使います。
 
 v0.7.0 で追加。v1 は変更せず引き続き利用できます。読み取りは `/api/v1` を
 `/api/v2` に置き換えるだけで、残りのパス・引数・出力形式・本文の識別子は同じです。
-`/api/v2/mcp` も従来と同じ読み取りツールを提供します。
+`/api/v2/mcp` も同じ MCP サーバーで、読み取りツールに加えてジョブの投入・状態確認 (`create_job` / `get_job_status`) を提供します。`/api/v1/mcp` は v2 への案内のために残る同じ入口で、ツールの内容は同じです。
 `/api/read/v1` は変更せず、ブラウザ連携にジョブ操作を追加しません。
 
 | メソッド | パス | 内容 |
@@ -339,11 +340,25 @@ Workers の EPUB `HEAD` は認証とメタデータ確認だけで応答し、�
 | `get_novel_toc` | `id` | 目次 |
 | `get_novel_section` | `id`, `key` | 1 話の本文 |
 | `list_tags` | — | タグ一覧 |
+| `create_job` | `kind` (`download` / `update`), `targets` (配列), `force` | 取得・更新ジョブの投入 (`POST /api/v2/jobs` と同じ) |
+| `get_job_status` | `job_id` | ジョブの状態・進捗・結果 (`GET /api/v2/jobs/{id}` と同じ) |
+
+`create_job` / `get_job_status` は HTTP の v2 ジョブ API と同じアダプタ
+(native なら `NativeExternalJobService`、Worker なら
+`WorkerExternalJobService`) を通るので、同じ要求にはどちらの面でも同じ
+結果が返る。投入はキューへの登録で、実行は `narou web` (Workers では
+Worker 自体) が行う。
 
 ### stdIO 版
 
-`narou_rs_mcp` は同じツールを stdIO (1 行 1 JSON) で提供する。ローカル
-ライブラリを直接読むので、`narou web` を起動する必要はない。
+`narou_rs_mcp` は同じツールを stdIO (1 行 1 JSON) で提供する。読み取り
+ツールはローカルライブラリを直接読むので、`narou web` を起動する必要は
+ない。`create_job` はローカルのキュー (`queue.yaml` / SQLite) に投入
+し、`narou web` が起動していればそのキューワーカーが実行する。起動して
+いなければジョブは待機のまま残り、次回の起動で処理される (HTTP の v2
+API と同じ投入→状態確認のモデル)。`get_job_status` は読むたびに永続化
+されたキューの状態を読み直すので、別プロセスで実行・完了したジョブの
+結果も確認できる。
 
 ```json
 {
@@ -361,6 +376,9 @@ Workers の EPUB `HEAD` は認証とメタデータ確認だけで応答し、�
 |---|---|
 | `src/application/external_api.rs` | 一覧・目次・本文の仕様と JSON / JSON Lines / XML の描画 (native / Worker 共通) |
 | `src/application/mcp.rs` | MCP の JSON-RPC とツール |
+| `src/application/job_status.rs` | v2 ジョブ API の wire 型と `ExternalJobService` ポート (HTTP / MCP 共通) |
+| `src/native/external_jobs.rs` | native の `ExternalJobService` アダプタ (キュー。stdio MCP は observer モード) |
+| `worker_entry/src/external_jobs.rs` | Worker の `ExternalJobService` アダプタ (D1 台帳) |
 | `src/application/api_tokens.rs` | Bearer トークンの保存と管理 |
 | `src/web/external.rs` | native の HTTP 層 |
 | `worker_entry/src/webui/external.rs` | Worker の HTTP 層 |

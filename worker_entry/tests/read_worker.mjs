@@ -535,6 +535,46 @@ try {
     assert.equal(payload?.jsonrpc, '2.0');
     assert(Array.isArray(payload?.result?.tools), 'MCP must return its tool list');
   });
+  // reader はキュー binding を持たないため、MCP のジョブ投入は必ず writer
+  // へ転送される必要がある (転送されないと create_job が組立に失敗する)。
+  await check('reader forwards MCP job tools to the writer', async () => {
+    const mcp = async (method, params, id) => {
+      const response = await external('/api/v2/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      });
+      await expectStatus(response, 200, `POST /api/v2/mcp ${method}`);
+      const payload = await response.json();
+      assert.equal(payload?.jsonrpc, '2.0');
+      assert(!payload?.error, `MCP ${method} must not be a JSON-RPC error: ${JSON.stringify(payload?.error)}`);
+      return payload?.result;
+    };
+    const listed = await mcp('tools/list', {}, 1);
+    const names = (listed?.tools ?? []).map((tool) => tool.name);
+    assert(names.includes('create_job') && names.includes('get_job_status'),
+      `MCP must expose the job tools: ${names}`);
+    const target = `999${Math.floor(Math.random() * 900000000) + 100000000}`;
+    const created = await mcp('tools/call', {
+      name: 'create_job',
+      arguments: { kind: 'update', targets: [target] },
+    }, 2);
+    const createdText = created?.content?.[0]?.text ?? '';
+    assert.equal(created?.isError, false, `create_job must succeed through the reader: ${createdText.slice(0, 300)}`);
+    const createdBody = JSON.parse(createdText);
+    assert.equal(createdBody?.jobs?.length, 1, JSON.stringify(createdBody));
+    assert.equal(createdBody.jobs[0].status, 'queued', JSON.stringify(createdBody));
+    assert.equal(typeof createdBody.jobs[0].job_id, 'string');
+    const status = await mcp('tools/call', {
+      name: 'get_job_status',
+      arguments: { job_id: createdBody.jobs[0].job_id },
+    }, 3);
+    const statusText = status?.content?.[0]?.text ?? '';
+    assert.equal(status?.isError, false, `get_job_status must succeed: ${statusText.slice(0, 300)}`);
+    const statusBody = JSON.parse(statusText);
+    assert.equal(statusBody?.kind, 'update');
+    assert.equal(statusBody?.target, target);
+  });
 
   // --- 5. ブラウザ read API (認証・CORS) ---------------------------------
   await check('reader enforces read API authentication', async () => {

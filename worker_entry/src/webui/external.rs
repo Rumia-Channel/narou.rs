@@ -16,14 +16,11 @@
 //! (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) を使う。Access を
 //! 設定していない Worker では narou の Bearer トークンを要求する。
 
-use std::sync::Arc;
-
 use narou_rs::application::external_api::{
     parse_format, render, ExternalListRequest, OutputFormat, RenderOptions,
 };
-use narou_rs::application::job_status::{
-    plan_create_jobs, JobsCreateEntry, JobsCreateRequest, JobsCreateResponse,
-};
+use narou_rs::application::job_status::JobsCreateRequest;
+use narou_rs::application::job_status::ExternalJobService as _;
 use narou_rs::application::mcp::McpServer;
 use serde_json::{json, Value};
 use worker::{Env, Method, Request, Response};
@@ -190,56 +187,12 @@ async fn api_create_jobs(mut req: Request, env: &Env) -> worker::Result<Response
             );
         }
     };
-    let planned = match plan_create_jobs(request) {
-        Ok(planned) => planned,
-        Err(error) => return application_error(error),
-    };
-    if planned.plans.is_empty() {
-        return Response::from_json(&JobsCreateResponse {
-            jobs: Vec::new(),
-            invalid: planned.invalid,
-            duplicates: planned.duplicates,
-        });
+    match crate::external_jobs::WorkerExternalJobService::new(env.clone())
+        .create_jobs(request).await
+    {
+        Ok(created) => Response::from_json(&created),
+        Err(error) => application_error(error),
     }
-    let runtime = match crate::composition::WorkerRuntime::build(env).await {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            worker::console_log!("external jobs: service composition failed: {error}");
-            return json_error(503, "service_unavailable", None);
-        }
-    };
-    let groups = match runtime.expand_download_plans(planned.plans).await {
-        Ok(groups) => groups,
-        Err(error) => {
-            return json_error(500, "internal_error", Some(&format!("ジョブの投入に失敗しました: {error}")));
-        }
-    };
-    let plans: Vec<_> = groups.into_iter().flatten().collect();
-    let outcomes = match runtime.enqueue_batch(&plans).await {
-        Ok(outcomes) => outcomes,
-        Err(error) => {
-            return json_error(500, "internal_error", Some(&format!("ジョブの投入に失敗しました: {error}")));
-        }
-    };
-    let jobs = plans.into_iter().zip(outcomes).map(|(plan, outcome)| {
-        JobsCreateEntry {
-            target: plan.target.as_str(),
-            status: if outcome.blocked.is_some() {
-                "blocked"
-            } else if outcome.already_active {
-                "already_active"
-            } else {
-                "queued"
-            }.to_string(),
-            job_id: Some(outcome.job_id),
-            reason: outcome.blocked,
-        }
-    }).collect();
-    Response::from_json(&JobsCreateResponse {
-        jobs,
-        invalid: planned.invalid,
-        duplicates: planned.duplicates,
-    })
 }
 
 /// 台帳の状態は primary から読む。reader でもこの経路は writer に転送する。
@@ -247,22 +200,14 @@ async fn api_job_status(req: &Request, env: &Env, id: &str) -> worker::Result<Re
     if !matches!(req.method(), Method::Get | Method::Head) {
         return Response::error("Method Not Allowed", 405);
     }
-    let db = match env.d1("DB") {
-        Ok(db) => crate::db_handle::DbHandle::primary(Arc::new(db)),
-        Err(error) => {
-            worker::console_log!("external jobs: database unavailable: {error}");
-            return json_error(503, "service_unavailable", None);
-        }
-    };
-    let ledger = crate::ledger::D1JobLedger::new(
-        db,
-        Arc::new(narou_rs::platform::SystemClock),
-    );
-    let id = narou_rs::application::JobId(percent_decode(id));
-    match ledger.external_job_status(&id).await {
-        Ok(Some(status)) => Response::from_json(&status),
-        Ok(None) => json_error(404, "not_found", Some("ジョブが見つかりません")),
-        Err(error) => json_error(500, "internal_error", Some(&error.to_string())),
+    // パスに `%xx` が含まれる場合だけここで復号する (アダプタは復号済みの
+    // ID を受け取る)。
+    let decoded = percent_decode(id);
+    match crate::external_jobs::WorkerExternalJobService::new(env.clone())
+        .job_status(&decoded).await
+    {
+        Ok(status) => Response::from_json(&status),
+        Err(error) => application_error(error),
     }
 }
 
@@ -747,7 +692,8 @@ async fn api_mcp(
         }
     };
     let hidden = crate::hidden::load_from_env(env).await.ok();
-    let server = McpServer::new(&services.external_api);
+    let server = McpServer::new(&services.external_api)
+        .with_jobs(std::sync::Arc::new(crate::external_jobs::WorkerExternalJobService::new(env.clone())));
     let mut scope = services.external_api.read_scope("mcp-content");
     let result = match server.handle(&mut scope, &request, hidden).await {
         Some(response) => Ok(Response::from_json(&response)?),

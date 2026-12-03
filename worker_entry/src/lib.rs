@@ -32,6 +32,7 @@ mod d1_object_store;
 mod d1_repository;
 mod executor;
 mod epub_stream;
+mod external_jobs;
 pub mod http;
 mod isolate_cache;
 mod memory_budget;

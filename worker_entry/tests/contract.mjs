@@ -861,7 +861,34 @@ await check("API v2 preserves v1 read formats, errors and MCP", async () => with
     assert.equal(response.status, 200);
     return json(response);
   };
-  assert.deepEqual(await mcp("v2"), await mcp("v1"));
+  const v2Tools = await mcp("v2");
+  assert.deepEqual(v2Tools, await mcp("v1"));
+  const toolNames = (v2Tools?.result?.tools ?? []).map((tool) => tool.name);
+  assert(toolNames.includes("create_job") && toolNames.includes("get_job_status"),
+    `MCP must expose the v2 job tools: ${toolNames}`);
+  // MCP のジョブツールは REST の /api/v2/jobs と同じアダプタを通る。
+  const rpcCall = async (method, params, id) => {
+    const response = await request("/api/v2/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    assert.equal(response.status, 200);
+    const payload = await json(response);
+    assert(!payload.error, JSON.stringify(payload.error));
+    return payload.result;
+  };
+  const mcpCreated = await rpcCall("tools/call", {
+    name: "create_job",
+    arguments: { kind: "download", targets: ["--force"] },
+  }, "mcp-create");
+  assert.equal(mcpCreated?.isError, false, JSON.stringify(mcpCreated));
+  const mcpCreatedBody = JSON.parse(mcpCreated.content[0].text);
+  assert.deepEqual(mcpCreatedBody.invalid, ["--force"]);
+  const mcpMissing = await rpcCall("tools/call", {
+    name: "get_job_status", arguments: { job_id: "not-a-real-job" },
+  }, "mcp-missing");
+  assert.equal(mcpMissing?.isError, true, "an unknown job id is a tool error");
   for (const path of ["/novels", "/tags"]) {
     for (const version of ["v1", "v2"]) {
       const response = await request(`/api/${version}${path}`, { method: "POST", headers });

@@ -252,7 +252,7 @@ narou_rs web --hide-console               # Windows でコンソールを出さ�
 
 ### 外部公開 API と MCP
 
-外部ツール（表生成・自動化・LLM など）からライブラリの読み取り専用データへアクセスできます。MCP は HTTP 版 (`POST /api/v1/mcp`) とローカル stdIO 版 (`narou_rs_mcp`、`narou_rs web` 不要) の両方に対応しています。
+外部ツール（表生成・自動化・LLM など）からライブラリの読み取りと、API v2 の取得・更新ジョブの投入・状態確認ができます。MCP は HTTP 版 (`POST /api/v1/mcp`・`POST /api/v2/mcp`) とローカル stdIO 版 (`narou_rs_mcp`、`narou_rs web` 不要) の両方に対応しています。
 
 ```powershell
 # Bearer トークンを作成・確認（Web UI「環境設定 → 外部API」からも管理可能）
