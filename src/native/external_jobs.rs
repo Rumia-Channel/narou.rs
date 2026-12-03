@@ -193,13 +193,17 @@ impl crate::application::job_status::ExternalJobService for NativeExternalJobSer
             if status.results.is_empty() && status.raw_status == "completed"
                 && matches!(view.job.job_type, queue::JobType::Download | queue::JobType::Update)
                 && let Ok(id) = view.job.target.parse::<i64>()
-                && let Ok(Some(record)) = self.library.get(crate::platform::NovelId(id)).await
-                && crate::virtual_novel::is_virtual_record(&record)
             {
                 // バーチャル小説は取得・更新の対象外。投入自体は対象解決前に
                 // 通るため、結果の無い完了は blocked と理由を付けて返す。
-                status.status = UnifiedJobStatus::Blocked;
-                status.error = Some("バーチャル小説は取得・更新の対象外です。メンバー作品を指定してください".into());
+                // library の読み出し自体が失敗した場合はエラーとして伝播する
+                // (障害時に虚偽の成功を返さない)。
+                if let Some(record) = self.library.get(crate::platform::NovelId(id)).await?
+                    && crate::virtual_novel::is_virtual_record(&record)
+                {
+                    status.status = UnifiedJobStatus::Blocked;
+                    status.error = Some("バーチャル小説は取得・更新の対象外です。メンバー作品を指定してください".into());
+                }
             }
             Ok(status)
         })
