@@ -2355,6 +2355,9 @@ pub async fn api_shutdown(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         prepare_process_shutdown(&shutdown_state).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // `process::exit` はメインフローの後処理を通らないため、
+        // Ctrl+C による終了と同じく pid ファイルをここで消す。
+        super::pid_file::remove_server_pid_file();
         std::process::exit(0);
     });
     Json(ApiResponse {

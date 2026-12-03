@@ -16,6 +16,7 @@ pub mod misc;
 pub mod novel_settings;
 pub mod novels;
 pub mod push;
+pub mod pid_file;
 pub mod scheduler;
 pub mod server_security;
 pub mod sort_state;
