@@ -224,3 +224,125 @@ fn display_target(target: &str) -> String {
     }
     fallback
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use crate::application::events::{EmptySiteTimezoneProvider, SystemFreezeStore};
+    use crate::application::job_status::ExternalJobService;
+    use crate::application::library::LibraryService;
+    use crate::platform::NovelRepository;
+    use crate::platform::clock::SystemClock;
+    use crate::queue::{JobType, PersistentQueue};
+
+    use super::NativeExternalJobService;
+
+    /// ライブラリの読み出しに失敗するだけのリポジトリ。`get_current` は既定
+    /// 実装 (`get_many_current` 経由) がエラーを返すので、必須メソッドだけ
+    /// コンパイルを満たすために実装する (テストでは呼ばれない)。
+    struct FailingRepository;
+
+    fn failing<T>() -> crate::error::Result<T> {
+        Err(crate::error::NarouError::Platform("test failure injection".into()))
+    }
+
+    impl NovelRepository for FailingRepository {
+        fn get<'a>(
+            &'a self,
+            id: crate::platform::NovelId,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<Option<crate::db::NovelRecord>>> {
+            let _ = id;
+            Box::pin(async { failing() })
+        }
+        fn find_by_toc_url<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<Option<crate::db::NovelRecord>>> {
+            let _ = url;
+            Box::pin(async { failing() })
+        }
+        fn find_by_title<'a>(
+            &'a self,
+            title: &'a str,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<Option<crate::db::NovelRecord>>> {
+            let _ = title;
+            Box::pin(async { failing() })
+        }
+        fn find_by_ncode<'a>(
+            &'a self,
+            ncode: &'a str,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<Option<crate::db::NovelRecord>>> {
+            let _ = ncode;
+            Box::pin(async { failing() })
+        }
+        fn count<'a>(
+            &'a self,
+            filter: &'a crate::platform::NovelFilter,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<u64>> {
+            let _ = filter;
+            Box::pin(async { failing() })
+        }
+        fn query<'a>(
+            &'a self,
+            query: &'a crate::platform::NovelQuery,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<Vec<crate::db::NovelRecord>>> {
+            let _ = query;
+            Box::pin(async { failing() })
+        }
+        fn scan_ids<'a>(
+            &'a self,
+            filter: &'a crate::platform::NovelFilter,
+            after_id: Option<crate::platform::NovelId>,
+            limit: usize,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<Vec<crate::platform::NovelId>>> {
+            let _ = (filter, after_id, limit);
+            Box::pin(async { failing() })
+        }
+        fn allocate_id(&self) -> crate::platform::PlatformFuture<'_, crate::error::Result<crate::platform::NovelIdReservation>> {
+            Box::pin(async { failing() })
+        }
+        fn release_id(
+            &self,
+            reservation: crate::platform::NovelIdReservation,
+        ) -> crate::platform::PlatformFuture<'_, crate::error::Result<()>> {
+            let _ = reservation;
+            Box::pin(async { failing() })
+        }
+        fn apply_batch<'a>(
+            &'a self,
+            mutations: Vec<crate::platform::NovelMutation>,
+        ) -> crate::platform::PlatformFuture<'a, crate::error::Result<()>> {
+            let _ = mutations;
+            Box::pin(async { failing() })
+        }
+    }
+
+    /// 完了した取得ジョブのバーチャル小説判定でライブラリの読み出しが
+    /// 失敗したとき、虚偽の成功を返さずエラーとして伝播すること。
+    /// (`let Ok(..)` で握り潰していた退行への回帰テスト)
+    #[tokio::test]
+    async fn job_status_propagates_library_read_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let queue = Arc::new(PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let job_id = queue.push(JobType::Download, "1").unwrap();
+        queue.pop().unwrap();
+        queue.complete(&job_id).unwrap();
+        let library = Arc::new(LibraryService::new(
+            Arc::new(FailingRepository),
+            Arc::new(SystemClock),
+            Arc::new(SystemFreezeStore),
+            Arc::new(EmptySiteTimezoneProvider),
+        ));
+        let service = NativeExternalJobService::new(
+            queue,
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            library,
+            false,
+        );
+        let result = service.job_status(&job_id).await;
+        assert!(result.is_err(), "library read failure must propagate: {result:?}");
+    }
+}
