@@ -6,8 +6,10 @@
 //!
 //! 形式は `<pid> <control_token> <port> <host>`。書き込みは bin 側
 //! (`commands/web.rs`) が行い、こちらはパス解決と削除だけを共有する。
-//! `POST /api/shutdown` / `POST /api/reboot` は `std::process::exit` で
-//! 終わるためメインフローの後処理を通らず、終了前に個別で消す必要がある。
+//! `POST /api/shutdown` は `std::process::exit` で終わるためメインフローの
+//! 後処理を通らず、終了前に個別で消す必要がある。`POST /api/reboot` では
+//! 消さない: 後続プロセスが起動時に自分の pid ファイルを書き直すので、
+//! 旧プロセスが消すと新しい正しいファイルを消す競合になり得る。
 
 /// `server.pid` のパスを返す。
 pub fn server_pid_file_path() -> Option<std::path::PathBuf> {
