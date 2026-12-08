@@ -20,7 +20,7 @@ title_strip_pattern: null
 # ないため削除した (実際のゲート Cookie は login_cookie 側の akatsuki_adult_allowed)。
 cookie_session: true
 sitename: *name
-version: 3.0
+version: 3.1
 
 # ------------------------------------------------------------
 # 書籍情報取得設定 (目次ページから取得)
@@ -30,10 +30,11 @@ story: <p class="mt-3 whitespace-pre-line text-sm text-neutral-700 dark:text-neu
 
 # novel_type / 話数 (目次ページの「全N話 ・完結」行)
 # 完結作品だけ「・完結」が出る。nt はその文字だけを取る。
-nt: 全\d+話\s*・(?<novel_type>完結)\s*・
+# 話数は 1,000 話を超えると「全3,463話」のように桁区切りカンマが入る。
+nt: 全[\d,]+話\s*・(?<novel_type>完結)\s*・
 novel_type_string:
   完結: 3
-ga: 全(?<general_all_no>\d+)話
+ga: 全(?<general_all_no>[\d,]+)話
 
 # ------------------------------------------------------------
 # 作者追跡 (narou author)
@@ -59,12 +60,13 @@ author_page_total_pattern: <p class="mt-1 text-sm text-muted">\s*(?<count>[\d,]+
 # 旧 toc_url (パス形式) を維持する。レコードの toc_url は更新時に引き直さないため、
 # 既存ライブラリとの重複登録を避けるためでもある。
 toc_url: \\k<top_url>/stories/index/novel_id~\\k<ncode>
-# 章ヘッダは 2 段ある: font-bold が大見出し (chapter)、font-medium が小見出し
-# (subchapter)。両方が連続し得るので別キャプチャで取り、キャプチャ本体は
-# </li> を跨がない走査で書く (旧 (?<chapter>.+?)</li> は小見出しまで飲み込み、
-# 生の </li><li ...> を章タイトルへ混入させていた)。
+# 話の <li> は relative grid min-h-11 … items-baseline gap-x-2 … で
+# justify-between は付かない。章は <li class="pt-4 pb-1"><span …font-bold…>、
+# 節は <li class="pt-3 pb-1"><span …font-medium…> と内側 span へ移った。
+# 旧 class と新 class の両方を受け付け、章・節は直後の各話に結び付ける。
+# 話本体は </li> を跨がない走査で拾う (日付は無い話もあり得るので任意)。
 subtitles: |-
-  (?:<li class="[^"]*font-bold[^"]*">(?<chapter>(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?)</li>\s*)?(?:<li class="[^"]*font-medium[^"]*">(?<subchapter>(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?)</li>\s*)?<li class="[^"]*items-baseline[^"]*justify-between[^"]*">(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?<a\b[^>]*href="(?<href>/stories/view/(?<index>\d+)/novel_id\~\d+)"[^>]*>\s*(?<subtitle>(?:[^<]|<(?:[^/]|/[^a]|/a[^>]))*?)\s*</a>(?:(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?(?<subupdate>\d{4}年\d{1,2}月\d{1,2}日))?(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?</li>
+  (?:<li class="[^"]*(?:font-bold|pt-4)[^"]*">\s*(?:<span[^>]*>)?\s*(?<chapter>[^<]+?)\s*(?:</span>)?\s*</li>\s*)?(?:<li class="[^"]*(?:font-medium|pt-3)[^"]*">\s*(?:<span[^>]*>)?\s*(?<subchapter>[^<]+?)\s*(?:</span>)?\s*</li>\s*)?<li[^>]*>(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?<a\b[^>]*href="(?<href>/stories/view/(?<index>\d+)/novel_id~\d+)"[^>]*>\s*(?<subtitle>(?:[^<]|<(?:[^/]|/[^a]|/a[^>]))*?)\s*</a>(?:(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?(?<subupdate>\d{4}年\d{1,2}月\d{1,2}日))?(?:[^<]|<(?:[^/]|/[^l]|/l[^i]|/li[^>]))*?</li>
 # ページ送りは /stories/index?novel_id=N&page=M (HTML 内では &amp;)。
 next_toc: <a\b[^>]*href="/stories/index\?(?:[^"]*&(?:amp;)?)?novel_id=(?<ncode>\d+)(?:&amp;|&)page=(?<next_page>\d+)[^"]*"[^>]*rel="next"
 next_url: \\k<top_url>/stories/index?novel_id=\\k<ncode>&page=\\k<next_page>
