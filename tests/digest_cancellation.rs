@@ -54,7 +54,8 @@ impl Proxy {
                     if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" { break; }
                 }
                 seen.lock().unwrap().push(request.clone());
-                let body = if request.contains("/novel/n1234ab/1/") {
+                let body = if ["/novel/n1234ab/1/", "/novel/n1234ab/2/", "/novel/n1234ab/3/"]
+                    .iter().any(|episode| request.contains(episode)) {
                     "<p>更新後の本文</p>"
                 } else {
                     toc
@@ -359,4 +360,107 @@ fn yaml_bulk_no_change_updates_only_the_unfrozen_novel_check_date() {
     let requests = proxy.requests.lock().unwrap();
     assert!(!requests.is_empty());
     assert!(requests.iter().all(|request| request.starts_with(&format!("GET {TOC_URL} "))), "{requests:?}");
+}
+
+#[cfg(feature = "lite")]
+#[test]
+fn web_ui_parallel_acquisition_runs_auto_convert_after_download_and_single_update() {
+    use std::time::{Duration, Instant};
+
+    struct WebServer(std::process::Child);
+    impl Drop for WebServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let proxy = Proxy::with_toc(concat!(
+        "<h1>Digest Novel</h1><h2>Test Author</h2>",
+        "<a href=\"/novel/n1234ab/1/\">第一話</a>",
+        "<a href=\"/novel/n1234ab/2/\">第二話</a>",
+        "<a href=\"/novel/n1234ab/3/\">第三話</a>",
+    ));
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+
+    for (endpoint, request) in [
+        ("download", serde_json::json!({"targets": [TOC_URL]})),
+        ("update", serde_json::json!({"targets": ["1"]})),
+    ] {
+        let (temp, novel) = library(&proxy, false, None);
+        let root = temp.path();
+        if endpoint == "download" {
+            std::fs::remove_dir_all(novel).unwrap();
+            std::fs::remove_file(root.join(".narou/database.yaml")).unwrap();
+        }
+        std::fs::write(root.join(".narou/local_setting.yaml"), concat!(
+            "concurrency: true\nupdate.interval: 0\ndownload.interval: 0\n",
+            "convert.no-open: true\nconvert.epub-engine: lite\ndevice: epub\n",
+        )).unwrap();
+        for home in [root.to_path_buf(), root.join("home")] {
+            std::fs::write(home.join(".narousetting/global_setting.yaml"),
+                "server-ws-port: 0\nserver-bind: 127.0.0.1\n").unwrap();
+        }
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let proxy_url = format!("http://{}", proxy.address);
+        let log_path = root.join("web.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut server = WebServer(Command::new(env!("CARGO_BIN_EXE_narou_rs"))
+            .args(["web", "--no-browser", "--port", &port.to_string()])
+            .current_dir(root).stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
+            .env("HOME", root.join("home")).env("USERPROFILE", root.join("home"))
+            .env("http_proxy", &proxy_url).env("HTTP_PROXY", &proxy_url).env("ALL_PROXY", &proxy_url)
+            .env("NO_PROXY", "").env("no_proxy", "")
+            .env("NAROU_RS_LEGACY_YAML", "1")
+            .env_remove("NAROU_ENV").env_remove("NAROU_RELAY_ENDPOINT")
+            .env_remove("NAROU_RS_WEB_MODE").env_remove("NAROU_RS_MIRROR_FILES")
+            .spawn().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let token = loop {
+            if client.get(&base).send().is_ok()
+                && let Ok(pid) = std::fs::read_to_string(root.join(".narou/server.pid"))
+                && let Some(token) = pid.split_whitespace().nth(1)
+            {
+                break token.to_owned();
+            }
+            assert!(server.0.try_wait().unwrap().is_none() && Instant::now() < deadline,
+                "web server did not start: {}", std::fs::read_to_string(&log_path).unwrap());
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        let response = client.post(format!("{base}/api/{endpoint}"))
+            .header("x-narou-internal-token", &token).header("Content-Type", "application/json")
+            .body(request.to_string()).send().unwrap().error_for_status().unwrap().text().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["success"], true, "{response}");
+        let jobs = if endpoint == "download" { &response["results"] } else { &response["job_ids"] };
+        assert_eq!(jobs.as_array().unwrap().len(), 1, "{response}");
+
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let queue = loop {
+            let status = client.get(format!("{base}/api/queue/status"))
+                .header("x-narou-internal-token", &token)
+                .send().unwrap().error_for_status().unwrap().text().unwrap();
+            let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+            if status["completed"] == 2 && status["pending"] == 0 && status["running_count"] == 0 {
+                break status;
+            }
+            assert!(status["failed"] == 0 && Instant::now() < deadline,
+                "{endpoint}: acquisition and conversion must both complete; queue: {status}\n{}",
+                std::fs::read_to_string(&log_path).unwrap());
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(queue["failed"], 0);
+        let archive = root.join("小説データ/8.8.8.8");
+        let epub = std::fs::read_dir(&archive).unwrap().flatten()
+            .filter_map(|entry| std::fs::read_dir(entry.path()).ok())
+            .flatten().flatten()
+            .find(|entry| entry.path().extension().is_some_and(|ext| ext == "epub")
+                && entry.file_name() != "saved.epub").expect("auto-converted EPUB");
+        assert!(std::fs::read(epub.path()).unwrap().starts_with(b"PK\x03\x04"));
+    }
 }

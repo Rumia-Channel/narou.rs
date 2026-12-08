@@ -798,6 +798,11 @@ impl PersistentQueue {
         reports: Vec<crate::application::job_status::JobOutcomeReport>,
         detail: Option<&str>,
     ) -> Result<bool> {
+        let _publication = self.persistence_lock.lock();
+        // The download/update child may already have persisted a follow-up
+        // conversion. Merge it before publishing the parent's snapshot, as
+        // in complete/fail, so a later transition can still see it.
+        self.merge_external_pending_jobs()?;
         {
             let mut guard = self.state.lock();
             let state = &mut *guard;
@@ -819,7 +824,7 @@ impl PersistentQueue {
             }
             job.legacy.meta.insert(Value::String(JOB_UPDATED_AT_META_KEY.to_string()), Value::String(now_rfc3339()));
         }
-        self.save()?;
+        self.save_locked()?;
         Ok(true)
     }
 
@@ -1632,6 +1637,48 @@ mod tests {
 
     use super::{JobType, PersistentQueue, QueueJob, QueueLane, stored_job_from_queue_job};
     use crate::db::inventory::MAX_YAML_SIZE_BYTES;
+
+    #[test]
+    fn recording_acquisition_details_keeps_subprocess_auto_convert_jobs() {
+        use crate::application::job_status::JobOutcomeReport;
+
+        for acquisition in [JobType::Download, JobType::Update] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("queue.yaml");
+            let web = PersistentQueue::new(&path).unwrap();
+            let acquisition_id = web.push(acquisition, "7").unwrap();
+            assert_eq!(web.pop().unwrap().id, acquisition_id);
+
+            // The child opens its own queue instance, just as web-mode
+            // download/update do when concurrency is enabled.
+            let subprocess = PersistentQueue::new(&path).unwrap();
+            let mut meta = Mapping::new();
+            meta.insert(Value::String("write_origin".into()), Value::String("fixture".into()));
+            let convert_id = subprocess.push_with_legacy(
+                JobType::Convert, "7", "convert", vec![Value::String("7".into())], meta,
+            ).unwrap();
+            assert!(web.job_view(&convert_id).is_none());
+
+            let report = JobOutcomeReport {
+                novel_id: 7, title: "fixture".into(), status: "ok".into(),
+                new_sections: Vec::new(), total_sections: 2, updated_count: 1,
+            };
+            assert!(web.record_execution_details(&acquisition_id, vec![report], None).unwrap());
+            // Both writes must survive a new process reading the snapshot.
+            let saved = PersistentQueue::new(&path).unwrap();
+            assert_eq!(saved.job_view(&convert_id).unwrap().state, "pending");
+            assert!(saved.job_view(&acquisition_id).unwrap().meta
+                .contains_key(Value::String(super::JOB_OUTCOME_META_KEY.into())));
+
+            web.complete(&acquisition_id).unwrap();
+            let convert = web.pop_for_lane(QueueLane::Secondary).unwrap();
+            assert_eq!(convert.id, convert_id);
+            assert_eq!(web.execution_spec(&convert_id).unwrap().meta
+                .get(Value::String("write_origin".into())), Some(&Value::String("fixture".into())));
+            web.complete(&convert_id).unwrap();
+            assert!(web.pop_for_lane(QueueLane::Secondary).is_none());
+        }
+    }
 
     #[test]
     fn clear_saves_without_relocking_deadlock() {
