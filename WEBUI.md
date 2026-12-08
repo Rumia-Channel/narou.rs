@@ -703,10 +703,12 @@ ZIP 書式・用途別ファイル表は [`docs/transfer-archive-format.md`](doc
 | `/api/global_setting` | GET | ✅ |
 | `/api/global_setting` | POST | ✅ |
 
-### 6.8 外部公開 API (読み取り専用)
+### 6.8 外部公開 API (`/api/v1`・`/api/v2`)
 
-`/api/v1` は外部のツール (表の生成・自動化・MCP) 用の読み取り専用 API。
-ブラウザの UI トークンとも Basic 認証とも独立しており、Bearer トークン
+外部のツール (表の生成・自動化・MCP) 向けの API。`/api/v1` は従来の読み取り専用
+エンドポイント (サポート継続) と MCP を提供し、v0.7.0 で追加された `/api/v2` は
+v1 と同一の読み取りエンドポイントに加えて、取得・更新ジョブの投入・状態確認と MCP を
+提供する。いずれもブラウザの UI トークンとも Basic 認証とも独立しており、Bearer トークン
 だけでアクセスする。仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
 
 | エンドポイント | メソッド | Rust |
@@ -720,6 +722,17 @@ ZIP 書式・用途別ファイル表は [`docs/transfer-archive-format.md`](doc
 | `/api/v1/novels/{id}/epub` | GET | ✅ (EPUB) |
 | `/api/v1/tags` | GET | ✅ |
 | `/api/v1/mcp` | POST | ✅ (MCP / JSON-RPC 2.0) |
+| `/api/v2` | GET | ✅ (v2 案内) |
+| `/api/v2/novels` | GET | ✅ (v1 と同じ一覧。`format=json\|jsonl\|xml`) |
+| `/api/v2/novels/{id}` | GET | ✅ (v1 と同じ) |
+| `/api/v2/novels/{id}/toc` | GET | ✅ (v1 と同じ。バーチャル小説は連結) |
+| `/api/v2/novels/{id}/sections` | GET | ✅ (v1 と同じ。全話) |
+| `/api/v2/novels/{id}/sections/{key}` | GET | ✅ (v1 と同じ。1 話の本文) |
+| `/api/v2/novels/{id}/epub` | GET | ✅ (v1 と同じ。EPUB) |
+| `/api/v2/tags` | GET | ✅ (v1 と同じ) |
+| `/api/v2/mcp` | POST | ✅ (MCP / JSON-RPC 2.0) |
+| `/api/v2/jobs` | POST | ✅ (取得・更新ジョブの投入) |
+| `/api/v2/jobs/{id}` | GET | ✅ (ジョブの状態・進捗・結果) |
 
 ### 6.9 外部 API の設定 (トークン管理)
 

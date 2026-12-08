@@ -51,6 +51,9 @@ enum Fault {
 struct Visibility {
     total: usize,
     private_orders: Vec<usize>,
+    /// sl 4 相当 (R-15)。非ログインでは urls がすべて null で返り、
+    /// ログイン済みでは通常どおり返る作品 (実 API で確認済み)。
+    sensitive_orders: Vec<usize>,
     member_has_access: bool,
     private_reply: PrivateReply,
     fault: Option<Fault>,
@@ -61,6 +64,7 @@ impl Default for Visibility {
         Self {
             total: 3,
             private_orders: Vec::new(),
+            sensitive_orders: Vec::new(),
             member_has_access: false,
             private_reply: PrivateReply::ApplicationDenial,
             fault: None,
@@ -245,6 +249,14 @@ impl HttpClient for ReaderFixture {
                     if private || (id == 102 && visibility.fault == Some(Fault::PagesForbidden)) {
                         return Ok(response(403, b"forbidden pages".to_vec()));
                     }
+                    if visibility.sensitive_orders.contains(&(id - 100)) {
+                        let entitled = cookie.as_deref().is_some_and(|cookie| {
+                            cookie.split(';').any(|part| part.trim() == "session=member")
+                        });
+                        if !entitled {
+                            return Ok(json_response(json!({"error": true, "message": "ログインしていないため閲覧できません", "body": []})));
+                        }
+                    }
                     return Ok(json_response(json!({"error": false, "message": "", "body": [
                         {"urls": {"original": image_url(id)}, "width": 1, "height": 1},
                     ]})));
@@ -269,6 +281,16 @@ impl HttpClient for ReaderFixture {
                 let mut work = artwork(id, false);
                 if visibility.private_orders.contains(&(id - 100)) {
                     work["body"]["restrict"] = json!(2);
+                }
+                if visibility.sensitive_orders.contains(&(id - 100)) {
+                    work["body"]["sl"] = json!(4);
+                    let entitled = cookie.as_deref().is_some_and(|cookie| {
+                        cookie.split(';').any(|part| part.trim() == "session=member")
+                    });
+                    if !entitled {
+                        // 実 API の匿名応答: urls の値がすべて null で返る
+                        work["body"]["urls"] = json!({"mini": null, "thumb": null, "small": null, "regular": null, "original": null});
+                    }
                 }
                 return Ok(json_response(work));
             }
@@ -519,6 +541,47 @@ async fn entitled_login_recovers_private_metadata_and_persists_the_winning_sessi
     assert!(http.requests().iter().filter(|request| request.url.starts_with(ILLUST))
         .all(|request| request.cookie.as_deref() == Some("session=member")));
     assert_saved_comic(&snapshot(store.as_ref()).await, 91, &[(1, 101), (2, 102), (3, 103)]);
+}
+
+/// sl 4 (R-15 相当) の作品は非ログインで urls がすべて null で返る
+/// (実 API で確認)。malformed 扱いで目次全体を落とすのではなく、
+/// login_partial として欠けを報告し、公開分だけを保存しなければならない。
+#[tokio::test]
+async fn sensitive_comic_members_are_skipped_anonymously_without_failing() {
+    let http = Arc::new(ReaderFixture::new(Visibility {
+        sensitive_orders: vec![2], ..Default::default()
+    }));
+    let store = Arc::new(MemoryObjectStore::new());
+    let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+    let mut downloader = downloader(http.clone(), novels.clone(), store.clone());
+    let result = downloader.download_novel(COMIC).await.unwrap();
+    assert_eq!(result.status, UpdateStatus::Ok);
+    assert_eq!(result.total_count, 2, "sl-4 の話は匿名では保存しない");
+    assert!(!novels.get(result.id.into()).await.unwrap().unwrap().requires_login);
+    assert_saved_comic(&snapshot(store.as_ref()).await, 91, &[(1, 101), (3, 103)]);
+    assert_eq!(http.calls(&pages_url(102)), 0, "null-url の話は画像一覧を取りに行かない");
+}
+
+/// ログイン済みなら sl 4 の話も urls が埋まって返るので、
+/// login_partial をきっかけに Cookie 付きで取り直し、全話を保存できる。
+#[tokio::test]
+async fn stored_login_recovers_sensitive_comic_members() {
+    let http = Arc::new(ReaderFixture::new(Visibility {
+        sensitive_orders: vec![2], ..Default::default()
+    }));
+    let store = Arc::new(MemoryObjectStore::new());
+    let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+    let mut downloader = downloader(http.clone(), novels.clone(), store.clone()).with_cookie_store(logins().await);
+    let result = downloader.download_novel(COMIC).await.unwrap();
+    assert_eq!(result.status, UpdateStatus::Ok);
+    assert_eq!(result.total_count, 3);
+    assert_eq!(result.updated_count, 3);
+    let record = novels.get(result.id.into()).await.unwrap().unwrap();
+    assert!(record.requires_login);
+    assert_saved_comic(&snapshot(store.as_ref()).await, 91, &[(1, 101), (2, 102), (3, 103)]);
+    assert_eq!(http.calls_with_cookie(&metadata_url(102), Some("session=member")), 1,
+        "sl-4 の作品情報はログイン済みの資格情報で取り直す");
+    assert_eq!(http.calls(&image_url(102)), 1, "ログイン済みなら sl-4 の画像も保存できる");
 }
 
 #[tokio::test]

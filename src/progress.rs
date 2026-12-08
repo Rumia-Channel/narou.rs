@@ -109,6 +109,23 @@ pub fn emit_novel_refresh(id: i64) {
     emit_web_event("novel.refresh", serde_json::json!({ "id": id }));
 }
 
+/// 1 小説分の完了情報を `job.outcome` イベントとして親サーバーへ送る。
+///
+/// Web キューの子プロセス (download / update) が対象 1 件の処理を終える
+/// たびに発行し、親はこれをジョブ ID ごとに集約して terminal 状態の
+/// キューエントリへ保存する (外部 API `/api/v2/jobs/{id}` の `results`
+/// の元データ)。ブラウザにはブロードキャストされない内部イベントで、
+/// Web モードでなければ何もしない。
+pub fn emit_job_outcome(result: &crate::downloader::DownloadResult) {
+    if !is_web_mode() {
+        return;
+    }
+    let report = crate::application::job_status::JobOutcomeReport::from_download_result(result);
+    if let Ok(data) = serde_json::to_value(&report) {
+        emit_web_event(crate::application::job_status::JOB_OUTCOME_EVENT, serde_json::json!({ "report": data }));
+    }
+}
+
 /// Portable progress sink used by the shared downloader/converter core.
 /// Implementations live in this native module (terminal bars, WebSocket
 /// events); the trait itself is defined in `platform::progress` so core
@@ -258,6 +275,37 @@ impl WebProgress {
 }
 
 impl ProgressReporter for WebProgress {
+    fn section_completed(
+        &self,
+        novel_id: i64,
+        title: &str,
+        total: usize,
+        next_section_index: usize,
+        subtitle: &crate::downloader::SubtitleInfo,
+        changed: bool,
+        new_arrival: bool,
+    ) {
+        use crate::application::job_status::{JobNewSection, JobOutcomeReport};
+        if !changed {
+            emit_web_event("job.section", serde_json::json!({
+                "current": next_section_index, "total": total,
+            }));
+            return;
+        }
+        let report = JobOutcomeReport {
+            novel_id,
+            title: title.to_string(),
+            status: "partial".to_string(),
+            new_sections: if new_arrival {
+                vec![JobNewSection { index: subtitle.index.clone(), subtitle: subtitle.subtitle.clone() }]
+            } else { Vec::new() },
+            total_sections: total as u64,
+            updated_count: 1,
+        };
+        emit_web_event("job.section", serde_json::json!({
+            "current": next_section_index, "total": total, "report": report,
+        }));
+    }
     fn set_length(&self, len: u64) {
         self.state.set_length(len, |phase, identity, snapshot| {
             self.send(crate::application::push_events::progress_update(phase, identity, snapshot));

@@ -304,6 +304,11 @@ pub trait ObjectStore: PlatformService {
     }
     /// Only a drained CLOSED gate with this exact owner/epoch may unlink.
     fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{let _=(prefix,owner,epoch,key);Box::pin(async{Err(NarouError::Platform("closed-owner deletion unsupported".into()))})}
+    /// Bulk form of [`ObjectStore::delete_closed`] for a bounded page under
+    /// the same drained CLOSED owner/epoch. May partially complete on error;
+    /// retrying must be idempotent. Native stores override this to share
+    /// locks and durable writes.
+    fn delete_closed_many<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,keys:&'a [ObjectKey])->PlatformFuture<'a,Result<()>>{Box::pin(async move{for key in keys{self.delete_closed(prefix,owner,epoch,key).await?;}Ok(())})}
 
     /// Publish a verified explicit pool reference, then retire only obsolete
     /// legacy physical bytes. This must never tombstone the logical image.

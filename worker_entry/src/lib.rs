@@ -32,6 +32,7 @@ mod d1_object_store;
 mod d1_repository;
 mod executor;
 mod epub_stream;
+mod external_jobs;
 pub mod http;
 mod isolate_cache;
 mod memory_budget;
@@ -121,8 +122,8 @@ fn request_as_get(req: &Request) -> Result<Request> {
 
 /// EPUB を返す経路かどうか (HEAD をメタデータ応答に分ける)。
 fn is_epub_head_path(path: &str) -> bool {
-    // 外部公開 API: /api/v1/novels/{id}/epub
-    if path.starts_with("/api/v1/") {
+    // 外部公開 API: /api/v{1,2}/novels/{id}/epub
+    if webui::external::api_prefix(path).is_some() {
         let mut segments = webui::external::path_segments(path);
         return matches!(
             (segments.next(), segments.next(), segments.next(), segments.next()),
@@ -177,8 +178,8 @@ async fn route(req: Request, env: Env, path: String) -> Result<Response> {
     if path == "/api/transfer/v2" || path.starts_with("/api/transfer/v2/") {
         return transfer::handle(req, env).await;
     }
-    // 外部公開 API (`/api/v1`)。認証は Cloudflare Access / Bearer トークン。
-    if path == "/api/v1" || path.starts_with("/api/v1/") {
+    // 外部公開 API (`/api/v1`, `/api/v2`)。認証は Cloudflare Access / Bearer。
+    if webui::external::api_prefix(&path).is_some() {
         return webui::external::handle(req, env).await;
     }
     if narou_rs::application::read_api::is_read_path(&path) {

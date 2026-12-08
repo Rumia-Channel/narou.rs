@@ -1,9 +1,12 @@
 //! MCP (Model Context Protocol) server layered on the external API.
 //! 外部 API 上に構築された MCP (Model Context Protocol) サーバー。
 //!
-//! 外部公開 API と同じ読み取り専用データだけを MCP のツールとして出す。
-//! ツールは外部 API の条件 (検索・絞り込み・出力形式) をそのまま引数で受け
-//! 取り、返り値は API と同じ JSON / JSON Lines / XML。
+//! 外部公開 API (v2) と同じデータを MCP のツールとして出す。読み取り系の
+//! ツールは外部 API の条件 (検索・絞り込み・出力形式) をそのまま引数で
+//! 受け取り、返り値は API と同じ JSON / JSON Lines / XML。v2 のジョブ API
+//! (`POST /api/v2/jobs` / `GET /api/v2/jobs/{id}`) に対応する `create_job` /
+//! `get_job_status` は、HTTP のハンドラと同じ [`ExternalJobService`](crate::application::job_status::ExternalJobService) の
+//! アダプタを通すので、どちらの面から投げても同じ結果になる。
 //!
 //! JSON-RPC 2.0 の実装で、HTTP 伝送 (native の `POST /api/v1/mcp` と
 //! Worker の同じパス) と stdIO (バイナリ `narou_rs_mcp`) の両方で使う。
@@ -34,11 +37,23 @@ mod error_code {
 /// The application owns the service; MCP only borrows it for request handling.
 pub struct McpServer<'a> {
     api: &'a ExternalApiService,
+    jobs: Option<std::sync::Arc<dyn crate::application::job_status::ExternalJobService>>,
 }
 
 impl<'a> McpServer<'a> {
     pub fn new(api: &'a ExternalApiService) -> Self {
-        Self { api }
+        Self { api, jobs: None }
+    }
+
+    /// v2 のジョブ系ツール (`create_job` / `get_job_status`) を有効にする。
+    /// 渡すアダプタは HTTP の `/api/v2/jobs` を処理するものと同じ実装で
+    /// なければならない (同じ要求に同じ結果を返すため)。
+    pub fn with_jobs(
+        mut self,
+        jobs: std::sync::Arc<dyn crate::application::job_status::ExternalJobService>,
+    ) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     /// `initialize` の返り値。
@@ -220,6 +235,53 @@ impl<'a> McpServer<'a> {
                     },
                 ))
             }
+            "create_job" => {
+                let jobs = self
+                    .jobs
+                    .as_ref()
+                    .ok_or_else(|| "この MCP サーバーではジョブの投入に対応していません".to_string())?;
+                let kind = arguments
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "kind (download または update) を指定してください".to_string())?
+                    .to_string();
+                // REST は文字列でない要素を 400 で拒否する。MCP でも黙って
+                // 落とさずツールエラーに揃える。
+                let target_values = arguments
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| "targets (対象の配列) を指定してください".to_string())?;
+                let mut targets = Vec::with_capacity(target_values.len());
+                for value in target_values {
+                    targets.push(value.as_str().map(str::to_string).ok_or_else(|| {
+                        "targets の要素は文字列で指定してください".to_string()
+                    })?);
+                }
+                let force = arguments.get("force").and_then(Value::as_bool).unwrap_or(false);
+                let created = jobs
+                    .create_jobs(crate::application::job_status::JobsCreateRequest { kind, targets, force })
+                    .await
+                    .map_err(|error| error.message().to_string())?;
+                serde_json::to_string_pretty(&created)
+                    .map_err(|error| format!("応答を作れません: {error}"))
+            }
+            "get_job_status" => {
+                let jobs = self
+                    .jobs
+                    .as_ref()
+                    .ok_or_else(|| "この MCP サーバーではジョブの状態取得に対応していません".to_string())?;
+                let job_id = arguments
+                    .get("job_id")
+                    .or_else(|| arguments.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "job_id を指定してください".to_string())?;
+                let status = jobs
+                    .job_status(job_id)
+                    .await
+                    .map_err(|error| error.message().to_string())?;
+                serde_json::to_string_pretty(&status)
+                    .map_err(|error| format!("応答を作れません: {error}"))
+            }
             other => Err(format!("未対応のツールです: {other}")),
         }
     }
@@ -301,6 +363,34 @@ pub fn tool_definitions() -> Vec<Value> {
             "name": "list_tags",
             "description": "ライブラリを使っているタグと使用数を返す。",
             "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "create_job",
+            "description": "取得 (download) または更新 (update) のジョブを対象ごとに投入する (API v2 の POST /api/v2/jobs と同じ)。投入はキューへの登録で、実行は `narou web` (Workers では Worker 自体) が行う。結果の確認は get_job_status を使う。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["download", "update"], "description": "download = 新規取得、update = 更新" },
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "対象 (管理 ID・ncode・HTTP(S) URL)。対象ごとに 1 ジョブを投入する (1〜100 件)"
+                    },
+                    "force": { "type": "boolean", "description": "download では取得済みを無視して全話を取り直し、update では凍結を無視する" }
+                },
+                "required": ["kind", "targets"]
+            }
+        }),
+        json!({
+            "name": "get_job_status",
+            "description": "投入したジョブの状態・進捗・完了結果 (新着話) を返す (API v2 の GET /api/v2/jobs/{id} と同じ)。status は pending / running / succeeded / partial / failed / blocked。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "create_job が返した job_id" }
+                },
+                "required": ["job_id"]
+            }
         }),
     ]
 }

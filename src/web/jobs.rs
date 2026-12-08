@@ -2355,6 +2355,9 @@ pub async fn api_shutdown(
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         prepare_process_shutdown(&shutdown_state).await;
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // `process::exit` はメインフローの後処理を通らないため、
+        // Ctrl+C による終了と同じく pid ファイルをここで消す。
+        super::pid_file::remove_server_pid_file();
         std::process::exit(0);
     });
     Json(ApiResponse {
@@ -2938,6 +2941,8 @@ mod tests {
             running_child_pids: Arc::new(Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(Mutex::new(None)),
+            job_outcomes: Default::default(),
+            job_progress: Default::default(),
         };
 
         let summary = queue_status(State(state.clone())).await.0;

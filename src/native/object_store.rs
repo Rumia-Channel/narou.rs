@@ -268,20 +268,13 @@ impl NativeObjectStore {
         Ok(())
     }
 
-    /// Closed-removal directory hygiene. Object deletion leaves empty
-    /// directories (`本文/`, then the novel directory itself) behind; upstream
-    /// `narou remove --with-file` removes the whole novel directory, so walk
-    /// the removed object's ancestors and unlink directories while they sit
-    /// inside this novel's prefix directory and turn up empty. A foreign file
-    /// (never listed as an object) or a control file outside the prefix stops
-    /// the walk without touching anything outside the removed novel. The
-    /// caller's gate/transfer lock is still held, so no reader or writer can
-    /// admit into the emptied namespace meanwhile.
-    pub(crate) fn prune_empty_dirs_in_prefix(&self, prefix: &ObjectPrefix, path: &Path) -> Result<()> {
+    /// Deleting a legacy alias may have already renamed the exact directory;
+    /// compare the remaining ancestors with the resolved prefix directory.
+    pub(crate) fn prune_dirs_for_deletion_prefix(&self, prefix: &ObjectPrefix, path: &Path) -> Result<()> {
         let stop = self.resolve_prefix_dir(prefix.as_ref())?;
         let mut current = match path.parent() { Some(parent) => parent, None => return Ok(()) };
         loop {
-            if !current.starts_with(&stop) { return Ok(()); }
+            if current != stop && !current.starts_with(&stop) { return Ok(()); }
             match fs::remove_dir(current) {
                 Ok(()) => {
                     self.created_dirs.lock().remove(current);
@@ -818,7 +811,32 @@ impl ObjectStore for NativeObjectStore {
         let result=self.update_small_blocking(key,mutate)?;if matches!(result,ObjectUpdateResult::Committed){gate.content_revision=gate.content_revision.checked_add(1).ok_or_else(||NarouError::Platform("content revision overflow".into()))?;}Ok(result)
     }))})}
     fn access_fence(&self) -> Option<&dyn NovelAccessFence> { Some(self) }
-    fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{af::parse_removal_owner(owner)?;run_scoped_blocking(||self.with_gate(prefix,|gate|{gate.require_writer(prefix,owner,epoch)?;if !prefix.matches(key){return Err(NarouError::Platform("closed deletion outside novel".into()));}let path=self.resolve_path(key)?;match fs::remove_file(&path){Ok(())=>{sync_transfer_parent(&path)?;gate.content_revision=gate.content_revision.checked_add(1).ok_or_else(||NarouError::Platform("content revision overflow".into()))?;},Err(error)if error.kind()==std::io::ErrorKind::NotFound=>{},Err(error)=>return Err(error.into())}self.prune_empty_dirs_in_prefix(prefix,&path)}))})}
+    fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{
+        self.delete_closed_many(prefix,owner,epoch,std::slice::from_ref(key))
+    }
+    fn delete_closed_many<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,keys:&'a [ObjectKey])->PlatformFuture<'a,Result<()>>{Box::pin(async move{
+        if keys.is_empty(){return Ok(());}
+        af::parse_removal_owner(owner)?;
+        if keys.iter().any(|key|!prefix.matches(key)){return Err(NarouError::Platform("closed deletion outside novel".into()));}
+        // The closed owner excludes readers and writers for the whole page.
+        // Keep unlink durability unchanged, but flush the gate only once.
+        run_scoped_blocking(||self.with_gate(prefix,|gate|{
+            gate.require_writer(prefix,owner,epoch)?;
+            for key in keys{
+                let path=self.resolve_path(key)?;
+                match fs::remove_file(&path){
+                    Ok(())=>{
+                        sync_transfer_parent(&path)?;
+                        gate.content_revision=gate.content_revision.checked_add(1).ok_or_else(||NarouError::Platform("content revision overflow".into()))?;
+                    },
+                    Err(error)if error.kind()==std::io::ErrorKind::NotFound=>{},
+                    Err(error)=>return Err(error.into()),
+                }
+                self.prune_dirs_for_deletion_prefix(prefix,&path)?;
+            }
+            Ok(())
+        }))
+    })}
     fn read_stream_leased<'a>(&'a self, prefix: &'a ObjectPrefix, lease: &'a GateLease, key: &'a ObjectKey, range: std::ops::Range<u64>) -> PlatformFuture<'a, Result<Option<AssetStream>>> {
         NativeObjectStore::read_stream_leased(self, prefix, lease, key, range)
     }
@@ -1619,6 +1637,7 @@ impl NativeStores {
 
 impl ObjectStore for NativeStore {
     fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{match self{Self::Fs(store)=>store.delete_closed(prefix,owner,epoch,key),Self::Sqlite(store)=>store.delete_closed(prefix,owner,epoch,key)}}
+    fn delete_closed_many<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,keys:&'a [ObjectKey])->PlatformFuture<'a,Result<()>>{match self{Self::Fs(store)=>store.delete_closed_many(prefix,owner,epoch,keys),Self::Sqlite(store)=>store.delete_closed_many(prefix,owner,epoch,keys)}}
     fn update_small_guarded<'a,'data:'a>(&'a self,fence:&'a crate::platform::WriteFence,key:&'a ObjectKey,mutate:&'a mut SmallObjectMutator<'data>)->PlatformFuture<'a,Result<ObjectUpdateResult>>{
         match self{Self::Fs(store)=>store.update_small_guarded(fence,key,mutate),Self::Sqlite(store)=>store.update_small_guarded(fence,key,mutate)}
     }
@@ -2734,6 +2753,7 @@ fn sync_transfer_parent(path: &Path) -> Result<()> {
     let _ = path;
     Ok(())
 }
+
 pub(crate) fn native_range_stream(file: fs::File, remaining: u64) -> AssetStream {
     Box::pin(futures::stream::try_unfold((file, remaining), |(mut file, remaining)| run_blocking(move || {
         use std::io::Read;
@@ -3066,6 +3086,33 @@ mod tests {
         }
         atomic_write_bytes(&path, b"{").unwrap();
         assert!(durable_fs_gates(directory).is_err(), "corrupt committed authority must still fail closed");
+    }
+    /// Batch closed-owner removal must unlink every listed file under one
+    /// gate write, prune emptied directories, skip already-missing keys on
+    /// resume, and leave other novels untouched (issue #65).
+    #[test]
+    fn closed_owner_batch_removes_files_once_per_page(){
+        let root=tempfile::tempdir().unwrap();let store=NativeObjectStore::from_root(root.path().to_owned()).unwrap();
+        futures::executor::block_on(async{
+            let prefix=ObjectPrefix::new("novels/site/title").unwrap();
+            let keys_v:Vec<ObjectKey>=(0..3).map(|i|ObjectKey::try_new(format!("novels/site/title/本文/{i} body.yaml")).unwrap()).collect();
+            let other=ObjectKey::try_new("novels/site/other/toc.yaml").unwrap();
+            let writer=store.capture_writer(&prefix).await.unwrap();
+            for key in &keys_v{store.write_small_guarded(&writer,key,b"stored".to_vec()).await.unwrap();}
+            store.write_small(&other,b"keep".to_vec()).await.unwrap();
+            let owner=af::new_removal_owner(crate::platform::NovelId(1),true).unwrap();
+            let epoch=store.retire_writer(&writer,&owner).await.unwrap();
+            store.delete_closed_many(&prefix,&owner,epoch,&keys_v[..2]).await.unwrap();
+            assert!(!store.exists(&keys_v[0]).await.unwrap());
+            assert!(!store.exists(&keys_v[1]).await.unwrap());
+            assert!(store.exists(&keys_v[2]).await.unwrap(),"unlisted key must survive a partial batch");
+            store.delete_closed_many(&prefix,&owner,epoch,&keys_v).await.unwrap();
+            store.delete_closed_many(&prefix,&owner,epoch,&keys_v).await.unwrap();
+            assert!(store.exists(&other).await.unwrap(),"other novel must be kept");
+            assert!(!root.path().join("site/title").exists(),"emptied novel directory must be pruned");
+            let stale=af::new_removal_owner(crate::platform::NovelId(1),true).unwrap();
+            assert!(store.delete_closed_many(&prefix,&stale,epoch,&keys_v).await.is_err());
+        });
     }
     #[test]
     fn pending_removals_ignore_uncommitted_atomic_files() {

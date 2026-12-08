@@ -16,6 +16,7 @@ pub mod misc;
 pub mod novel_settings;
 pub mod novels;
 pub mod push;
+pub mod pid_file;
 pub mod scheduler;
 pub mod server_security;
 pub mod sort_state;
@@ -111,6 +112,8 @@ pub struct AppState {
     pub running_jobs: Arc<parking_lot::Mutex<Vec<crate::queue::QueueJob>>>,
     pub running_child_pids: Arc<parking_lot::Mutex<std::collections::HashMap<String, u32>>>,
     pub cancelled_job_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    pub job_outcomes: crate::web::worker::JobOutcomeCapture,
+    pub job_progress: crate::web::worker::JobProgressCapture,
     pub library_backup: Arc<library_backup::LibraryBackupState>,
     pub auto_update_scheduler: Arc<parking_lot::Mutex<Option<JoinHandle<()>>>>,
 }
@@ -621,6 +624,25 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/v1/novels/{id}/epub", get(external::api_novel_epub))
         .route("/api/v1/tags", get(external::api_tags))
         .route("/api/v1/mcp", post(external::api_mcp))
+        // 外部公開 API v2 (v1 の読み取りに加えて、取得・更新ジョブの投入と
+        // 状態確認がある。issue #63)。認証は v1 と同じ Bearer トークン。
+        .route("/api/v2", get(external::api_index_v2))
+        .route("/api/v2/novels", get(external::api_novels))
+        .route("/api/v2/novels/{id}", get(external::api_novel))
+        .route("/api/v2/novels/{id}/toc", get(external::api_novel_toc))
+        .route(
+            "/api/v2/novels/{id}/sections",
+            get(external::api_novel_sections),
+        )
+        .route(
+            "/api/v2/novels/{id}/sections/{key}",
+            get(external::api_novel_section),
+        )
+        .route("/api/v2/novels/{id}/epub", get(external::api_novel_epub))
+        .route("/api/v2/tags", get(external::api_tags))
+        .route("/api/v2/mcp", post(external::api_mcp))
+        .route("/api/v2/jobs", post(external::api_v2_create_jobs))
+        .route("/api/v2/jobs/{id}", get(external::api_v2_job_status))
         // 既存 UI セッションで読むブラウザ連携。管理・更新 API は公開しない。
         .route("/api/read/v1/novels", get(read_api::novels))
         .route("/api/read/v1/novels/{id}", get(read_api::novel))
@@ -925,10 +947,10 @@ pub(crate) fn consume_ui_bootstrap_ticket(state: &AppState, candidate: &str, hos
 
 /// 外部公開 API のパスか。
 ///
-/// `/api/v1` の下はブラウザの UI セッションではなく Bearer トークンで
-/// 認証する。UI トークン・Basic 認証・CSRF 検査の対象から外す。
+/// `/api/v1` と `/api/v2` の下はブラウザの UI セッションではなく Bearer
+/// トークンで認証する。UI トークン・Basic 認証・CSRF 検査の対象から外す。
 pub(crate) fn is_external_api_path(path: &str) -> bool {
-    path == "/api/v1" || path.starts_with("/api/v1/")
+    path == "/api/v1" || path.starts_with("/api/v1/") || path == "/api/v2" || path.starts_with("/api/v2/")
 }
 
 /// loopback UI トークンが必要なパスか。
@@ -1150,6 +1172,8 @@ mod tests {
             running_child_pids: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            job_progress: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -1185,6 +1209,8 @@ mod tests {
             running_child_pids: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            job_progress: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -1219,6 +1245,8 @@ mod tests {
             running_child_pids: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            job_progress: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 

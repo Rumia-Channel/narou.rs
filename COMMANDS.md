@@ -108,7 +108,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | `export` | — (Rust 拡張) | ✅ 完了 | 選択した作品を ZIP に書き出す (`narou export <target>... -o file.zip`)。`toc.yaml`・本文・`setting.ini`・`replace.txt`・`converter.yaml`・挿絵・EPUB を含み、`manifest.json` にメタデータと SHA-256 を記録。DB-only の作品も一時的に実体化して書き出す |
 | `import` | — (Rust 拡張) | ✅ 完了 | `narou export` の ZIP を取り込む (`narou import file.zip [--overwrite|--skip]`)。`toc_url` が一致する既存作品は上書き/スキップ、無い作品は新しい ID で追加。書込みは YAML / SQLite / S3 挿絵の各バックエンドの ObjectStore 経由で行い、古いアーカイブで既存本文を削らない。Web は ZIP 全体の POST ではなく `/api/transfer/v2` へ移行・統合検証中（詳細は転送節） |
 | `login` | — (Rust 拡張) | ✅ 完了 | ブラウザ端末で `narou_rs_login` が取得したログイン Cookie の受け入れ側。`list`/`import`/`export`/`rename`/`order`/`clear` を実装。**サイトごとに複数の「名前つきログイン」を試行順つきで保持**し、1 ログインが複数ホストの Cookie を持つ (ブラウザのセッションがホストをまたぐため)。保存値は `.narou/login.key` (または `NAROU_RS_LOGIN_KEY`) の鍵で `enc:v1:` 暗号化され、書き出しファイルは `--passphrase` で Argon2id→XChaCha20-Poly1305 暗号化。Web UI 設定の「ログイン」タブと `GET /api/login`、`POST /api/login/import\|rename\|order`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}` も対応 |
-| `api` | — (Rust 拡張) | ✅ 完了 | 外部公開 API (`/api/v1`) の Bearer トークン管理。`create`/`list`/`delete`/`info`。設定ページの「外部API」タブからも同じ操作ができる。詳細は [`docs/external-api.md`](docs/external-api.md) |
+| `api` | — (Rust 拡張) | ✅ 完了 | 外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークン管理。`create`/`list`/`delete`/`info`。設定ページの「外部API」タブからも同じ操作ができる。v2 は v1 の読み取りを維持して取得・更新ジョブと状態確認を追加する。詳細は [`docs/external-api.md`](docs/external-api.md) |
 | `db` | — (Rust 拡張) | ✅ 完了 | SQLite 管理 DB の保守。`verify` / `export-yaml [--out\|--in-place]` / `vacuum` / `repair-freeze [--dry-run]`。既定は YAML 管理で、SQLite は Web UI 初回ツアーまたは `.narou/storage-backend` マーカーによる opt-in。`repair-freeze` は旧ビルドが残した `freeze.yaml.imported-*` から失われた凍結状態を復旧する |
 | `help` | ✅ | ✅ 完了 | トップレベル help、初回未初期化 help、各コマンド `-h` の詳細文・Examples・convert Configuration・setting Variable List まで同期 |
 | `version` | ✅ | ✅ 完了 | `-v`/`--version` と `--more` を実装。出力順序、help 文言、AozoraEpub3 探索、失敗時メッセージを Ruby 版に揃えた |
@@ -496,7 +496,7 @@ Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検
 ---
 
 ### 3.z `api` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
-外部公開 API (`/api/v1`) に入るための Bearer トークンを管理する。API そのもの (一覧・目次・本文・EPUB・MCP) の仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
+外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークンを管理する。v1 の一覧・目次・本文・EPUB・MCP は v2 でも同じパス末尾・引数・出力形式で利用でき、v2 は `POST /api/v2/jobs`（取得・更新の投入）と `GET /api/v2/jobs/{id}`（状態・話数進捗・失敗理由・管理 ID と新着話の結果）を追加する。MCP は v2 と同じ面をツールとして公開し、読み取り系のツールに加えて `create_job`（投入）と `get_job_status`（状態・結果）を備える。HTTP の `/api/v2/jobs` と MCP のツールは同じアダプタを通るため、同じ要求には同じ結果が返る。stdIO 版 (`narou_rs_mcp`) でも投入でき、実行は `narou web` のキューワーカーが行う（未起動なら待機のまま残る）。同じトークンで利用し、取得結果は再試行後も保持する。仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
 
 | サブコマンド | 内容 |
 |---|---|
@@ -807,6 +807,7 @@ narou setting name         # 読み取り
 **Rust 実装**:
 - デフォルトは Ruby版同様 DB index のみ削除し、保存フォルダは残したまま `toc.yaml` だけ削除する
 - `--with-file` で小説保存フォルダを完全削除する
+- CLI / Native Web UI とも、保存ファイルが多い作品の削除時の長い待ち時間を短縮する。削除範囲、他作品の保護、使用中の読み取りが終わるまで削除しない挙動は維持する。
 - SQLite 管理時は小説データが `objects` テーブルにも入っているため、削除時はストレージ側のオブジェクトも同時に消す（`--with-file` は小説プレフィックス配下を全削除、オプションなしは `toc.yaml` のみ）。残すと次回の DL が「本文は取得済み」と判断してファイルを書き戻さず、変換が `section file not found` で失敗する
 - `--yes` 未指定時は Ruby版 `Input.confirm` 相当で削除確認を出す
 - `--all-ss` で `novel_type == 2` の短編を全選択する。短編が存在しない場合は `短編小説がひとつもありません` を表示する
@@ -926,6 +927,7 @@ narou setting name         # 読み取り
 - hidden global `server-max-targets-per-request` は WEB UI が 1 リクエストで送れる小説 ID の最大数。既定値 `100000`、未設定または 0 以下は既定にフォールバック（Web UI には表示しない）。蔵書数が極端に多い環境で `narou setting server-max-targets-per-request=200000` のように上書きできる（`server-*` は変数名から自動で global スコープに振り分けられる）
 - API の単体・一括凍結/解除は凍結集合と `frozen` タグを同期し、一覧とタグメニューを再読込する。選択中の行を右クリックした「凍結 or 解凍」は選択全件を個別にトグルし、選択外の行ではその1件だけを対象にする。上部メニューの「凍結」「凍結を解除」は選択全件を指定状態へ揃える。選択外の凍結や `404`・利用者タグは保持する
 - queue worker が `.narou/queue.yaml` 永続キューを読み書きし、download / update / auto_update / convert / send / backup / mail の queued job を別プロセスまたは worker 内処理で実行する。Ruby版同様 `pending` / `running` を分けて保持し、legacy `cmd` / `args` / `meta` / `status` / `created_at` / `started_at` を維持したまま復元できる。`concurrency` 有効時は外部通信あり(download/update/auto_update)とその他(convert/send/backup/mail)を別 lane で並列実行し、無効時は全 job を投入順に逐次実行する
+- 外部 API v2 は通常の取得・更新キューを利用する。`POST /api/v2/jobs` は `kind: download|update`・対象の配列（1〜100 件）・任意の `force` を受け付け、対象ごとの投入結果とジョブ ID を返す。`GET /api/v2/jobs/{id}` は共通状態・進捗・失敗理由・作品 ID と新着話を返す。v1 の読み取りと `/api/read/v1` は変更しない。
 - Workers の更新は上記 `update` 節の取得専用4レーンを使う。`GET /api/jobs/{id}` の任意の診断項目 `site_key`・`normalized_target`・`waiting_reason`・`acquisition_lane` で、同系列待ち・空き枠待ち・配信待ち・容量待ちを区別できる。配信トークンは返さない。
 - Workers の未実行の取得予約は、待機ジョブの取消・キュークリアと同じ D1 batch で解放する。旧配信が失われていても後続の同系列を止めず、実行中・中止処理中の所有権は物理処理が戻るまで保持する。
 - 一時的なネットワーク失敗で夜間更新全体が止まらないよう、queue worker は失敗した job を `JobOutcome::Failed` 時に判定し、`retry_count < max_retries` かつ恒久失敗 (detail に "not found" / "invalid argument" / "no such file" / "permanent failure" / "永久失敗" / "恒久失敗" を含む) でなければ `available_at` 付きで `active_pending` へ自動再投入する。`available_at` 経過後の job だけが `pop` 系で取り出されるためスリープを挟まない。Web UI には `queue_retry` イベントを、追加試行なしで `failed` へ落ちた場合は従来どおり `queue_failed` イベントを通知する
@@ -996,7 +998,7 @@ narou setting name         # 読み取り
 - Worker の取得は `NAROU_JOBS`（最大 4）、変換は `CONVERT_QUEUE`（最大 1）に実行枠を分ける。取得枠が埋まっても別作品の変換を開始でき、同じ作品の取得・変換は共通 D1 台帳で排他する。実効 YAML のサイト単位では取得を 1 件に制限し、別ホスト表記・作者確認も同じサイトへ揃える。
 - Worker の排他待ちは待機として永続化して ACK し、失敗回数や provider retry を消費しない。完了・毎分 cron で同じ job ID を再投入し、旧レーンの envelope も正しい Queue へ転送する。作品の別 URL と ID は YAML 解決後の TOC URL で照合し、元の target と再開用 checkpoint は変更しない。
 - 同じ isolate 内ではダウンロード・変換・EPUB・転送等の重い処理を 1 件に制限する。HTTP の容量待ちは `503 memory_capacity` と `Retry-After: 5`、Queue は実行 lease と試行回数を消費する前の延期とする。応答 stream の完了・失敗・キャンセルまで枠を保持する。別 isolate の実行と D1 のサイト・作品排他は維持する。
-- Workers の配備は管理・更新用と配信用 (`-reader`) に分ける。外部 API (`/api/v1`)・ブラウザ連携 API (`/api/read/v1`)・Web UI の EPUB 取得を配信用へ直接振り分け、既存 URL と認証を維持する。作品の D1 / S3 は共有・読み取り専用とし、EPUB の非公開 stage だけ書き込みを許可する。更新・設定変更・Queue・cron は管理側に残し、重い処理のメモリ枠を共有しない。
+- Workers の配備は管理・更新用と配信用 (`-reader`) に分ける。外部 API (`/api/v1`)・ブラウザ連携 API (`/api/read/v1`)・Web UI の EPUB 取得を配信用へ直接振り分け、既存 URL と認証を維持する。作品の D1 / S3 は共有・読み取り専用とし、EPUB の非公開 stage だけ書き込みを許可する。更新・設定変更・Queue・cron は管理側に残し、重い処理のメモリ枠を共有しない。MCP (`/api/v1/mcp`・`/api/v2/mcp`) は 1 エンドポイントで読み取りとジョブ投入を扱うため分割できず、POST はツール全体ごと管理側へ転送する (reader はキュー binding を持たず `create_job` が成立しないため)。
 - Worker の EPUB 終端検証は、初読で照合済みの immutable 本文の SHA-256 を D1 primary の参照と100件ずつ比較し、全話の S3 再取得を省く。差し替え・削除・初読時の破損は引き続き拒否する。同じ欠落挿絵の存在確認もリクエスト内で共用する（記録は最大512参照）。1話ずつの本文処理、非公開 stage、`convert.keep-txt` の設定・既定値は変更しない。
 - Workers の外部 API による EPUB 配信は、認証に使った `ReadServices` を共用して重複初期化を省く。EPUB の HEAD は本文取得・変換・一時 stage・heavy permit を使わずメタデータを返し、続く GET の実行枠を塞がない。外部 API の末尾 `/`・連続 `/` もルータと同じ空要素除去で判定する。生成後のサイズを知らない HEAD では Content-Length / Accept-Ranges を付けない。通常 GET は UI と同じ生成器・整合性検証を通る（`docs/external-api.md`）。
 - 容量待ちの再投入では期限切れ lease を取り除き、再配信直後に同じ cron が配送喪失として回収することを防ぐ。未到来の backoff と並行実行が取得済みの lease は維持する。

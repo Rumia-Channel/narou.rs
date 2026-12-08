@@ -30,7 +30,15 @@ const ILLUSTRATION_EXTENSIONS: &[&str] = &[
 ];
 
 /// 挿絵（うごイラの APNG を含む）のキーか。
+///
+/// `.narou-transfer/`・`.narou-staging/` 以下の内部メタデータ (refs の JSON
+/// など) は挿絵キーの末尾と同じ形をしているが挿絵ではないので除く。
+/// 除かないと移行の突き合わせ対象に混入し、内部ファイルが S3 に無いことを
+/// 偽の失敗として報告する (issue #64)。
 pub fn is_illustration_key(key: &ObjectKey) -> bool {
+    if super::staging::is_reserved_key(key) {
+        return false;
+    }
     let mut segments = key.as_ref().rsplit('/');
     let Some(file) = segments.next() else {
         return false;
@@ -139,6 +147,17 @@ impl ObjectStore for SplitStore {
     // Both backends must enforce the same gate authority. Never separate the
     // closed-owner check from the deletion that it authorizes.
     fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{self.pair_for(key).objects.delete_closed(prefix,owner,epoch,key)}
+    fn delete_closed_many<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,keys:&'a [ObjectKey])->PlatformFuture<'a,Result<()>>{Box::pin(async move{
+        let mut remaining=keys;
+        while let Some(first)=remaining.first(){
+            let pair=self.pair_for(first);
+            let count=remaining.iter().take_while(|key|std::ptr::eq(self.pair_for(key),pair)).count();
+            let (batch,tail)=remaining.split_at(count);
+            pair.objects.delete_closed_many(prefix,owner,epoch,batch).await?;
+            remaining=tail;
+        }
+        Ok(())
+    })}
     fn retire_legacy<'a>(&'a self,logical:&'a ObjectKey,pool:&'a ObjectKey,size:u64,sha:&'a str)->PlatformFuture<'a,Result<()>>{self.pair_for(logical).objects.retire_legacy(logical,pool,size,sha)}
     fn retire_legacy_guarded<'a>(&'a self,fence:&'a super::WriteFence,logical:&'a ObjectKey,pool:&'a ObjectKey,size:u64,sha:&'a str)->PlatformFuture<'a,Result<()>>{self.pair_for(logical).objects.retire_legacy_guarded(fence,logical,pool,size,sha)}
     fn update_small_guarded<'a,'data:'a>(&'a self,fence:&'a super::WriteFence,key:&'a ObjectKey,mutate:&'a mut SmallObjectMutator<'data>)->PlatformFuture<'a,Result<ObjectUpdateResult>>{self.pair_for(key).objects.update_small_guarded(fence,key,mutate)}
@@ -344,6 +363,22 @@ mod tests {
         assert!(!is_illustration_key(&key(
             "novels/site/title/illustration_cache.yaml"
         )));
+    }
+
+    #[test]
+    fn reserved_namespace_keys_are_not_illustrations() {
+        // `.narou-transfer/.refs/` の JSON は挿絵キーと同じ末尾だが挿絵では
+        // ない (issue #64: 移行の突き合わせに混入して偽の missing を出した)。
+        assert!(!is_illustration_key(&key(
+            ".narou-transfer/.refs/novels/site/title/挿絵/0001.jpg"
+        )));
+        assert!(!is_illustration_key(&key(
+            ".narou-transfer/.proof/novels/site/title/挿絵/0001.png"
+        )));
+        assert!(!is_illustration_key(&key(
+            ".narou-staging/x/挿絵/0001.apng"
+        )));
+        assert!(is_illustration_key(&key("novels/site/title/挿絵/0001.jpg")));
     }
 
     #[test]

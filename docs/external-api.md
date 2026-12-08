@@ -1,10 +1,10 @@
 # 外部公開 API と MCP
 
-外部のツール (表生成・自動化・LLM など) からライブラリの読み取り専用データへアクセスするための API と、その上位で動作する MCP サーバーについて説明します。
+外部ツールから作品一覧・目次・本文・EPUB を取得する API と、取得・更新ジョブを開始して結果を確認する API v2 について説明します。MCP は v2 と同じ面 (読み取り + ジョブの投入・状態確認) をツールとして公開します。
 
-- HTTP API: `/api/v1` (native の `narou web` と Workers の両方で動く)
+- HTTP API: `/api/v1`（既存の読み取り）、`/api/v2`（v1 と同じ読み取り + 取得・更新ジョブ）。Native の `narou web` と Workers で利用できます。
 - ブラウザ連携: `/api/read/v1`（既存の Web UI / Access ユーザー認証を利用）
-- MCP: `POST /api/v1/mcp` (HTTP) と `narou_rs_mcp` (stdIO)
+- MCP: `POST /api/v1/mcp` / `POST /api/v2/mcp` (HTTP) と `narou_rs_mcp` (stdIO)
 
 ## Workers の配信用 Worker
 
@@ -15,7 +15,7 @@ Native の API と EPUB 生成経路は変更しません。
 | Worker | 担当 |
 |---|---|
 | 管理・更新用 (`NAROU_WORKER_ROLE=writer`) | download / update / convert、設定・タグ・作品の変更、Queue、定期更新 |
-| 配信用 (`NAROU_WORKER_ROLE=reader`) | `/api/v1`、`/api/read/v1`、作品情報・挿絵の取得、通常作品・バーチャル小説の EPUB 生成 |
+| 配信用 (`NAROU_WORKER_ROLE=reader`) | `/api/v1`・`/api/v2` の読み取り、`/api/read/v1`、作品情報・挿絵、EPUB 生成。v2 のジョブ要求と MCP (`/api/v1/mcp`・`/api/v2/mcp`) は管理側へ転送 |
 
 同じ公開ホストの対象パスを Cloudflare の Route で配信用 Worker へ直接振り分けるため、
 連携ソフトの URL・Cookie・Bearer トークン・Access の設定は変更不要です。
@@ -24,6 +24,7 @@ Web UI の `/novels/{id}/download`、既存の `/api/novels/{id}/download.epub`�
 ワイルドカードにできないため、同じプレフィックスにある編集要求は
 `NAROU_WRITER` Service Binding 経由で管理側へ転送します。認証・本文はそのまま引き継ぎ、
 配信側で編集ハンドラを実行しません。トークンの発行・削除も管理側のままです。
+MCP (`/api/v1/mcp`・`/api/v2/mcp`) は 1 つのエンドポイントで読み取りとジョブ投入を扱うため経路を分割できず、POST はツール全体ごと管理側へ転送します (読み取りツールの結果はどちらで実行しても同じです)。
 
 配信側では作品・設定・保存方式マーカーの書き換えや旧データの補完を行いません。
 ただし EPUB の有界ストリーム生成には、非公開 stage と
@@ -51,6 +52,7 @@ EPUB 単体の上限を増やしたり、共有 D1 / S3 の競合までなくし
 - **Access を設定していない場合**: narou の Bearer トークンによる認証が必要です。
 - いずれの環境でも **`external-api.require-token=false`** を設定することで、Bearer トークンの検査を省略できます (Access の保護下で利用する場合など)。
 - トークンが 1 件も登録されていない状態では、Bearer 認証はすべて拒否されます (fail-closed)。
+- **v2 も同じ資格情報を使います。** 既存の外部 API トークンは取得・更新ジョブも開始できます。読み取り専用の権限分離はありません。`external-api.require-token=false` は v2 のジョブにも適用されるため、信頼できる認証境界の外では無効にしないでください。
 
 ### トークンの作成と確認
 
@@ -103,7 +105,7 @@ EPUB の単一範囲 `Range: bytes=0-0` または通常 GET を使います。
 
 ## 出力形式
 
-`format` パラメータで選ぶ。
+読み取りエンドポイントは `format` パラメータで選びます。v2 のジョブ API は JSON 固定です。
 
 | 値 | Content-Type | 形 |
 |---|---|---|
@@ -139,6 +141,106 @@ EPUB の単一範囲 `Range: bytes=0-0` または通常 GET を使います。
 一時的な読み取り不能は 503 (`novel_recovering` / `novel_lease_expired` /
 `recovery_required`)、保存データの破損やストレージ障害は 500
 (`internal_error`)。未認証は 401 (`authentication_required`)。Native／Workers で同じ対応を使う。
+
+## API v2: 取得・更新ジョブ
+
+v0.7.0 で追加。v1 は変更せず引き続き利用できます。読み取りは `/api/v1` を
+`/api/v2` に置き換えるだけで、残りのパス・引数・出力形式・本文の識別子は同じです。
+`/api/v2/mcp` も同じ MCP サーバーで、読み取りツールに加えてジョブの投入・状態確認 (`create_job` / `get_job_status`) を提供します。`/api/v1/mcp` は v2 への案内のために残る同じ入口で、ツールの内容は同じです。
+`/api/read/v1` は変更せず、ブラウザ連携にジョブ操作を追加しません。
+
+| メソッド | パス | 内容 |
+|---|---|---|
+| POST | `/api/v2/jobs` | 取得・更新を待機キューへ投入 |
+| GET / HEAD | `/api/v2/jobs/{id}` | 状態・進捗・作品ごとの結果を確認 |
+
+### 開始
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"kind":"download","targets":["https://ncode.syosetu.com/n1234ab/"]}' \
+  "$BASE_URL/api/v2/jobs"
+```
+
+| 入力 | 意味 |
+|---|---|
+| `kind` | `download`（新規取得・再取得）または `update`（更新） |
+| `targets` | 管理 ID・ncode・HTTP(S) URL の文字列配列。1〜100 件。複数作品は対象ごとに別ジョブ |
+| `force` | 省略時 false。download は全話再取得、update は凍結を無視して更新 |
+
+ID の例は `"12"`、ncode の例は `"n1234ab"`。`update` の複数作品指定は
+`{"kind":"update","targets":["12","34"]}` です。対象省略による全作品更新や、
+CLI のタグ選択式・任意のコマンドラインオプションは受け付けません。
+URL の取得可否・サイト定義・ログイン・アクセス間隔は通常の取得経路と同じです。
+作者・シリーズ URL が複数作品に展開される場合、Workers は展開先ごとのジョブを返します。
+
+成功時の HTTP 200 は**投入結果**であり、取得完了ではありません。
+`jobs` の各要素には `target`・`status`・`job_id` が入ります。
+
+| `jobs[].status` | 意味 |
+|---|---|
+| `queued` | 新しく投入した。`job_id` で状態を確認する |
+| `already_active` | 同じ対象・オプションのジョブが待機・実行中。既存の `job_id` を返す |
+| `blocked` | 実行できない。`reason` を確認する（Worker の対応外処理など） |
+
+同じリクエスト内の重複は `duplicates`、対象として解釈できない値は `invalid`
+に分けて返します。これらがあっても有効な対象は投入されます。
+不正 JSON・未対応の `kind`・空の対象配列・件数超過は 400 です。
+投入中のストレージ障害は失敗になります。失敗前に投入済みのジョブは取り消さないため、
+再送時は `already_active` と返された ID を使ってください。
+
+### 確認
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" "$BASE_URL/api/v2/jobs/$JOB_ID"
+```
+
+| フィールド | 内容 |
+|---|---|
+| `job_id` / `kind` / `target` | ジョブの識別子・処理種別・正規化済み対象 |
+| `status` | 下表の共通状態 |
+| `raw_status` | 保存方式固有の状態。制御には共通の `status` を使う |
+| `progress` | `done`（完了した話数）、`total`（全話数）、`percent`。未確定の項目は省略 |
+| `results` | 取得済み作品ごとの結果。まだ無い場合は省略 |
+| `error` | 失敗・一部完了・保留の理由。再試行待ちでは直前の失敗理由を返すことがある |
+| `attempts` | 開始した試行回数。再試行は加算し、継続処理は同じ試行として数える |
+| `created_at` / `updated_at` | 記録されている作成・更新日時 |
+
+| `status` | 対処 |
+|---|---|
+| `pending` | 待機・再試行待ち。時間を空けて再確認 |
+| `running` | 実行中。時間を空けて再確認 |
+| `succeeded` | 完了。`results` から作品 ID と新着話を読む |
+| `partial` | 一部完了・スキップ。`results` と `error` を確認 |
+| `failed` | 失敗・中止。`error` を確認 |
+| `blocked` | ログイン・年齢確認など利用者の対応が必要 |
+
+ポーリングは 1〜数秒間隔を目安にします。進捗は話の取得・挿絵処理が完了した時点の値で、
+Worker ではチェックポイント保存の間隔だけ表示が遅れることがあります。
+Native の実行中の進捗はサーバー再起動で失われる場合があります。
+再起動後の未完了キューが復元確認待ちになった場合は、従来どおり Native の Web UI で復元してください。
+Worker の予算切れによる継続処理は、最終結果が出るまで `pending` / `running` を追ってください。
+存在しない ID は 404。履歴は無期限保持ではないため、完了結果は連携側でも保存してください。
+v2 導入前に開始したジョブは、進捗・試行回数・作品ごとの結果の記録が不完全な場合があります。
+バーチャル小説自体は取得・更新の対象外です。構成メンバーの管理 ID を指定してください。
+
+`results[]` の各作品は次を持ちます。
+
+| フィールド | 内容 |
+|---|---|
+| `novel_id` / `title` | 管理 ID と作品名。以後の目次・本文・EPUB 取得にこの ID を使う |
+| `status` | `ok`（取得・変更あり）、`none`（変更なし）、`canceled`、`failed`。実行途中の観測結果は `partial` |
+| `new_sections` | 新着話の配列。各要素は `index`（文字列の話番号）と `subtitle`（題名）。新着なしは省略 |
+| `total_sections` | 目次上の全話数 |
+| `updated_count` | 保存・更新した回数。既存話の再取得も含み、同じ話を強制再取得した試行も数える |
+
+再試行や Worker の継続実行を挟んでも、先に取得した新着話は消さず、
+話番号で重複を除いた一覧を返します。`new_sections[].index` を通常作品の
+`/api/v2/novels/{novel_id}/sections/{key}` の `key` として使えます。
+変更なしの場合も `novel_id` と空の新着一覧（省略）が得られるので、CLI の文言を解析する必要はありません。
+既存の自動変換設定はそのまま適用されます。EPUB の取得は従来どおり EPUB エンドポイントを使います。
+
 
 ## 一覧の絞り込み
 
@@ -238,11 +340,25 @@ Workers の EPUB `HEAD` は認証とメタデータ確認だけで応答し、�
 | `get_novel_toc` | `id` | 目次 |
 | `get_novel_section` | `id`, `key` | 1 話の本文 |
 | `list_tags` | — | タグ一覧 |
+| `create_job` | `kind` (`download` / `update`), `targets` (配列), `force` | 取得・更新ジョブの投入 (`POST /api/v2/jobs` と同じ) |
+| `get_job_status` | `job_id` | ジョブの状態・進捗・結果 (`GET /api/v2/jobs/{id}` と同じ) |
+
+`create_job` / `get_job_status` は HTTP の v2 ジョブ API と同じアダプタ
+(native なら `NativeExternalJobService`、Worker なら
+`WorkerExternalJobService`) を通るので、同じ要求にはどちらの面でも同じ
+結果が返る。投入はキューへの登録で、実行は `narou web` (Workers では
+Worker 自体) が行う。
 
 ### stdIO 版
 
-`narou_rs_mcp` は同じツールを stdIO (1 行 1 JSON) で提供する。ローカル
-ライブラリを直接読むので、`narou web` を起動する必要はない。
+`narou_rs_mcp` は同じツールを stdIO (1 行 1 JSON) で提供する。読み取り
+ツールはローカルライブラリを直接読むので、`narou web` を起動する必要は
+ない。`create_job` はローカルのキュー (`queue.yaml` / SQLite) に投入
+し、`narou web` が起動していればそのキューワーカーが実行する。起動して
+いなければジョブは待機のまま残り、次回の起動で処理される (HTTP の v2
+API と同じ投入→状態確認のモデル)。`get_job_status` は読むたびに永続化
+されたキューの状態を読み直すので、別プロセスで実行・完了したジョブの
+結果も確認できる。
 
 ```json
 {
@@ -260,6 +376,9 @@ Workers の EPUB `HEAD` は認証とメタデータ確認だけで応答し、�
 |---|---|
 | `src/application/external_api.rs` | 一覧・目次・本文の仕様と JSON / JSON Lines / XML の描画 (native / Worker 共通) |
 | `src/application/mcp.rs` | MCP の JSON-RPC とツール |
+| `src/application/job_status.rs` | v2 ジョブ API の wire 型と `ExternalJobService` ポート (HTTP / MCP 共通) |
+| `src/native/external_jobs.rs` | native の `ExternalJobService` アダプタ (キュー。stdio MCP は observer モード) |
+| `worker_entry/src/external_jobs.rs` | Worker の `ExternalJobService` アダプタ (D1 台帳) |
 | `src/application/api_tokens.rs` | Bearer トークンの保存と管理 |
 | `src/web/external.rs` | native の HTTP 層 |
 | `worker_entry/src/webui/external.rs` | Worker の HTTP 層 |

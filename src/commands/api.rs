@@ -1,6 +1,6 @@
 //! `narou api` — 外部公開 API の Bearer トークン管理。
 //!
-//! 外部公開 API (`/api/v1`) に入るためのトークンを、名前つきで管理する。
+//! 外部公開 API (`/api/v1` / `/api/v2`) に入るためのトークンを、名前つきで管理する。
 //! 作成したトークンは設定ページの「外部API」タブからも確認できる。
 
 use std::sync::Arc;
@@ -108,5 +108,11 @@ fn info(service: &ApiTokenService) -> Result<()> {
     println!("  GET  /api/v1/novels/{{id}}/epub           EPUB");
     println!("  GET  /api/v1/tags                        タグ一覧");
     println!("  POST /api/v1/mcp                         MCP (JSON-RPC 2.0)");
+    // v2 は v1 の読み取りをすべて `/api/v2` 配下に載せ、ジョブ API を足す。
+    println!();
+    println!("v2 (/api/v2): v1 の読み取りエンドポイントは同じ形で使える");
+    println!("  POST /api/v2/jobs                        取得・更新ジョブの投入");
+    println!("  GET  /api/v2/jobs/{{id}}                   ジョブの状態・進捗・結果");
+    println!("  POST /api/v2/mcp                         MCP (JSON-RPC 2.0)");
     Ok(())
 }

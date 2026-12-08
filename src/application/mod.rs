@@ -34,6 +34,7 @@ pub mod mcp;
 pub mod messages;
 pub mod site_definitions;
 pub mod jobs;
+pub mod job_status;
 pub mod acquisition_lanes;
 pub mod novel_actions;
 pub mod novel_settings;
@@ -61,6 +62,11 @@ pub use jobs::{
     WorkerExecutionCheckpoint, WorkerJobEnvelope, WORKER_JOB_ENVELOPE_VERSION, classify_failure,
     decode_legacy_envelope, download_result_line, envelope_bytes, extract_novel_ids,
     job_limits, validate_request_limits, worker_ledger,
+};
+pub use job_status::{
+    ExternalJobService, JobNewSection, JobOutcomeReport, JobProgressView, JobStatusResponse,
+    JobsCreateEntry, JobsCreateRequest, JobsCreateResponse, UnifiedJobStatus, JOB_OUTCOME_EVENT,
+    parse_create_kind, unified_from_ledger_status, unified_from_native_queue_state,
 };
 pub use novel_actions::{
     FileDeletionStatus, FreezeMutationStore, FreezeRequest, FreezeResult,

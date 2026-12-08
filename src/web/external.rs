@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::application::external_api::{
     parse_format, render, ExternalListRequest, OutputFormat, RenderOptions,
 };
+use crate::application::job_status::ExternalJobService;
 use crate::application::mcp::McpServer;
 use crate::platform::NovelId;
 use crate::web::AppState;
@@ -300,7 +301,8 @@ pub async fn api_mcp(
         }
     };
     let hidden = crate::native::hidden::load().unwrap_or_default();
-    let server = McpServer::new(&state.services.external_api);
+    let server = McpServer::new(&state.services.external_api)
+        .with_jobs(std::sync::Arc::new(external_jobs(&state)));
     let mut reads = state.services.content.read_scope("http-mcp");
     let result = server.handle(&mut reads, &request, Some(hidden)).await;
     let response = match result {
@@ -528,6 +530,91 @@ fn application_error(error: crate::application::error::ApplicationError) -> Resp
 }
 
 
+// ---------------------------------------------------------------------------
+// API v2: ジョブの投入と状態確認 (issue #63)。
+//
+// v1 の読み取りエンドポイントはそのまま `/api/v2` にも載る (ルート登録は
+// `src/web/mod.rs`)。ここには v2 固有のジョブ API だけを置く。認証は v1 と
+// 同じ Bearer トークンで、保存形式 (キュー meta の outcome JSON) は
+// Worker の台帳が返す結果と同じ共有契約
+// (`application::job_status`) を使う。
+// ---------------------------------------------------------------------------
+
+/// v2 のエンドポイント一覧。
+pub async fn api_index_v2(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    Json(json!({
+        "name": "narou.rs external API",
+        "version": crate::version::VERSION,
+        "authentication": "Bearer",
+        "endpoints": [
+            { "path": "/api/v2/novels", "description": "一覧 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}", "description": "作品 1 件の情報 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/toc", "description": "作品 1 件の目次 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/sections", "description": "作品 1 件の全話の本文 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/sections/{key}", "description": "作品 1 件の 1 話の本文 (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/epub", "description": "作品 1 件の EPUB (v1 と同じ)" },
+            { "path": "/api/v2/tags", "description": "タグの一覧 (v1 と同じ)" },
+            { "path": "/api/v2/mcp", "description": "MCP (JSON-RPC 2.0) の窓口 (v1 と同じ)" },
+            { "path": "/api/v2/jobs", "description": "取得・更新ジョブの投入 (POST)" },
+            { "path": "/api/v2/jobs/{id}", "description": "ジョブの状態・進捗・結果" }
+        ],
+        "formats": ["json", "jsonl", "xml"]
+    }))
+    .into_response()
+}
+
+/// `POST /api/v2/jobs` — download / update ジョブを対象ごとに 1 件ずつ投入する。
+///
+/// 応答は対象ごとに `queued` / `already_active` / `invalid` を分ける。
+/// 既に同じジョブが待機・実行中なら新しいジョブは作らず既存の ID を返す
+/// (Worker の台帳 dedupe と同じ意味付け)。
+pub async fn api_v2_create_jobs(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let request = match serde_json::from_slice::<crate::application::job_status::JobsCreateRequest>(&body) {
+        Ok(request) => request,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, "bad_request", &format!("JSON を解釈できません: {error}")),
+    };
+    match external_jobs(&state).create_jobs(request).await {
+        Ok(created) => Json(created).into_response(),
+        Err(error) => application_error(error),
+    }
+}
+
+/// `GET /api/v2/jobs/{id}` — ジョブの状態・進捗・完了結果を返す。
+pub async fn api_v2_job_status(
+    State(state): State<AppState>, headers: HeaderMap, Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    match external_jobs(&state).job_status(&id).await {
+        Ok(status) => Json(status).into_response(),
+        Err(error) => application_error(error),
+    }
+}
+
+/// このサーバーのキューを処理する外部ジョブサービス。オーナーインスタン
+/// スなので永続化された状態の再読み込みは行わない (インメモリが正)。
+///
+/// HTTP の `/api/v2/jobs` ハンドラと MCP のツールで同じアダプタを使い、
+/// 同じ要求へ同じ結果を返す。
+fn external_jobs(state: &AppState) -> crate::native::external_jobs::NativeExternalJobService {
+    crate::native::external_jobs::NativeExternalJobService::new(
+        state.queue.clone(),
+        state.job_outcomes.clone(),
+        state.job_progress.clone(),
+        state.services.library.clone(),
+        false,
+    )
+}
+
+
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -543,6 +630,191 @@ mod tests {
     use crate::web::AppState;
 
     const TOKEN: &str = "nrt_test_token_value";
+
+    #[tokio::test]
+    async fn v2_virtual_update_reports_blocked_instead_of_inventing_acquisition() {
+        let mut virtual_record = record(10, "結合作品", "結合作品");
+        virtual_record.ncode = Some("vs_10".into());
+        let mut state = build_state(vec![virtual_record], VirtualNovelMembers::default());
+        let temp = tempfile::tempdir().unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let queue = state.queue.clone();
+        let (base, server) = serve(state).await;
+        let client = client();
+        let created = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+            .body(r#"{"kind":"update","targets":["10"]}"#).send().await.unwrap().json_value().await;
+        let id = created["jobs"][0]["job_id"].as_str().unwrap();
+        queue.pop().unwrap();
+        queue.complete(id).unwrap();
+        let view = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(view["status"], "blocked");
+        assert_eq!(view["raw_status"], "completed");
+        assert!(view.get("results").is_none());
+        assert!(view["error"].as_str().unwrap().contains("メンバー作品"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_preserves_reads_and_requires_bearer_for_job_creation() {
+        let mut state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let temp = tempfile::tempdir().unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let queue = state.queue.clone();
+        let (base, server) = serve(state).await;
+        let client = client();
+        for version in ["v1", "v2"] {
+            let document = client.get(format!("{base}/api/{version}/novels"))
+                .bearer_auth(TOKEN).send().await.unwrap().json_value().await;
+            assert_eq!(document["data"][0]["title"], "通常");
+        }
+        let request = r#"{"kind":"download","targets":["N123AB","n123ab","--force"]}"#;
+        let denied = client.post(format!("{base}/api/v2/jobs")).body(request).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(queue.pending_count(), 0);
+        let create = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+            .body(request).send().await.unwrap().json_value().await;
+        assert_eq!(create["jobs"][0]["status"], "queued");
+        assert_eq!(create["jobs"][0]["target"], "n123ab");
+        assert_eq!(create["duplicates"][0], "n123ab");
+        assert_eq!(create["invalid"][0], "--force");
+        let again = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+            .body(request).send().await.unwrap().json_value().await;
+        assert_eq!(again["jobs"][0]["status"], "already_active");
+        assert_eq!(again["jobs"][0]["job_id"], create["jobs"][0]["job_id"]);
+        let id = create["jobs"][0]["job_id"].as_str().unwrap();
+        let pending = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["attempts"], 0);
+        for body in [r#"{"kind":"convert","targets":["1"]}"#, r#"{"kind":"update","targets":[]}"#] {
+            let invalid = client.post(format!("{base}/api/v2/jobs")).bearer_auth(TOKEN)
+                .body(body).send().await.unwrap();
+            assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(queue.pending_count(), 1);
+        let missing = client.get(format!("{base}/api/v2/jobs/missing")).bearer_auth(TOKEN).send().await.unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_job_tools_match_the_http_v2_job_api() {
+        let mut state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let temp = tempfile::tempdir().unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&temp.path().join("queue.yaml")).unwrap());
+        let queue = state.queue.clone();
+        let (base, server) = serve(state).await;
+        let client = client();
+        let rpc = |id: i64, method: &str, params: serde_json::Value| {
+            serde_json::to_string(&serde_json::json!({
+                "jsonrpc": "2.0", "id": id, "method": method, "params": params,
+            })).unwrap()
+        };
+        // tools/list exposes the job tools on both versions of the endpoint.
+        for version in ["v1", "v2"] {
+            let listed = client.post(format!("{base}/api/{version}/mcp")).bearer_auth(TOKEN)
+                .header("content-type", "application/json").body(rpc(1, "tools/list", serde_json::json!({})))
+                .send().await.unwrap().json_value().await;
+            let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap()
+                .iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+            assert!(names.contains(&"create_job"), "{version}: {names:?}");
+            assert!(names.contains(&"get_job_status"), "{version}: {names:?}");
+        }
+        // create_job through MCP goes through the same adapter as the REST API:
+        // the same request shape is enqueued and the job id round-trips.
+        let created = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json").body(rpc(2, "tools/call", serde_json::json!({
+                "name": "create_job",
+                "arguments": { "kind": "download", "targets": ["n123ab"] },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert_eq!(created["result"]["isError"], false, "{created}");
+        let created_text = created["result"]["content"][0]["text"].as_str().unwrap();
+        let created_body: serde_json::Value = serde_json::from_str(created_text).unwrap();
+        assert_eq!(created_body["jobs"][0]["status"], "queued");
+        assert_eq!(created_body["jobs"][0]["target"], "n123ab");
+        assert_eq!(queue.pending_count(), 1);
+        let job_id = created_body["jobs"][0]["job_id"].as_str().unwrap();
+        // The REST status endpoint and the MCP tool agree on the same job.
+        let rest = client.get(format!("{base}/api/v2/jobs/{job_id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        let status = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json").body(rpc(3, "tools/call", serde_json::json!({
+                "name": "get_job_status", "arguments": { "job_id": job_id },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert_eq!(status["result"]["isError"], false, "{status}");
+        let status_body: serde_json::Value = serde_json::from_str(
+            status["result"]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(status_body["target"], rest["target"]);
+        assert_eq!(status_body["status"], rest["status"]);
+        // An unknown job id is a tool error (isError), not a JSON-RPC error.
+        let missing = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json").body(rpc(4, "tools/call", serde_json::json!({
+                "name": "get_job_status", "arguments": { "job_id": "missing" },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert!(missing.get("error").is_none(), "{missing}");
+        assert_eq!(missing["result"]["isError"], true);
+        // Non-string targets are tool errors, matching the REST 400.
+        let mistyped = client.post(format!("{base}/api/v2/mcp")).bearer_auth(TOKEN)
+            .header("content-type", "application/json")
+            .body(rpc(5, "tools/call", serde_json::json!({
+                "name": "create_job", "arguments": { "kind": "download", "targets": [1] },
+            })))
+            .send().await.unwrap().json_value().await;
+        assert_eq!(mistyped["result"]["isError"], true, "{mistyped}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_results_survive_retry_and_reload_with_failure_detail() {
+        use crate::application::job_status::{JobNewSection, JobOutcomeReport};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("queue.yaml");
+        let mut state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&path).unwrap());
+        let id = state.queue.push(crate::queue::JobType::Update, "1").unwrap();
+        state.queue.pop().unwrap();
+        let first = JobOutcomeReport {
+            novel_id: 1, title: "通常".into(), status: "partial".into(),
+            new_sections: vec![JobNewSection { index: "2".into(), subtitle: "第二話".into() }],
+            total_sections: 3, updated_count: 1,
+        };
+        state.queue.record_execution_details(&id, vec![first], Some("temporary fetch failure")).unwrap();
+        state.queue.requeue(&id, None).unwrap();
+        state.queue.pop().unwrap();
+        let last = JobOutcomeReport {
+            novel_id: 1, title: "通常".into(), status: "ok".into(),
+            new_sections: vec![JobNewSection { index: "3".into(), subtitle: "第三話".into() }],
+            total_sections: 3, updated_count: 1,
+        };
+        state.queue.record_execution_details(&id, vec![last], None).unwrap();
+        state.queue.complete(&id).unwrap();
+        state.queue = Arc::new(crate::queue::PersistentQueue::new(&path).unwrap());
+        let failed_id = state.queue.push(crate::queue::JobType::Download, "n999zz").unwrap();
+        state.queue.pop().unwrap();
+        state.queue.record_execution_details(&failed_id, Vec::new(), Some("novel not found")).unwrap();
+        state.queue.fail(&failed_id).unwrap();
+        let (base, server) = serve(state).await;
+        let client = client();
+        let completed = client.get(format!("{base}/api/v2/jobs/{id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(completed["status"], "succeeded");
+        assert_eq!(completed["attempts"], 2);
+        assert_eq!(completed["results"][0]["novel_id"], 1);
+        assert_eq!(completed["results"][0]["new_sections"], serde_json::json!([
+            {"index":"2","subtitle":"第二話"}, {"index":"3","subtitle":"第三話"},
+        ]));
+        assert!(completed.get("error").is_none());
+        let failed = client.get(format!("{base}/api/v2/jobs/{failed_id}")).bearer_auth(TOKEN)
+            .send().await.unwrap().json_value().await;
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["error"], "novel not found");
+        server.abort();
+    }
 
     fn record(id: i64, title: &str, file_title: &str) -> NovelRecord {
         NovelRecord {

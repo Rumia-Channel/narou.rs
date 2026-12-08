@@ -21,6 +21,7 @@ import net from "node:net";
 import process from "node:process";
 import test from "node:test";
 import { fixtureNovel, transferClient } from "./transfer.mjs";
+import { familySiteDefinition, startFamilySource } from "./acquisition_topology.mjs";
 
 const BASE_URL = process.env.BASE_URL ?? "http://127.0.0.1:8787";
 const TOKEN = process.env.NAROU_ADMIN_TOKEN;
@@ -218,6 +219,76 @@ async function waitForTerminal(jobId, timeoutMs = 60_000) {
   }
   throw new Error(`job ${jobId} stayed ${status} for ${timeoutMs}ms`);
 }
+
+/** Give each v2 test an external credential, never the UI/admin credential. */
+async function withExternalApi(fn, { bearer = false } = {}) {
+  if (!bearer && ACCESS_CLIENT_ID && ACCESS_CLIENT_SECRET) {
+    return fn(accessHeaders());
+  }
+  const response = await request("/api/external_api/token", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...auth().headers },
+    body: JSON.stringify({ name: "contract-api-v2" }),
+  });
+  assert.equal(response.status, 200);
+  const { token } = await json(response);
+  assert.equal(typeof token?.token, "string");
+  try {
+    return await fn({ authorization: `Bearer ${token.token}` });
+  } finally {
+    const removed = await request(`/api/external_api/token/${encodeURIComponent(token.id)}`, {
+      method: "DELETE",
+      ...auth(),
+    });
+    assert.equal(removed.status, 200);
+  }
+}
+
+async function createExternalJobs(headers, body) {
+  const response = await request("/api/v2/jobs", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  const result = await json(response);
+  assert.equal(response.status, 200, JSON.stringify(result));
+  assert(Array.isArray(result.jobs), JSON.stringify(result));
+  return result;
+}
+
+async function externalJob(headers, jobId) {
+  const response = await request(`/api/v2/jobs/${encodeURIComponent(jobId)}`, { headers });
+  const view = await json(response);
+  assert.equal(response.status, 200, JSON.stringify(view));
+  assert.equal(view.job_id, jobId);
+  assert(["pending", "running", "succeeded", "partial", "failed", "blocked"].includes(view.status));
+  assert.equal(typeof view.raw_status, "string");
+  assert(Number.isInteger(view.attempts) && view.attempts >= 0);
+  if (view.progress) {
+    assert(Number.isFinite(view.progress.done) && view.progress.done >= 0);
+    if (view.progress.total !== undefined && view.progress.total !== null) {
+      assert(view.progress.total >= view.progress.done);
+    }
+    if (view.progress.percent !== undefined && view.progress.percent !== null) {
+      assert(view.progress.percent >= 0 && view.progress.percent <= 100);
+    }
+  }
+  return view;
+}
+
+async function waitForExternalJob(headers, jobId, accept, timeoutMs = 30_000) {
+  const deadline = Date.now() + timeoutMs;
+  let view;
+  do {
+    view = await externalJob(headers, jobId);
+    if (accept(view)) return view;
+    await delay(100);
+  } while (Date.now() < deadline);
+  throw new Error(`job ${jobId} did not reach the expected state: ${JSON.stringify(view)}`);
+}
+
+const externalTerminal = (view) =>
+  ["succeeded", "partial", "failed", "blocked"].includes(view.status);
 
 
 /**
@@ -680,6 +751,354 @@ await check("a token from /api/external_api/token opens the external API", async
     assert.equal(removed.status, 200, `status ${removed.status}`);
   }
 });
+
+await check("API v2 jobs rejects missing, wrong and UI-only credentials", async () => {
+  const credentials = [
+    {},
+    { authorization: "Bearer not-a-real-external-token" },
+    ...(TOKEN ? [{ authorization: `Bearer ${TOKEN}` }] : []),
+  ];
+  if (AUTH_REQUIRED) credentials.push({ cookie: await loginCookie() });
+  for (const headers of credentials) {
+    for (const [path, init] of [
+      ["/api/v2/jobs", {
+        method: "POST",
+        body: JSON.stringify({ kind: "update", targets: ["999999998"] }),
+      }],
+      ["/api/v2/jobs/not-a-real-job", {}],
+    ]) {
+      // Do not add the valid Access credential or follow its login redirect.
+      const response = await fetch(url(path), {
+        ...init,
+        headers: { "content-type": "application/json", ...headers },
+        redirect: "manual",
+      });
+      if (![401, 403, 302, 303, 307, 308].includes(response.status)) {
+        assert.fail(`${path} must deny UI-only/invalid credentials: ${response.status} ${await response.text()}`);
+      }
+      if (response.status === 401) {
+        assert.equal((await json(response)).error.code, "authentication_required");
+      } else {
+        await response.arrayBuffer();
+      }
+    }
+  }
+});
+
+await checkLocal("API v2 accepts external Bearer and Access credentials without a UI cookie", async () => {
+  let revokedHeaders;
+  await withExternalApi(async (headers) => {
+    revokedHeaders = headers;
+    const token = headers.authorization.slice("Bearer ".length);
+    const credentials = [
+      headers,
+      { authorization: `bearer ${token}` },
+      { "x-narou-api-token": token },
+      ...(ACCESS_CLIENT_ID && ACCESS_CLIENT_SECRET ? [
+        accessHeaders(),
+        { authorization: JSON.stringify({
+          "cf-access-client-id": ACCESS_CLIENT_ID,
+          "cf-access-client-secret": ACCESS_CLIENT_SECRET,
+        }) },
+      ] : []),
+    ];
+    for (const credential of credentials) {
+      // Raw fetch deliberately carries no admin cookie or automatic Access pair.
+      const response = await fetch(url("/api/v2/jobs"), {
+        method: "POST",
+        headers: { "content-type": "application/json", ...credential },
+        body: JSON.stringify({ kind: "download", targets: ["--force"] }),
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await json(response), { jobs: [], invalid: ["--force"] });
+      const missing = await fetch(url("/api/v2/jobs/not-a-real-job"), { headers: credential });
+      assert.equal(missing.status, 404);
+      assert.equal((await json(missing)).error.code, "not_found");
+    }
+  }, { bearer: true });
+  const revoked = await fetch(url("/api/v2/jobs"), {
+    method: "POST",
+    headers: { "content-type": "application/json", ...revokedHeaders },
+    body: JSON.stringify({ kind: "update", targets: ["999999998"] }),
+  });
+  assert.equal(revoked.status, 401, "revoking the external token must close the write endpoint");
+  assert.equal((await json(revoked)).error.code, "authentication_required");
+});
+
+await check("API v2 preserves v1 read formats, errors and MCP", async () => withExternalApi(async (headers) => {
+  const v1Index = await json(await request("/api/v1", { headers }));
+  const v2Index = await json(await request("/api/v2", { headers }));
+  for (const key of ["name", "version", "authentication", "formats"]) {
+    assert.deepEqual(v2Index[key], v1Index[key], key);
+  }
+  assert.deepEqual(
+    v2Index.endpoints.filter((item) => !item.path.startsWith("/api/v2/jobs"))
+      .map((item) => item.path.replace("/api/v2", "")),
+    v1Index.endpoints.map((item) => item.path.replace("/api/v1", "")),
+  );
+  assert(v2Index.endpoints.some((item) => item.path === "/api/v2/jobs"));
+  assert(v2Index.endpoints.some((item) => item.path === "/api/v2/jobs/{id}"));
+  for (const suffix of [
+    "/novels?limit=1", "/novels?limit=1&format=jsonl", "/novels?limit=1&format=xml",
+    "/tags", "/tags?format=jsonl", "/tags?format=xml",
+    "/novels/999999999", "/novels/999999999/toc", "/novels/999999999/sections",
+    "/novels/999999999/sections/1", "/novels/999999999/epub",
+    "/novels?format=yaml", "/novels?offset=-1", "/novels?novel_type=256",
+  ]) {
+    const v1 = await request(`/api/v1${suffix}`, { headers });
+    const v2 = await request(`/api/v2${suffix}`, { headers });
+    assert.equal(v2.status, v1.status, suffix);
+    assert.equal(v2.headers.get("content-type"), v1.headers.get("content-type"), suffix);
+    assert.equal(await v2.text(), await v1.text(), suffix);
+  }
+  const rpc = { jsonrpc: "2.0", id: "v2-contract", method: "tools/list" };
+  const mcp = async (version) => {
+    const response = await request(`/api/${version}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify(rpc),
+    });
+    assert.equal(response.status, 200);
+    return json(response);
+  };
+  const v2Tools = await mcp("v2");
+  assert.deepEqual(v2Tools, await mcp("v1"));
+  const toolNames = (v2Tools?.result?.tools ?? []).map((tool) => tool.name);
+  assert(toolNames.includes("create_job") && toolNames.includes("get_job_status"),
+    `MCP must expose the v2 job tools: ${toolNames}`);
+  // MCP のジョブツールは REST の /api/v2/jobs と同じアダプタを通る。
+  const rpcCall = async (method, params, id) => {
+    const response = await request("/api/v2/mcp", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    assert.equal(response.status, 200);
+    const payload = await json(response);
+    assert(!payload.error, JSON.stringify(payload.error));
+    return payload.result;
+  };
+  const mcpCreated = await rpcCall("tools/call", {
+    name: "create_job",
+    arguments: { kind: "download", targets: ["--force"] },
+  }, "mcp-create");
+  assert.equal(mcpCreated?.isError, false, JSON.stringify(mcpCreated));
+  const mcpCreatedBody = JSON.parse(mcpCreated.content[0].text);
+  assert.deepEqual(mcpCreatedBody.invalid, ["--force"]);
+  const mcpMissing = await rpcCall("tools/call", {
+    name: "get_job_status", arguments: { job_id: "not-a-real-job" },
+  }, "mcp-missing");
+  assert.equal(mcpMissing?.isError, true, "an unknown job id is a tool error");
+  for (const path of ["/novels", "/tags"]) {
+    for (const version of ["v1", "v2"]) {
+      const response = await request(`/api/${version}${path}`, { method: "POST", headers });
+      assert.equal(response.status, 405, `${version}${path}`);
+      await response.arrayBuffer();
+    }
+  }
+  const epubMethod = await request("/api/v2/novels/999999999/epub", { method: "POST", headers });
+  assert.equal(epubMethod.status, 405);
+  await epubMethod.arrayBuffer();
+}));
+
+await check("API v2 jobs validates the shared request and methods", async () => withExternalApi(async (headers) => {
+  for (const body of [
+    "{", JSON.stringify({ kind: "convert", targets: ["1"] }),
+    JSON.stringify({ kind: "download", targets: [] }),
+    JSON.stringify({ kind: "download", targets: Array(101).fill("n1234aa") }),
+    JSON.stringify({ kind: "update", targets: ["1"], force: "true" }),
+    JSON.stringify({ kind: "download", targets: [1] }),
+  ]) {
+    const response = await request("/api/v2/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...headers },
+      body,
+    });
+    assert.equal(response.status, 400, body);
+    assert.equal((await json(response)).error.code, "bad_request", body);
+  }
+  const invalid = await createExternalJobs(headers, { kind: "download", targets: ["--force"] });
+  assert.deepEqual(invalid.jobs, []);
+  assert.deepEqual(invalid.invalid, ["--force"]);
+  for (const method of ["GET", "HEAD", "PUT", "DELETE"]) {
+    const response = await request("/api/v2/jobs", { method, headers });
+    assert.equal(response.status, 405, method);
+    await response.arrayBuffer();
+  }
+  for (const method of ["POST", "PUT", "DELETE"]) {
+    const response = await request("/api/v2/jobs/not-a-real-job", { method, headers });
+    assert.equal(response.status, 405, method);
+    await response.arrayBuffer();
+  }
+  const missing = await request("/api/v2/jobs/not-a-real-job", { headers });
+  assert.equal(missing.status, 404);
+  assert.equal((await json(missing)).error.code, "not_found");
+  const head = await request("/api/v2/jobs/not-a-real-job", { method: "HEAD", headers });
+  assert.equal(head.status, 404);
+  assert.equal(head.headers.get("content-type"), "application/json");
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+  const old = await request("/api/v1/jobs", { method: "POST", headers });
+  assert.equal(old.status, 404, "v1 must not gain the v2 write endpoint");
+  await old.arrayBuffer();
+}));
+
+if (QUEUE_CHECKS) {
+  await check("API v2 jobs exposes real terminal failures without changing the UI ledger view", async () => withExternalApi(async (headers) => {
+    const target = `999${crypto.randomInt(100000000, 999999999)}`;
+    const created = await createExternalJobs(headers, { kind: "update", targets: [target] });
+    assert.equal(created.jobs.length, 1);
+    const entry = created.jobs[0];
+    assert.equal(entry.status, "queued");
+    const view = await waitForExternalJob(headers, entry.job_id, externalTerminal);
+    assert.equal(view.kind, "update");
+    assert.equal(view.target, target);
+    assert.equal(view.status, "failed", JSON.stringify(view));
+    assert.equal(view.raw_status, "permanent");
+    assert.equal(typeof view.error, "string");
+    assert(view.error.length > 0);
+    assert.deepEqual(view.results ?? [], []);
+    const legacy = await json(await request(`/api/jobs/${entry.job_id}`, auth()));
+    assert.equal(legacy.status, view.raw_status);
+    assert.equal(legacy.last_error, view.error);
+    assert.equal(legacy.raw_status, undefined, "the old UI endpoint keeps its existing shape");
+  }));
+
+  await checkLocal("API v2 jobs deduplicates active work and returns actual download/update results", async () => withExternalApi(async (headers) => {
+    const family = `apiv2-${crypto.randomBytes(6).toString("hex")}`;
+    const site = `${family}-book`;
+    const source = await startFamilySource({ family });
+    const target = `${source.origin}/${family}/${family}-book/`;
+    let novelId;
+    let activeJobId;
+    try {
+      const definition = familySiteDefinition({ family, novel: "book", port: source.port });
+      const stored = await request(`/api/sites/${site}`, {
+        method: "PUT", ...auth(), body: definition,
+      });
+      assert.equal(stored.status, 200);
+      assert.equal((await json(stored)).success, true);
+      source.hold();
+      const [first, second] = await Promise.all([
+        createExternalJobs(headers, { kind: "download", targets: [target, target, "--not-a-target"] }),
+        createExternalJobs(headers, { kind: "download", targets: [target] }),
+      ]);
+      assert.equal(first.jobs.length, 1);
+      assert.equal(second.jobs.length, 1);
+      assert.deepEqual(first.invalid, ["--not-a-target"]);
+      assert.deepEqual(first.duplicates, [target]);
+      assert.deepEqual([first.jobs[0].status, second.jobs[0].status].sort(), ["already_active", "queued"]);
+      assert.equal(first.jobs[0].job_id, second.jobs[0].job_id);
+      assert.equal(first.jobs[0].target, target);
+      activeJobId = first.jobs[0].job_id;
+      const running = await waitForExternalJob(headers, activeJobId, (view) => view.status === "running", 15_000);
+      assert.equal(running.kind, "download");
+      assert.equal(running.target, target);
+      assert.equal(running.raw_status, "running");
+      assert(running.attempts > 0);
+      assert.deepEqual(running.results ?? [], []);
+      const head = await request(`/api/v2/jobs/${activeJobId}`, { method: "HEAD", headers });
+      assert.equal(head.status, 200);
+      assert.equal((await head.arrayBuffer()).byteLength, 0);
+      source.release();
+      const completed = await waitForExternalJob(headers, activeJobId, externalTerminal);
+      activeJobId = undefined;
+      assert.equal(completed.status, "succeeded", JSON.stringify(completed));
+      assert.equal(completed.error, undefined);
+      assert.equal(completed.results?.length, 1);
+      const outcome = completed.results[0];
+      novelId = outcome.novel_id;
+      assert(Number.isInteger(novelId) && novelId > 0);
+      assert.equal(outcome.title, `${family} ${family}-book Story`);
+      assert.equal(outcome.status, "ok");
+      assert.deepEqual(outcome.new_sections, [{ index: "1", subtitle: "第1話" }]);
+      assert.equal(outcome.total_sections, 1);
+      assert.equal(outcome.updated_count, 1);
+      for (const suffix of ["", "/toc", "/sections", "/sections/1"]) {
+        const v1 = await request(`/api/v1/novels/${novelId}${suffix}`, { headers });
+        const v2 = await request(`/api/v2/novels/${novelId}${suffix}`, { headers });
+        assert.equal(v2.status, 200, suffix);
+        assert.equal(await v2.text(), await v1.text(), suffix);
+      }
+      // Repeated HEAD must not prepare EPUB bodies or retain heavy permits.
+      for (let count = 0; count < 2; count++) {
+        const epubHead = await request(`/api/v2//novels/${novelId}//epub`, { method: "HEAD", headers });
+        assert.equal(epubHead.status, 200);
+        assert.equal(epubHead.headers.get("content-type"), "application/epub+zip");
+        assert.equal((await epubHead.arrayBuffer()).byteLength, 0);
+      }
+      const epub = await request(`/api/v2/novels/${novelId}/epub`, { headers });
+      assert.equal(epub.status, 200);
+      const bytes = new Uint8Array(await epub.arrayBuffer());
+      assert.deepEqual([...bytes.slice(0, 4)], [0x50, 0x4b, 0x03, 0x04]);
+      const update = await createExternalJobs(headers, { kind: "update", targets: [String(novelId)] });
+      assert.equal(update.jobs[0].status, "queued");
+      activeJobId = update.jobs[0].job_id;
+      const unchanged = await waitForExternalJob(headers, activeJobId, externalTerminal);
+      activeJobId = undefined;
+      assert.equal(unchanged.status, "succeeded", JSON.stringify(unchanged));
+      assert.equal(unchanged.results?.[0]?.novel_id, novelId);
+      assert.equal(unchanged.results[0].status, "none");
+      assert.deepEqual(unchanged.results[0].new_sections ?? [], []);
+      assert.equal(unchanged.results[0].updated_count, 0);
+      const freeze = await request(`/api/novels/${novelId}/freeze`, { method: "POST", ...auth() });
+      assert.equal(freeze.status, 200);
+      await freeze.arrayBuffer();
+      const before = source.count();
+      const frozen = await createExternalJobs(headers, { kind: "update", targets: [String(novelId)] });
+      const skipped = await waitForExternalJob(headers, frozen.jobs[0].job_id, externalTerminal);
+      assert.equal(skipped.status, "partial", JSON.stringify(skipped));
+      assert.equal(typeof skipped.error, "string");
+      assert.equal(source.count(), before, "frozen updates must not fetch upstream");
+      const forced = await createExternalJobs(headers, { kind: "update", targets: [String(novelId)], force: true });
+      activeJobId = forced.jobs[0].job_id;
+      const resumed = await waitForExternalJob(headers, activeJobId, externalTerminal);
+      activeJobId = undefined;
+      assert.equal(resumed.status, "succeeded", JSON.stringify(resumed));
+      assert.equal(resumed.results?.[0]?.novel_id, novelId);
+      assert(source.count() > before, "force must bypass the existing frozen-target check");
+    } finally {
+      source.release();
+      try {
+        if (activeJobId) {
+          const settled = await waitForExternalJob(headers, activeJobId, externalTerminal);
+          novelId ??= settled.results?.[0]?.novel_id;
+        }
+        if (novelId) {
+          // download / force update が自動で投入した後続の Convert ジョブが
+          // 読取リースを保持したまま削除へ入ると 423 Locked になり、閉じた
+          // admission gate が残って後続の /api/list まで 503 になる。
+          const idleDeadline = Date.now() + 30_000;
+          while (Date.now() < idleDeadline) {
+            const q = await json(await request("/api/queue/status", auth()));
+            if (q.pending === 0 && q.running_count === 0) break;
+            await delay(100);
+          }
+          const removeDeadline = Date.now() + 15_000;
+          let removed;
+          while (true) {
+            removed = await request("/api/novels/remove", {
+              method: "POST", ...auth(),
+              body: JSON.stringify({ ids: [novelId], with_file: true }),
+            });
+            if (removed.status !== 423 || Date.now() >= removeDeadline) break;
+            await removed.arrayBuffer();
+            await delay(100);
+          }
+          assert.equal(removed.status, 200);
+          await removed.arrayBuffer();
+        }
+      } finally {
+        try {
+          const removed = await request(`/api/sites/${site}`, { method: "DELETE", ...auth() });
+          assert.equal(removed.status, 200);
+          await removed.arrayBuffer();
+        } finally {
+          await source.close();
+        }
+      }
+    }
+  }));
+}
 
 await check("HEAD preserves text and JSON error metadata without a body", async () => {
   for (const [path, status, contentType] of [

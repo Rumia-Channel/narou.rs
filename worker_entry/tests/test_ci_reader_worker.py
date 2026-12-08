@@ -141,6 +141,7 @@ class ReaderConfigTests(RenderCase):
             patterns,
             {
                 "app.example.invalid/api/v1*",
+                "app.example.invalid/api/v2*",
                 "app.example.invalid/api/read/v1*",
                 "app.example.invalid/api/novels*",
                 "app.example.invalid/api/virtual_novels*",

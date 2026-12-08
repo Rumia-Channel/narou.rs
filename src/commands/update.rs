@@ -668,6 +668,9 @@ fn print_status_messages(
     ) {
         sink.emit(Stream::Stdout, &line);
     }
+    // download と同じく、Web キュー経由では 1 件ごとの完了情報を親プロセス
+    // へ構造化イベントで返す (外部 API のジョブ結果の元データ)。
+    narou_rs::progress::emit_job_outcome(dl);
 }
 
 fn auto_convert(write: &narou_rs::application::novel_access::NovelWriteGuard, dl: &DownloadResult, no_open: bool) -> Result<(), String> {
