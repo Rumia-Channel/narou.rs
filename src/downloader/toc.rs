@@ -632,6 +632,28 @@ mod tests {
         assert_eq!(subtitles[1].subupdate.as_deref(), Some("2012年7月20日"));
     }
 
+    #[test]
+    fn akatsuki_subtitles_preserve_legacy_heading_and_ignore_unrelated_rows() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings
+            .iter()
+            .find(|s| s.domain == "www.akatsuki-novels.com")
+            .unwrap();
+        let toc_source = r#"
+<li class="recommendation"><a href="/stories/view/9/novel_id~8">別作品の話</a></li>
+<li class="archive font-bold"><b>旧形式の章</b></li>
+<li class="items-baseline justify-between"><a href="/stories/view/3/novel_id~2">第一話</a></li>
+<li class="pt-4 pb-2"><span class="text-xs">注記</span></li>
+<li class="relative items-baseline py-2"><a href="/stories/view/4/novel_id~2">第二話</a></li>
+"#;
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].index, "3");
+        assert_eq!(subtitles[0].chapter, "<b>旧形式の章</b>");
+        assert_eq!(subtitles[1].index, "4");
+        assert!(subtitles[1].chapter.is_empty());
+    }
+
     /// 1,000 話を超える作品のヘッダーは「全3,463話 ・完結 ・」のように桁区切り
     /// カンマが入る。\d+ だけの旧パターンでは nt / ga が取れず、完結判定が落ちる。
     #[test]
