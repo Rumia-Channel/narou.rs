@@ -1064,10 +1064,26 @@ if (QUEUE_CHECKS) {
           novelId ??= settled.results?.[0]?.novel_id;
         }
         if (novelId) {
-          const removed = await request("/api/novels/remove", {
-            method: "POST", ...auth(),
-            body: JSON.stringify({ ids: [novelId], with_file: true }),
-          });
+          // download / force update が自動で投入した後続の Convert ジョブが
+          // 読取リースを保持したまま削除へ入ると 423 Locked になり、閉じた
+          // admission gate が残って後続の /api/list まで 503 になる。
+          const idleDeadline = Date.now() + 30_000;
+          while (Date.now() < idleDeadline) {
+            const q = await json(await request("/api/queue/status", auth()));
+            if (q.pending === 0 && q.running_count === 0) break;
+            await delay(100);
+          }
+          const removeDeadline = Date.now() + 15_000;
+          let removed;
+          while (true) {
+            removed = await request("/api/novels/remove", {
+              method: "POST", ...auth(),
+              body: JSON.stringify({ ids: [novelId], with_file: true }),
+            });
+            if (removed.status !== 423 || Date.now() >= removeDeadline) break;
+            await removed.arrayBuffer();
+            await delay(100);
+          }
           assert.equal(removed.status, 200);
           await removed.arrayBuffer();
         }
