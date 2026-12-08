@@ -5,7 +5,7 @@
 //! ツールは外部 API の条件 (検索・絞り込み・出力形式) をそのまま引数で
 //! 受け取り、返り値は API と同じ JSON / JSON Lines / XML。v2 のジョブ API
 //! (`POST /api/v2/jobs` / `GET /api/v2/jobs/{id}`) に対応する `create_job` /
-//! `get_job_status` は、HTTP のハンドラと同じ [`ExternalJobService`] の
+//! `get_job_status` は、HTTP のハンドラと同じ [`ExternalJobService`](crate::application::job_status::ExternalJobService) の
 //! アダプタを通すので、どちらの面から投げても同じ結果になる。
 //!
 //! JSON-RPC 2.0 の実装で、HTTP 伝送 (native の `POST /api/v1/mcp` と

@@ -55,6 +55,17 @@ fn library(sqlite: bool) {
     let info = stdout(&run(root, &["api", "info"]));
     assert!(info.contains("/api/v1"), "{info}");
     assert!(info.contains("Bearer 認証"), "{info}");
+    // v1 の出力は残したまま、v2 のジョブ API と MCP を案内する。
+    for expected in [
+        "GET  /api/v1/novels",
+        "POST /api/v1/mcp",
+        "/api/v2",
+        "POST /api/v2/jobs",
+        "GET  /api/v2/jobs/{id}",
+        "POST /api/v2/mcp",
+    ] {
+        assert!(info.contains(expected), "{expected} is missing from api info:\n{info}");
+    }
 
     // The stored value is the inventory entry (YAML mode) or app_state
     // (SQLite mode); both keep the token so it can be inspected later.

@@ -3,13 +3,18 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
-## v0.7.0 (未リリース) — 外部 API v2 (取得・更新ジョブ)
+## v0.7.0 — 外部 API v2 (取得・更新ジョブ)
 
 - 外部公開 API に **v2** を追加しました。v1 の読み取り (一覧・目次・本文・EPUB) は `/api/v2` でも同じパス末尾・引数・出力形式で利用でき、新たに `POST /api/v2/jobs` (取得・更新の投入) と `GET /api/v2/jobs/{id}` (待機・実行中・完了の状態、話数の進捗、失敗理由、作品ごとの管理 ID と新着話一覧) を使えます (issue #63)。認証は従来の Bearer トークン (`narou api create`) のままです。仕様は [`docs/external-api.md`](docs/external-api.md) を参照してください。
 - Native (CLI と Web UI) と Workers の両方で同じ形式で利用でき、完了したジョブの結果はサーバー再起動後も保持されます。掲載日を返さないサイト定義の作品は、narou.rb と同じく更新のたびに本文を取得し直すため「変化なし」にならない点に注意してください。
 - MCP (`POST /api/v1/mcp`・`POST /api/v2/mcp`・stdIO の `narou_rs_mcp`) を API v2 ベースに拡張しました。従来の読み取りツールに加えて `create_job`（取得・更新ジョブの投入）と `get_job_status`（状態・進捗・新着話の結果）を使えます。HTTP の `/api/v2/jobs` と同じアダプタを通るため、どちらの面から操作しても同じ結果が返ります。stdIO 版で投入したジョブは `narou web` のキューワーカーが実行します（`narou web` が動いていなければ待機のまま残り、次回起動で処理されます）。
 - Web UI で「保存フォルダ・ファイルも一緒に削除する」を選んで削除した作品のフォルダが残ることがある不具合を修正しました (issue #65)。削除はオブジェクトの一覧を一度だけ取得して行います。
 - Pixiv で単話販売 (sl-4) の作品 URL が null の話をログイン必要として扱い、非ログイン時の一覧から落とさないようにしました。
+- Windows で `narou convert` に URL やファイル名に使えない文字を含むタイトルを渡したとき、ファイル存在確認が os error 123 (`InvalidFilename`) で失敗して変換できない問題を修正しました (issue #66)。
+- `POST /api/shutdown` で Web サーバーを終了したときにも `.narou/server.pid` を削除するようにし、古い PID・制御トークンが残らないようにしました。
+- S3 ストアへの移行・検証 (`narou illust s3-verify` 等) で、`.narou-transfer/` と `.narou-staging/` 配下の内部ファイルを挿絵の突き合わせ対象から除外し、正常に移行済みでも失敗扱いにならないようにしました (issue #64)。
+
+変更一覧は [v0.6.15...v0.7.0](https://github.com/Rumia-Channel/narou.rs/compare/v0.6.15...v0.7.0) を参照してください。
 
 ## v0.6.15 — 挿絵の JPEG 圧縮オプション・組み込みエンジン v0.2.0
 

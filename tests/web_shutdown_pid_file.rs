@@ -78,11 +78,11 @@ fn api_shutdown_removes_server_pid_file() {
         let mut token = None;
         for _ in 0..80 {
             std::thread::sleep(Duration::from_millis(250));
-            if let Ok(content) = std::fs::read_to_string(&pid_path) {
-                if let Some(value) = content.split_whitespace().nth(1) {
-                    token = Some(value.to_string());
-                    break;
-                }
+            if let Ok(content) = std::fs::read_to_string(&pid_path)
+                && let Some(value) = content.split_whitespace().nth(1)
+            {
+                token = Some(value.to_string());
+                break;
             }
         }
         let token = token.unwrap_or_else(|| {
