@@ -641,14 +641,14 @@ ZIP 書式・用途別ファイル表は [`docs/transfer-archive-format.md`](doc
 
 | エンドポイント | メソッド | Rust |
 |-------------|--------|------|
-| `/api/login` | GET | ✅ (サイト別・試行順つき一覧。値はマスク) |
+| `/api/login` | GET | ✅ (サイト別・試行順つき一覧 + 利用可能サイト候補。値はマスク) |
 | `/api/login` | DELETE | ✅ (全削除) |
 | `/api/login/import` | POST | ✅ (書き出しファイル取り込み、replace 対応) |
-| `/api/login/set` | POST | ✅ (サイトの資格情報を置き換え) |
-| `/api/login/add` | POST | ✅ (サイトの資格情報を末尾に追加) |
+| `/api/login/cookie` | POST | ✅ (開発者ツールからコピーした Cookie ヘッダーの直接登録) |
+| `/api/login/rename` | POST | ✅ (保存済みログインの表示名変更) |
 | `/api/login/order` | POST | ✅ (試行順の並替) |
-| `/api/login/{host}` | DELETE | ✅ (サイト単位で削除) |
-| `/api/login/{host}/{index}` | DELETE | ✅ (1 件だけ削除) |
+| `/api/login/{site}` | DELETE | ✅ (サイト単位で削除) |
+| `/api/login/{site}/{index}` | DELETE | ✅ (1 件だけ削除) |
 
 ### 6.3 凍結・削除 (バッチ)
 
@@ -914,10 +914,10 @@ Global タブの `self-update.variant` セレクトで、アップデート時�
 | 機能 | 実装 | 状態 |
 |------|------|------|
 | 保存済みサイトの一覧 | GET `/api/login` → `#login-hosts`。値はマスク表示、暗号化状態を併記 | ✅ |
-| 試行順の変更 | 各行の ↑↓ ボタン → POST `/api/login/order` | ✅ |
-| 1 件ずつ/サイト単位/全削除 | DELETE `/api/login/{host}/{index}`、`/api/login/{host}`、DELETE `/api/login` | ✅ |
+| 試行順の変更・名前変更 | 各行の ↑↓ ボタン → POST `/api/login/order`、「名前を変更」→ POST `/api/login/rename` | ✅ |
+| 1 件ずつ/サイト単位/全削除 | DELETE `/api/login/{site}/{index}`、`/api/login/{site}`、DELETE `/api/login` | ✅ |
+| Cookie ヘッダー直接登録 | サイト（ドメイン・URL・サイト名、候補補完つき）+ Cookie ヘッダー (+任意ラベル) → POST `/api/login/cookie`。先頭の `Cookie:` 除去・形式検証のうえ暗号化保存 | ✅ |
 | 書き出しファイル取り込み | ファイル選択またはテキスト貼付 + パスフレーズ → POST `/api/login/import`。「取り込みに含まれないサイトを削除」は `--replace` 相当 | ✅ |
-| Cookie 直接登録 | サイト + Cookie 文字列 (+任意ラベル) → POST `/api/login/set` (置き換え) / `/api/login/add` (追加) | ✅ |
 
 ### 8.4 新機能ツアー / ストレージ選択
 
