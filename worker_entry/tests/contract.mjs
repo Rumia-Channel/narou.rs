@@ -2222,6 +2222,11 @@ await check("GET /api/login lists sites without values", async () => {
   const body = await json(response);
   assert(response.status === 200, `status ${response.status}`);
   assert(Array.isArray(body.data?.sites), "sites must be an array");
+  assert(Array.isArray(body.data?.available_sites), "available_sites must be an array");
+  assert(
+    body.data.available_sites.some((entry) => entry.site === "www.alphapolis.co.jp"),
+    "available_sites must include bundled sites",
+  );
   assert(typeof body.data?.sites_count === "number", "sites_count must be a number");
   assert(typeof body.data?.logins_count === "number", "logins_count must be a number");
   assert(
@@ -2313,6 +2318,49 @@ await check("DELETE /api/login/{site}/{index} removes a site's last login", asyn
     !sites.some((entry) => entry.site === LOGIN_EXTRA_SITE),
     `site should be gone: ${JSON.stringify(body)}`,
   );
+});
+
+await check("POST /api/login/cookie stores a DevTools Cookie header without echoing values", async () => {
+  if (!(await loginWritable())) return;
+  const secretToken = "contract-devtools-waf-secret";
+  const secretSession = "contract-devtools-sid-secret";
+  // Reject malformed / Set-Cookie headers without echoing the secret.
+  const bad = await request("/api/login/cookie", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...auth().headers },
+    body: JSON.stringify({
+      site: "alphapolis.co.jp",
+      cookie: `Set-Cookie: sid=${secretSession}; Path=/; HttpOnly`,
+    }),
+  });
+  assert(bad.status === 200, `status ${bad.status}`);
+  const badBody = await json(bad);
+  assert(badBody.success === false, `Set-Cookie must be rejected: ${JSON.stringify(badBody)}`);
+  assert(!JSON.stringify(badBody).includes(secretSession), "error must not echo secret");
+
+  // Accept a copied Cookie header (with leading `Cookie:`) and resolve to canonical site.
+  try {
+    const response = await request("/api/login/cookie", {
+      method: "POST",
+      headers: { "content-type": "application/json", ...auth().headers },
+      body: JSON.stringify({
+        site: "alphapolis.co.jp",
+        cookie: `Cookie: aws-waf-token=${secretToken}; sid=${secretSession}`,
+        name: "DevTools",
+      }),
+    });
+    assert(response.status === 200, `status ${response.status}`);
+    const body = await json(response);
+    assert(body.success === true, `cookie paste must succeed: ${JSON.stringify(body).slice(0, 200)}`);
+    const raw = JSON.stringify(body);
+    assert(!raw.includes(secretToken) && !raw.includes(secretSession), "cookie values must stay hidden");
+    const entry = (body.data?.sites ?? []).find((s) => s.site === "www.alphapolis.co.jp");
+    assert(entry, `canonical site missing: ${raw}`);
+    assert(entry.logins.some((login) => login.label === "DevTools"), `label missing: ${raw}`);
+  } finally {
+    const cleared = await request("/api/login/www.alphapolis.co.jp", { method: "DELETE", ...auth() });
+    await cleared.arrayBuffer();
+  }
 });
 
 await check("the retired direct-cookie routes stay unavailable", async () => {

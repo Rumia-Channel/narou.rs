@@ -3,9 +3,12 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
-## 未リリース
+## v0.7.1 (未リリース) — Web UI からの Cookie 直接登録と仮想ディスプレイ対応
 
 - Native Web UI で並列実行を有効にした場合に、新規取得・個別更新後の自動変換ジョブが消える問題を修正しました (issue #67)。
+- Web UI の「設定 → ログイン」タブから、ブラウザの開発者ツールでコピーした `Cookie` 要求ヘッダーをそのまま貼り付けて登録できるようになりました (`POST /api/login/cookie`、issue #61)。先頭の `Cookie:` 接頭辞は自動で取り除き、サイト定義（URL・ドメイン・サイト名）へ解決したうえで暗号化して保存します。登録後は従来どおりマスク表示され、Native と Workers の両方で利用できます。
+- サイトのブラウザ確認トークン自動更新を、環境変数 `NAROU_RS_BROWSER_TOKEN` に加えて設定 `download.browser-token`（`narou setting download.browser-token=true` または Web UI「設定 → 詳細」タブ）からも有効化できるようになりました (Native のみ、既定はオフ、issue #61)。環境変数が明示されている場合は環境変数が優先されます。
+- Linux 等の画面なし環境 (`DISPLAY` と `WAYLAND_DISPLAY` が未設定) でブラウザ確認トークンを更新する際、システムに `xvfb-run` があれば自動で `xvfb-run -a` 経由の仮想ディスプレイ上で Chromium を起動するようにしました (issue #61)。`narou web` 自体を手動で `xvfb-run` 越しに起動しなくても、Web UI からの新規追加・更新・自動アップデートでブラウザ確認に対応できます（CAPTCHA は自動処理しません）。
 
 ## v0.7.0 — 外部 API v2 (取得・更新ジョブ)
 

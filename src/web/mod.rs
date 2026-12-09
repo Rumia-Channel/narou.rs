@@ -718,6 +718,7 @@ pub fn create_router(state: AppState) -> Router {
             axum::routing::delete(virtual_novels::api_virtual_remove),
         )
         .route("/api/login/import", post(login::login_import))
+        .route("/api/login/cookie", post(login::login_add_cookie))
         .route("/api/login/rename", post(login::login_rename))
         .route("/api/login/order", post(login::login_order))
         .route("/api/login/{site}", delete(login::login_clear_site))

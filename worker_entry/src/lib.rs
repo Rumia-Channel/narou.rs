@@ -291,6 +291,7 @@ async fn route(req: Request, env: Env, path: String) -> Result<Response> {
         "/api/update_by_tag" => webui::job_actions::handle(req, env).await,
         "/api/update_general_lastup" => webui::job_actions::handle(req, env).await,
         "/api/login/import" => webui::login_actions::handle(req, env).await,
+        "/api/login/cookie" => webui::login_actions::handle(req, env).await,
         "/api/login/rename" => webui::login_actions::handle(req, env).await,
         "/api/login/order" => webui::login_actions::handle(req, env).await,
         "/api/queue/clear" => webui::queue_actions::handle(req, env).await,

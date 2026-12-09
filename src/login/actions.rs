@@ -12,10 +12,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::error::Result;
+use crate::downloader::site_setting::SiteSetting;
+use crate::error::{NarouError, Result};
 use crate::login::{apply_import_name, parse_export};
-use crate::platform::cookie_store::{CONCURRENT_EDIT_MESSAGE, replace_site_groups};
-use crate::platform::{CookieStore, LoginGroup, normalize_cookie_host};
+use crate::platform::cookie_store::{
+    CONCURRENT_EDIT_MESSAGE, cookie_host_for_url, format_cookie_header, replace_site_groups,
+    site_for_host_with,
+};
+use crate::platform::{CookieStore, HostCookie, LoginGroup, normalize_cookie_host};
 
 /// Message for an envelope that carries no logins.
 pub const IMPORT_EMPTY_MESSAGE: &str = "書き出しファイルにログイン情報が含まれていません";
@@ -249,6 +253,239 @@ pub async fn clear_all_logins(store: &dyn CookieStore) -> std::result::Result<St
     Ok(format!("ログイン情報をすべて削除しました ({count} サイト)"))
 }
 
+/// Plan for storing a Cookie header pasted directly from browser DevTools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookiePastePlan {
+    /// Canonical site key (the matched site definition's domain).
+    pub site: String,
+    /// Request host the pasted cookies are stored under.
+    pub host: String,
+    /// Number of `name=value` cookie pairs accepted.
+    pub cookie_count: usize,
+    /// Ready-to-merge login group.
+    pub group: LoginGroup,
+}
+
+impl CookiePastePlan {
+    /// Message for a cookie paste that left `stored` sites in the store.
+    pub fn success_message(&self, stored: usize) -> String {
+        format!(
+            "{} の Cookie ({} 件) を登録しました (保存済み {stored} サイト)",
+            self.site, self.cookie_count
+        )
+    }
+}
+
+/// Resolve a user-entered site target (URL, domain, or site name) and sanitize
+/// a raw `Cookie:` header copied from browser DevTools.
+///
+/// The raw cookie value is never embedded in error messages.
+pub fn plan_cookie_paste(
+    settings: &[SiteSetting],
+    target: &str,
+    raw_cookie: &str,
+    name: Option<&str>,
+    added_at: Option<String>,
+) -> Result<CookiePastePlan> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(NarouError::Login(
+            "サイト (ドメイン・URL・サイト名) を指定してください".to_string(),
+        ));
+    }
+    let setting = resolve_site_setting(settings, target)?;
+    let pairs = parse_pasted_cookie_header(raw_cookie)?;
+    let site = setting.domain.to_ascii_lowercase();
+    let host = cookie_host_for_url(target)
+        .filter(|candidate| site_for_host_with(settings, candidate) == site)
+        .unwrap_or_else(|| site.clone());
+    let normalized = format_cookie_header(&pairs);
+    let label = name
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let group = LoginGroup::new(
+        site.clone(),
+        vec![HostCookie {
+            host: host.clone(),
+            cookie: normalized,
+        }],
+    )
+    .with_label(label)
+    .with_added_at(added_at);
+    Ok(CookiePastePlan {
+        site,
+        host,
+        cookie_count: pairs.len(),
+        group,
+    })
+}
+
+/// Persist a pasted Cookie header by merging it into the cookie store.
+pub async fn save_pasted_cookie(
+    store: &dyn CookieStore,
+    plan: &CookiePastePlan,
+) -> std::result::Result<String, String> {
+    let mut map = BTreeMap::new();
+    map.insert(plan.site.clone(), vec![plan.group.clone()]);
+    let stored = store
+        .merge_all_groups(&map)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(plan.success_message(stored))
+}
+
+/// Site suggestions for the Web UI Cookie paste form (sites with login or
+/// browser-token support listed first, then alphabetically by domain).
+pub fn available_login_sites(settings: &[SiteSetting]) -> Vec<serde_json::Value> {
+    let mut by_domain: BTreeMap<String, (&str, bool)> = BTreeMap::new();
+    for setting in settings {
+        let domain = setting.domain.to_ascii_lowercase();
+        let has_login = setting.login_url().is_some()
+            || setting.login_pattern.is_some()
+            || setting.browser_token.is_some();
+        by_domain
+            .entry(domain)
+            .and_modify(|entry| entry.1 |= has_login)
+            .or_insert((setting.sitename.as_str(), has_login));
+    }
+    let mut rows: Vec<(String, &str, bool)> = by_domain
+        .into_iter()
+        .map(|(domain, (name, has_login))| (domain, name, has_login))
+        .collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    rows.into_iter()
+        .map(|(site, name, has_login)| {
+            serde_json::json!({
+                "site": site,
+                "name": name,
+                "has_login": has_login,
+            })
+        })
+        .collect()
+}
+
+/// Match a URL, domain, host, or site name against the effective site definitions.
+fn resolve_site_setting<'a>(
+    settings: &'a [SiteSetting],
+    target: &str,
+) -> Result<&'a SiteSetting> {
+    if settings.is_empty() {
+        return Err(NarouError::Login(
+            "サイト定義 (webnovel/*.yaml) が見つかりません".to_string(),
+        ));
+    }
+    let lower = target.to_ascii_lowercase();
+    settings
+        .iter()
+        .find(|setting| setting.matches_url(target) || setting.matches_author_url(target))
+        .or_else(|| {
+            settings
+                .iter()
+                .find(|setting| setting.domain.eq_ignore_ascii_case(&lower))
+        })
+        .or_else(|| {
+            settings
+                .iter()
+                .find(|setting| setting.sitename.eq_ignore_ascii_case(target))
+        })
+        .or_else(|| {
+            let host = cookie_host_for_url(target);
+            let key = site_for_host_with(settings, host.as_deref().unwrap_or(&lower));
+            settings
+                .iter()
+                .find(|setting| setting.domain.eq_ignore_ascii_case(&key))
+        })
+        .ok_or_else(|| {
+            NarouError::Login(format!("{target} に対応するサイト定義が見つかりません"))
+        })
+}
+
+/// Parse and validate a `Cookie:` request header value copied from DevTools.
+fn parse_pasted_cookie_header(raw: &str) -> Result<Vec<(String, String)>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(NarouError::Login("Cookie ヘッダーを入力してください".to_string()));
+    }
+    if trimmed.len() >= "set-cookie:".len()
+        && trimmed[.."set-cookie:".len()].eq_ignore_ascii_case("set-cookie:")
+    {
+        return Err(NarouError::Login(
+            "Set-Cookie ではなく、要求ヘッダー (Request Headers) の Cookie ヘッダーを貼り付けてください"
+                .to_string(),
+        ));
+    }
+    let body = if trimmed.len() >= "cookie:".len()
+        && trimmed[.."cookie:".len()].eq_ignore_ascii_case("cookie:")
+    {
+        trimmed["cookie:".len()..].trim()
+    } else {
+        trimmed
+    };
+    if body.is_empty() {
+        return Err(NarouError::Login("Cookie ヘッダーを入力してください".to_string()));
+    }
+    if body.chars().any(char::is_control) {
+        return Err(NarouError::Login(
+            "Cookie ヘッダーに改行や制御文字は含められません".to_string(),
+        ));
+    }
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for segment in body.split(';') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = segment.split_once('=') else {
+            return Err(NarouError::Login(
+                "Cookie の形式が不正です (名前=値; 名前2=値2 の形式で入力してください)".to_string(),
+            ));
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if !is_valid_cookie_name(name) {
+            return Err(NarouError::Login("Cookie 名の形式が不正です".to_string()));
+        }
+        match pairs.iter_mut().find(|(existing, _)| existing == name) {
+            Some(existing) => existing.1 = value.to_string(),
+            None => pairs.push((name.to_string(), value.to_string())),
+        }
+    }
+    if pairs.is_empty() {
+        return Err(NarouError::Login(
+            "有効な Cookie (名前=値) が見つかりませんでした".to_string(),
+        ));
+    }
+    Ok(pairs)
+}
+
+/// RFC 7230 HTTP token characters permitted in a cookie name.
+fn is_valid_cookie_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|byte| {
+            byte.is_ascii_graphic()
+                && !matches!(
+                    byte,
+                    b'(' | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b':'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
+}
+
 /// `{site} の {index} 番目のログイン情報はありません` (position shown 1-based).
 fn missing_login_message(site: &str, index: usize) -> String {
     format!("{site} の {} 番目のログイン情報はありません", index + 1)
@@ -439,6 +676,119 @@ mod tests {
             assert!(!replaced.contains_key("other.example"));
             clear_all_logins(&store).await.unwrap();
             assert!(store.list_groups().await.unwrap().is_empty());
+        });
+    }
+
+    fn sample_sites() -> Vec<SiteSetting> {
+        let yaml = concat!(
+            "name: アルファポリス\n",
+            "sitename: アルファポリス\n",
+            "domain: www.alphapolis.co.jp\n",
+            "top_url: https://www.alphapolis.co.jp\n",
+            "toc_url: https://www.alphapolis.co.jp/novel/\\k<ncode>\n",
+            "url: https://www\\.alphapolis\\.co\\.jp/novel/(?<ncode>\\d+/\\d+)\n",
+            "title: (?<title>.+)\n",
+            "author: (?<author>.+)\n",
+            "subtitles: (?<href>.+)\n",
+            "body: (?<body>.+)\n",
+            "login_url: https://www.alphapolis.co.jp/login\n",
+        );
+        let plain = concat!(
+            "name: テストサイト\n",
+            "sitename: テストサイト\n",
+            "domain: plain.example.test\n",
+            "top_url: https://plain.example.test\n",
+            "toc_url: https://plain.example.test/\\k<ncode>\n",
+            "url: https://plain\\.example\\.test/(?<ncode>\\d+)\n",
+            "title: (?<title>.+)\n",
+            "author: (?<author>.+)\n",
+            "subtitles: (?<href>.+)\n",
+            "body: (?<body>.+)\n",
+        );
+        SiteSetting::load_bundled(&[yaml, plain]).unwrap()
+    }
+
+    #[test]
+    fn plan_cookie_paste_resolves_site_strips_prefix_and_sanitizes() {
+        let sites = sample_sites();
+        for target in [
+            "www.alphapolis.co.jp",
+            "alphapolis.co.jp",
+            "アルファポリス",
+            "https://www.alphapolis.co.jp/novel/123/456",
+        ] {
+            let plan = plan_cookie_paste(
+                &sites,
+                target,
+                "  Cookie: aws-waf-token=tok123==; sid=first; sid=second;  \n",
+                Some(" Firefox "),
+                Some("2026-12-08T00:00:00Z".to_string()),
+            )
+            .unwrap();
+            assert_eq!(plan.site, "www.alphapolis.co.jp", "{target}");
+            assert_eq!(plan.host, "www.alphapolis.co.jp", "{target}");
+            assert_eq!(plan.cookie_count, 2, "{target}");
+            assert_eq!(plan.group.display_name(), "Firefox");
+            assert_eq!(
+                plan.group.merged_cookie(),
+                "aws-waf-token=tok123==; sid=second"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_cookie_paste_rejects_malformed_or_injected_input_without_echoing_secret() {
+        let sites = sample_sites();
+        let secret = "SUPER_SECRET_TOKEN_VALUE";
+        for bad_cookie in [
+            "",
+            "Cookie:   ",
+            &format!("Set-Cookie: sid={secret}; Path=/; HttpOnly"),
+            &format!("sid={secret}\r\nX-Injected: 1"),
+            &format!("sid={secret}\nother=2"),
+            &format!("not_a_pair_{secret}"),
+            &format!("bad name={secret}"),
+        ] {
+            let err = plan_cookie_paste(&sites, "www.alphapolis.co.jp", bad_cookie, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains(secret), "error leaked cookie value: {err}");
+        }
+        assert!(plan_cookie_paste(&sites, "", "sid=1", None, None).is_err());
+        assert!(plan_cookie_paste(&sites, "unknown.example.invalid", "sid=1", None, None).is_err());
+    }
+
+    #[test]
+    fn save_pasted_cookie_merges_and_lists_available_sites_with_login_first() {
+        let sites = sample_sites();
+        let listed = available_login_sites(&sites);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0]["site"], "www.alphapolis.co.jp");
+        assert_eq!(listed[0]["has_login"], true);
+        assert_eq!(listed[1]["site"], "plain.example.test");
+        assert_eq!(listed[1]["has_login"], false);
+
+        futures::executor::block_on(async {
+            let store = crate::platform::mocks::MemoryCookieStore::default();
+            let plan = plan_cookie_paste(
+                &sites,
+                "alphapolis.co.jp",
+                "aws-waf-token=secret_val; sid=abc",
+                Some("LXC"),
+                None,
+            )
+            .unwrap();
+            let message = save_pasted_cookie(&store, &plan).await.unwrap();
+            assert!(message.contains("www.alphapolis.co.jp"));
+            assert!(message.contains("2 件"));
+            assert!(!message.contains("secret_val"));
+            let stored = store.list_groups().await.unwrap();
+            assert_eq!(stored["www.alphapolis.co.jp"].len(), 1);
+            assert_eq!(stored["www.alphapolis.co.jp"][0].display_name(), "LXC");
+            assert_eq!(
+                stored["www.alphapolis.co.jp"][0].merged_cookie(),
+                "aws-waf-token=secret_val; sid=abc"
+            );
         });
     }
 }
