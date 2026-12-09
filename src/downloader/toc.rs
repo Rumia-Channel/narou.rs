@@ -570,6 +570,108 @@ mod tests {
         assert_eq!(&caps["ncode"], "10");
     }
 
+    /// 現在のアカツキの目次: 話の <li> は relative grid … items-baseline …
+    /// (justify-between 無し)、章・節は内側の <span> に font-bold / font-medium
+    /// を持つ。旧 class のままの定義では 1 話も拾えず「閲覧できる話が無い」で
+    /// 取得が見送られるため、現行マークアップをそのまま fixture にして固定する。
+    #[test]
+    fn akatsuki_subtitles_parse_current_episode_li_markup() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings
+            .iter()
+            .find(|s| s.domain == "www.akatsuki-novels.com")
+            .unwrap();
+        let toc_source = r#"
+<ol class="mt-3 divide-y divide-border">
+  <li class="pt-4 pb-1">
+    <span class="text-sm font-bold">第一部</span>
+  </li>
+  <li class="pt-3 pb-1">
+    <span class="text-sm font-medium text-muted">序章　～桃園の誓い～</span>
+  </li>
+  <li class="relative grid min-h-11 grid-cols-[2rem_minmax(0,1fr)] items-baseline gap-x-2 gap-y-0.5 py-2 hover:bg-hover sm:grid-cols-[2rem_minmax(0,1fr)_auto]">
+    <span class="text-right text-xs text-subtle tabular-nums">1</span>
+    <span class="min-w-0">
+      <a href="/stories/view/2/novel_id~2"
+         class="after:absolute after:inset-0 after:content-[''] hover:text-brand-600 dark:hover:text-brand-300">序　～死、そして新たなる生～</a>
+    </span>
+    <span class="col-start-2 flex flex-wrap items-baseline gap-x-2 text-xs text-subtle tabular-nums">
+      <span class="hidden w-[6.5em] text-right sm:inline-block">4,936文字</span>
+      <span class="whitespace-nowrap sm:w-[8.5em] sm:text-right">
+        <time datetime="2012-07-14"><span class="hidden sm:inline">2012年7月14日</span></time>
+      </span>
+    </span>
+  </li>
+  <li class="relative grid min-h-11 grid-cols-[2rem_minmax(0,1fr)] items-baseline gap-x-2 gap-y-0.5 py-2 hover:bg-hover sm:grid-cols-[2rem_minmax(0,1fr)_auto]">
+    <span class="text-right text-xs text-subtle tabular-nums">2</span>
+    <span class="min-w-0">
+      <a href="/stories/view/1450/novel_id~2"
+         class="after:absolute after:inset-0 after:content-[''] hover:text-brand-600 dark:hover:text-brand-300">第二話</a>
+    </span>
+    <span class="col-start-2 flex flex-wrap items-baseline gap-x-2 text-xs text-subtle tabular-nums">
+      <time datetime="2012-07-20"><span class="hidden sm:inline">2012年7月20日</span></time>
+    </span>
+  </li>
+</ol>
+"#;
+
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].chapter, "第一部");
+        assert_eq!(subtitles[0].subchapter, "序章　～桃園の誓い～");
+        assert_eq!(subtitles[0].index, "2");
+        assert_eq!(subtitles[0].subtitle, "序　～死、そして新たなる生～");
+        assert_eq!(
+            subtitles[0].href,
+            "/stories/view/2/novel_id~2".to_string()
+        );
+        assert_eq!(subtitles[0].subupdate.as_deref(), Some("2012年7月14日"));
+        assert_eq!(subtitles[1].index, "1450");
+        assert_eq!(subtitles[1].subtitle, "第二話");
+        assert_eq!(subtitles[1].subupdate.as_deref(), Some("2012年7月20日"));
+    }
+
+    #[test]
+    fn akatsuki_subtitles_preserve_legacy_heading_and_ignore_unrelated_rows() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings
+            .iter()
+            .find(|s| s.domain == "www.akatsuki-novels.com")
+            .unwrap();
+        let toc_source = r#"
+<li class="recommendation"><a href="/stories/view/9/novel_id~8">別作品の話</a></li>
+<li class="archive font-bold"><b>旧形式の章</b></li>
+<li class="items-baseline justify-between"><a href="/stories/view/3/novel_id~2">第一話</a></li>
+<li class="pt-4 pb-2"><span class="text-xs">注記</span></li>
+<li class="relative items-baseline py-2"><a href="/stories/view/4/novel_id~2">第二話</a></li>
+"#;
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].index, "3");
+        assert_eq!(subtitles[0].chapter, "<b>旧形式の章</b>");
+        assert_eq!(subtitles[1].index, "4");
+        assert!(subtitles[1].chapter.is_empty());
+    }
+
+    /// 1,000 話を超える作品のヘッダーは「全3,463話 ・完結 ・」のように桁区切り
+    /// カンマが入る。\d+ だけの旧パターンでは nt / ga が取れず、完結判定が落ちる。
+    #[test]
+    fn akatsuki_novel_type_accepts_comma_separated_episode_count() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings
+            .iter()
+            .find(|s| s.domain == "www.akatsuki-novels.com")
+            .unwrap();
+        let toc_source = r#"<p class="mt-3 text-xs text-subtle">全3,463話 ・完結 ・<a href="/novels/view/26333">作品情報</a></p>"#;
+
+        let nt = futures::executor::block_on(setting.resolve_info_pattern("nt", toc_source));
+        assert_eq!(nt.as_deref(), Some("完結"));
+        let ga = futures::executor::block_on(setting.resolve_info_pattern("ga", toc_source));
+        assert_eq!(ga.as_deref(), Some("3,463"));
+        assert_eq!(setting.get_novel_type_from_string("完結"), (1, true));
+    }
+
     #[test]
     fn multipage_reports_a_partial_listing_from_any_page() {
         // 目次は複数ページに分かれるので、2 ページ目以降の目印も拾う。
