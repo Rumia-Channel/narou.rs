@@ -2328,6 +2328,9 @@ await check("POST /api/login/cookie stores a DevTools Cookie header without echo
   // このサイトは実在サイトなので、配備先に既存のログインが残っている
   // ことがある。後片付けで既存分を消さないよう、登録前に ID を控える。
   const before = await json(await request("/api/login", auth()));
+  // 事前の一覧が読めないと既存ログインを保護できないので、テスト自体を
+  // 中断する (後片付けが既存分を「新規」と誤認して削除するため)。
+  assert(before.success === true, `login status must be readable: ${JSON.stringify(before).slice(0, 200)}`);
   const beforeSite = (before.data?.sites ?? []).find((s) => s.site === SITE);
   const preexistingIds = new Set((beforeSite?.logins ?? []).map((login) => login.id));
   // Reject malformed / Set-Cookie headers without echoing the secret.

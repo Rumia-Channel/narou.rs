@@ -658,6 +658,9 @@ async fn api_tags(
         Ok(format) => format,
         Err(response) => return response,
     };
+    // 一覧・作品情報と同じく、タグ集計の前にも旧データの属性分類を
+    // 初期化する (読み取り専用 reader では no-op)。
+    super::metadata::initialize_attributes(env).await?;
     let repository = super::metadata::primary_novels(env)?;
     match repository.tags().await {
         Ok(tags) => {
@@ -694,6 +697,9 @@ async fn api_mcp(
             .with_status(400));
         }
     };
+    // MCP の一覧・タグ集計も HTTP の /api/v1/novels と同じく、旧データの
+    // 属性分類を初期化してから応答する (読み取り専用 reader では no-op)。
+    super::metadata::initialize_attributes(env).await?;
     let server = McpServer::new(&services.external_api)
         .with_jobs(std::sync::Arc::new(crate::external_jobs::WorkerExternalJobService::new(env.clone())));
     let mut scope = services.external_api.read_scope("mcp-content");

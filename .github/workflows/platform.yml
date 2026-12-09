@@ -136,6 +136,9 @@ jobs:
         run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
       - run: cargo check -p narou_rs --all-targets --features lite
       - run: cargo test -p narou_rs --lib --test virtual_novel --features lite
+      # `digest_cancellation` の自動変換テストは `lite` feature 専用
+      # (組み込みエンジンで EPUB 生成まで見る) なので、ここで実行する。
+      - run: cargo test -p narou_rs --test digest_cancellation --features lite -- --test-threads=1
       # Verify the GPL (embedded AozoraEpub3_Lite) binary links.
       - run: cargo build -p narou_rs --bin narou_rs --features lite
 

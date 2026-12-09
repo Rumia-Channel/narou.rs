@@ -689,8 +689,14 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
     try {
       const result = await action();
       assertApiSuccess(result, fallbackMessage);
-      await refreshLoginHosts(result.data);
-      showToast(result.message || 'ログイン情報を更新しました', 'success');
+      // ここ以降の失敗は「操作は成功したが一覧の再読み込みに失敗した」
+      // 場合なので、一覧は古いまま (loginListStale = true) にする。
+      try {
+        await refreshLoginHosts(result.data);
+        showToast(result.message || 'ログイン情報を更新しました', 'success');
+      } catch (e) {
+        showToast('保存は成功しましたが、一覧の再読み込みに失敗しました: ' + e.message, 'error');
+      }
       return result;
     } catch (e) {
       showToast(e.message, 'error');
