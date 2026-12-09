@@ -3,6 +3,10 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
+## 未リリース
+
+- Native Web UI で並列実行を有効にした場合に、新規取得・個別更新後の自動変換ジョブが消える問題を修正しました (issue #67)。
+
 ## v0.7.0 — 外部 API v2 (取得・更新ジョブ)
 
 - 外部公開 API に **v2** を追加しました。v1 の読み取り (一覧・目次・本文・EPUB) は `/api/v2` でも同じパス末尾・引数・出力形式で利用でき、新たに `POST /api/v2/jobs` (取得・更新の投入) と `GET /api/v2/jobs/{id}` (待機・実行中・完了の状態、話数の進捗、失敗理由、作品ごとの管理 ID と新着話一覧) を使えます (issue #63)。認証は従来の Bearer トークン (`narou api create`) のままです。仕様は [`docs/external-api.md`](docs/external-api.md) を参照してください。
