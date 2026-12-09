@@ -28,6 +28,48 @@ use crate::db_handle::DbHandle;
 mod creation;
 pub(crate) use creation::ancestors;
 
+#[path = "d1_external_metadata.rs"]
+mod external_metadata;
+
+enum MetadataView {
+    WebList,
+    RawList,
+    ExternalList,
+    ExternalNovel,
+}
+
+#[derive(Deserialize)]
+struct MetadataIdentity {
+    sitename: String,
+    file_title: String,
+    use_subdirectory: i64,
+}
+
+struct ClosedMetadataGates(HashSet<String>);
+
+impl ClosedMetadataGates {
+    const SELECT: &str = "SELECT prefix FROM novel_access_gates WHERE closed=1";
+
+    fn from_result(result: D1Result) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct ClosedGate { prefix: String }
+        Ok(Self(result.results::<ClosedGate>().map_err(worker_error)?
+            .into_iter().map(|gate| gate.prefix).collect()))
+    }
+
+    fn check(&self, sitename: &str, file_title: &str, use_subdirectory: bool) -> Result<()> {
+        if !self.0.is_empty() {
+            let keys = narou_rs::platform::NovelObjectKeys::new(sitename, file_title, use_subdirectory)?;
+            if self.0.contains(keys.prefix().as_ref()) {
+                return Err(narou_rs::platform::access_fence::gate_closed_error(
+                    &narou_rs::platform::ObjectPrefix::from(keys.prefix().clone()),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// D1 tolerates much larger statement payloads than the native store's
 /// `novel_codec::MAX_EXTRA_FIELDS_BYTES`; keep the historical D1 cap.
 const MAX_EXTRA_FIELDS_BYTES: usize = 1_900_000;
@@ -176,72 +218,140 @@ impl D1NovelRepository {
     pub(crate) async fn web_list_snapshot(
         &self, query: NovelQuery, raw_members: Option<String>,
     ) -> Result<Option<narou_rs::platform::repository::NovelMetadataPage>> {
+        Ok(self.metadata_snapshot(query, raw_members, MetadataView::WebList).await?
+            .map(|(page, _)| page))
+    }
+
+    pub(crate) async fn raw_list_snapshot(
+        &self, query: NovelQuery,
+    ) -> Result<narou_rs::platform::repository::NovelMetadataPage> {
+        self.metadata_snapshot(query, None, MetadataView::RawList).await?
+            .map(|(page, _)| page).ok_or_else(|| worker_error("missing raw list snapshot"))
+    }
+
+    pub(crate) async fn metadata_record(&self, id: NovelId) -> Result<Option<NovelRecord>> {
+        let primary = self.primary();
+        let results = primary.db.batch(vec![
+            primary.prepare(&select_by_id_sql(), vec![BindValue::Int(id.0)])?,
+            primary.db.prepare(ClosedMetadataGates::SELECT),
+        ]).await.map_err(worker_error)?;
+        ensure_batch_success(&results)?;
+        let [record, gates]: [_; 2] = results.try_into()
+            .map_err(|_| worker_error("incomplete record snapshot"))?;
+        let record = rows_from_result(record)?.pop();
+        if let Some(record) = &record {
+            ClosedMetadataGates::from_result(gates)?
+                .check(&record.sitename, &record.file_title, record.use_subdirectory)?;
+        }
+        Ok(record)
+    }
+
+    async fn metadata_snapshot(
+        &self, query: NovelQuery, raw_members: Option<String>, view: MetadataView,
+    ) -> Result<Option<(narou_rs::platform::repository::NovelMetadataPage, HashMap<i64, String>)>> {
+        let include_counts = !matches!(view, MetadataView::ExternalNovel);
+        let include_related = raw_members.is_some() && !matches!(view, MetadataView::WebList);
+        let check_membership = !matches!(view, MetadataView::RawList);
         let primary = self.primary();
         let all_matches = query.offset == 0 && query.limit == usize::MAX;
         let unrestricted = query.filter.is_unrestricted();
         let SqlQuery { sql, binds } = novel_query::query_sql(&query, |bind| bind);
+        let related = if include_related {
+            // Use the identical page and the membership in this transaction;
+            // avoid loading the full records of unrelated groups or members.
+            let related_sql = format!(
+                "WITH page AS ({sql}),
+                 groups AS (SELECT g.key AS owner, g.value AS members
+                     FROM app_state a, json_each(a.value_json) g
+                     WHERE a.scope='inv' AND a.key='virtual_novel_members')
+                 SELECT n.id, n.title, n.sitename, n.file_title, n.use_subdirectory FROM novels n
+                 WHERE n.id IN (
+                     SELECT CAST(g.owner AS INTEGER) FROM groups g, json_each(g.members) m
+                     JOIN page p ON p.id=m.value
+                     UNION ALL
+                     SELECT m.value FROM groups g JOIN page p ON p.id=CAST(g.owner AS INTEGER),
+                     json_each(g.members) m WHERE ?)",
+            );
+            let mut related_binds = binds.clone();
+            related_binds.push(BindValue::Int(i64::from(matches!(view, MetadataView::ExternalList))));
+            Some(primary.prepare(&related_sql, related_binds)?)
+        } else {
+            None
+        };
         let mut statements = vec![
             primary.prepare(&sql, binds)?,
-            primary.db.prepare("SELECT prefix FROM novel_access_gates WHERE closed=1"),
+            primary.db.prepare(ClosedMetadataGates::SELECT),
             primary.db.prepare(FROZEN_IDS_SQL),
-            primary.prepare(
+        ];
+        if check_membership {
+            statements.push(primary.prepare(
                 "SELECT (SELECT value_json FROM app_state
                          WHERE scope='inv' AND key='virtual_novel_members') IS ?1 AS unchanged",
                 vec![raw_members.map_or(BindValue::Null, BindValue::Text)],
-            )?,
-        ];
+            )?);
+        }
         let count_statement = |filter: &NovelFilter| {
             let SqlQuery { sql, binds } = novel_query::count_sql(filter, |bind| bind);
             primary.prepare(&sql, binds)
         };
-        if !all_matches {
+        if include_counts && !all_matches {
             statements.push(count_statement(&query.filter)?);
         }
-        if !unrestricted {
+        if include_counts && !unrestricted {
             statements.push(count_statement(&NovelFilter::all())?);
+        }
+        if let Some(related) = related {
+            statements.push(related);
         }
         let results = primary.db.batch(statements).await.map_err(worker_error)?;
         ensure_batch_success(&results)?;
         let mut results = results.into_iter();
         let mut next = || results.next().ok_or_else(|| worker_error("incomplete list snapshot"));
         let rows = next()?;
-        #[derive(Deserialize)]
-        struct ClosedGate { prefix: String }
-        let closed = next()?.results::<ClosedGate>().map_err(worker_error)?;
+        let closed = ClosedMetadataGates::from_result(next()?)?;
         let frozen_ids = next()?.results::<IdRow>().map_err(worker_error)?
             .into_iter().map(|row| row.id).collect();
-        #[derive(Deserialize)]
-        struct MembershipCheck { unchanged: i64 }
-        let check = next()?.results::<MembershipCheck>().map_err(worker_error)?
-            .into_iter().next().ok_or_else(|| worker_error("missing list membership check"))?;
-        if check.unchanged == 0 {
-            return Ok(None);
+        if check_membership {
+            #[derive(Deserialize)]
+            struct MembershipCheck { unchanged: i64 }
+            let check = next()?.results::<MembershipCheck>().map_err(worker_error)?
+                .into_iter().next().ok_or_else(|| worker_error("missing list membership check"))?;
+            if check.unchanged == 0 {
+                return Ok(None);
+            }
         }
         let records = rows_from_result(rows)?;
-        if !closed.is_empty() {
-            let closed: HashSet<_> = closed.into_iter().map(|gate| gate.prefix).collect();
-            for record in &records {
-                let keys = narou_rs::platform::NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory)?;
-                if closed.contains(keys.prefix().as_ref()) {
-                    return Err(narou_rs::platform::access_fence::gate_closed_error(
-                        &narou_rs::platform::ObjectPrefix::from(keys.prefix().clone()),
-                    ));
-                }
-            }
+        for record in &records {
+            closed.check(&record.sitename, &record.file_title, record.use_subdirectory)?;
         }
         let mut count = || {
             let row = next()?.results::<CountRow>().map_err(worker_error)?
                 .into_iter().next().ok_or_else(|| worker_error("missing list snapshot count"))?;
             u64::try_from(row.count).map_err(worker_error)
         };
-        let filtered = if all_matches { records.len() as u64 } else { count()? };
-        let total = if unrestricted { filtered } else { count()? };
-        Ok(Some(narou_rs::platform::repository::NovelMetadataPage {
+        let filtered = if all_matches || !include_counts { records.len() as u64 } else { count()? };
+        let total = if unrestricted || !include_counts { filtered } else { count()? };
+        let mut titles = HashMap::new();
+        if include_related {
+            #[derive(Deserialize)]
+            struct RelatedTitle {
+                id: i64,
+                title: String,
+                #[serde(flatten)]
+                identity: MetadataIdentity,
+            }
+            for row in next()?.results::<RelatedTitle>().map_err(worker_error)? {
+                let MetadataIdentity { sitename, file_title, use_subdirectory } = row.identity;
+                closed.check(&sitename, &file_title, use_subdirectory != 0)?;
+                titles.insert(row.id, row.title);
+            }
+        }
+        Ok(Some((narou_rs::platform::repository::NovelMetadataPage {
             records_total: total,
             records_filtered: filtered,
             records,
             frozen_ids,
-        }))
+        }, titles)))
     }
 
     async fn one(&self, sql: &str, values: Vec<BindValue>) -> Result<Option<NovelRecord>> {

@@ -9,6 +9,8 @@
 - Web UI の「設定 → ログイン」タブから、ブラウザの開発者ツールでコピーした `Cookie` 要求ヘッダーをそのまま貼り付けて登録できるようになりました (`POST /api/login/cookie`、issue #61)。先頭の `Cookie:` 接頭辞は自動で取り除き、サイト定義（URL・ドメイン・サイト名）へ解決したうえで暗号化して保存します。登録後は従来どおりマスク表示され、Native と Workers の両方で利用できます。
 - サイトのブラウザ確認トークン自動更新を、環境変数 `NAROU_RS_BROWSER_TOKEN` に加えて設定 `download.browser-token`（`narou setting download.browser-token=true` または Web UI「設定 → 詳細」タブ）からも有効化できるようになりました (Native のみ、既定はオフ、issue #61)。環境変数が明示されている場合は環境変数が優先されます。
 - Linux 等の画面なし環境 (`DISPLAY` と `WAYLAND_DISPLAY` が未設定) でブラウザ確認トークンを更新する際、システムに `xvfb-run` があれば自動で `xvfb-run -a` 経由の仮想ディスプレイ上で Chromium を起動するようにしました (issue #61)。`narou web` 自体を手動で `xvfb-run` 越しに起動しなくても、Web UI からの新規追加・更新・自動アップデートでブラウザ確認に対応できます（CAPTCHA は自動処理しません）。
+- Workers の小説一覧・作品情報・タグ件数の取得を高速化しました。`/api/read/v1`・外部 API v1/v2・MCP の一覧は、表示件数が増えても作品ごとに管理側 Worker を呼び出しません。本文・EPUB 配信の保護は従来どおりです。
+- Workers の EPUB・挿絵ダウンロード前に、保存先やサイト設定を二重に初期化しないようにしました。
 
 ## v0.7.0 — 外部 API v2 (取得・更新ジョブ)
 

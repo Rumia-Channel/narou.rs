@@ -4,7 +4,7 @@
 //! 変換も挿絵の stage も走らないので、`GET` の生成時間を使わない)。
 use std::sync::Arc;
 
-use narou_rs::application::external_api::ExternalListRequest;
+use narou_rs::application::external_api::{ExternalListRequest, ExternalMetadataSource};
 use narou_rs::application::read_api::{
     ALLOWED_ORIGINS_SETTING, EXPOSE_HEADERS, PREFIX, origin_allowed, preflight_allowed,
 };
@@ -89,23 +89,17 @@ async fn read(req: &Request, env: &Env) -> worker::Result<Response> {
         };
     }
     if relative == "/novels" {
-        let services = crate::composition::build_read_services(env).await?;
         let pairs: Vec<_> = req.url()?.query_pairs().into_owned().collect();
         let query = match ExternalListRequest::from_pairs(&pairs) {
             Ok(query) => query,
             Err(error) => return super::application_error_response(&error),
         };
-        let hidden = if query.include_hidden {
-            None
-        } else {
-            crate::hidden::load_from_env(env).await.ok()
-        };
-        let mut scope = services.app.external_api.read_scope("browser-list");
-        let result = match services.app.external_api.list(&mut scope, &query, hidden).await {
+        super::metadata::initialize_attributes(env).await?;
+        let repository = super::metadata::primary_novels(env)?;
+        return match repository.list(&query).await {
             Ok(list) => Response::from_json(&list.to_json()),
             Err(error) => super::application_error_response(&error),
         };
-        return super::leased_response(result, scope).await;
     }
     let Some(novel_path) = relative.strip_prefix("/novels/") else {
         return Response::error("Not Found", 404);
@@ -119,11 +113,10 @@ async fn read(req: &Request, env: &Env) -> worker::Result<Response> {
     if epub {
         return crate::build_epub_response(req, env, id, false).await;
     }
-    let services = crate::composition::build_read_services(env).await?;
-    let mut scope = services.app.external_api.read_scope("browser-novel");
-    let result = match services.app.external_api.novel(&mut scope, id).await {
+    super::metadata::initialize_attributes(env).await?;
+    let repository = super::metadata::primary_novels(env)?;
+    match repository.novel(id).await {
         Ok(novel) => Response::from_json(&novel),
         Err(error) => super::application_error_response(&error),
-    };
-    super::leased_response(result, scope).await
+    }
 }

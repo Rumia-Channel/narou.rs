@@ -1233,18 +1233,20 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
     let conversion = narou_rs::application::convert::ConvertService::new(
         objects.clone(), assets.clone(), settings.clone(),
     );
+    let mut app = services_from(ServiceDependencies {
+        novels: novels.clone(),
+        objects: objects.clone(),
+        freeze,
+        settings,
+        tag_colors: Arc::new(D1TagColorStore::new(db.clone())),
+        clock,
+        site_rules,
+        db: db.clone(),
+        env,
+    });
+    app.external_api = app.external_api.with_metadata(Arc::new(D1NovelRepository::new(db.clone())));
     Ok(ReadServices {
-        app: services_from(ServiceDependencies {
-            novels: novels.clone(),
-            objects: objects.clone(),
-            freeze,
-            settings,
-            tag_colors: Arc::new(D1TagColorStore::new(db.clone())),
-            clock,
-            site_rules,
-            db: db.clone(),
-            env,
-        }),
+        app,
         objects,
         assets,
         novels,
