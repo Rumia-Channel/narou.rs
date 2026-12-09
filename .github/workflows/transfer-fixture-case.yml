@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  WORKER_BUILD_VERSION: 0.8.5
+  WORKER_BUILD_VERSION: 0.9.0
   NAROU_WRANGLER_VERSION: 4.151.3
   WRANGLER_SEND_METRICS: "false"
 

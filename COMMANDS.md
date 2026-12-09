@@ -192,7 +192,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - Pixiv の小説・漫画シリーズは、目次の `isMasked` / `viewableType`、明示的な閲覧制限応答、作品単位の 404 を YAML / DSL で判定し、保存ログインでも読めない話を除いて閲覧可能分を取得する。漫画の `page.total` とシリーズ総数の差も部分一覧とし、中間の話だけが落ちる場合もログインを試す。小説のページ送りは可視サムネイル数ではなく `seriesContents` の話順を使い、隠れた 30 話目の後にある 31 話目も辿る。HTTP 403 はマイピク・非公開とは決めつけず取得エラーとして扱い、公開うごイラの `original: null` だけでも除外しない。
 - アルファポリス (`webnovel/www.alphapolis.co.jp.yaml`, version 1.5) は小説トップ・各話 URL を作品トップへ正規化し、埋め込み JSON の配列順で無料公開・レンタル済みの話を取得する。未レンタル話は部分一覧として検出し、保存 Cookie で閲覧可能な話が増えれば採用、制限が残れば取得範囲を警告する。章名は最初に閲覧できる話へ付け、全話が閲覧不可の章は出力しない。本文はセッション Cookie と CSRF 付きフォーム POST で取得する。Native の確認トークン更新は、通常のブラウザ遷移でサイト自身が発行した Cookie を使う方式に対応する（既定オフ、発行されなければ取得は再開しない）。R18 は `over18` の同意に従い、電子書籍特典や CAPTCHA は本文として保存しない。サイト固有の処理はすべて YAML / DSL に置く。
 - カクヨムネクスト (`webnovel/kakuyomu.jp.yaml`, version 2.7) は目次の `EmptyEpisode` を `login_partial_pattern` で検出し、保存済みログインを順に試す。制限が残れば取得範囲を警告して無料分だけを取得し、後から閲覧権のある Cookie を保存して更新すると残りも取得できる。採用したセッションは本文取得と次回更新でも使い、通常の公開作品には Cookie を送らない。本文 URL が作品トップ等へ戻され、本文枠が無い場合も DSL で失敗させ、空本文をキャッシュ・保存しない。サイト固有の判定は YAML / DSL に置く
-- 暁 (`webnovel/www.akatsuki-novels.com.yaml`, version 2.7) はリニューアル後の新基盤に対応する。目次は大見出し (`font-bold`) と小見出し (`font-medium`) を別キャプチャで取り、「全N話・完結」行から `nt`/`ga` を取る。`/stories/index`・`/novels/view/N` の両 URL を受理する。本文は CSS の `whitespace-pre-line` で生改行が段落を表すため、`preprocess:` DSL で `<br>` へ変換してから拾う (生改行のまま拾うと段落が 1 行に潰れる)。作者追跡は `/users/aknXXXX` の「投稿作品」リンク (`font-semibold` クラスで区別) だけを拾い、お気に入り作品を取り込まない。R-18 作品は全ページが `/novels/adult_check` へリダイレクトする年齢ゲートで、保存ログイン (`akatsuki_adult_allowed`) を作品 URL へ送って抜ける。旧 `CakeCookie[ALLOWED_ADULT_NOVEL]` は新基盤で無効なため定義から外した
+- 暁 (`webnovel/www.akatsuki-novels.com.yaml`, version 3.1) はリニューアル後の新基盤に対応する。目次は大見出し (`font-bold`) と小見出し (`font-medium`) を別キャプチャで取り、「全N話・完結」行から `nt`/`ga` を取る。`/stories/index`・`/novels/view/N` の両 URL を受理する。本文は CSS の `whitespace-pre-line` で生改行が段落を表すため、`preprocess:` DSL で `<br>` へ変換してから拾う (生改行のまま拾うと段落が 1 行に潰れる)。作者追跡は `/users/aknXXXX` の「投稿作品」リンク (`font-semibold` クラスで区別) だけを拾い、お気に入り作品を取り込まない。R-18 作品は全ページが `/novels/adult_check` へリダイレクトする年齢ゲートで、保存ログイン (`akatsuki_adult_allowed`) を作品 URL へ送って抜ける。旧 `CakeCookie[ALLOWED_ADULT_NOVEL]` は新基盤で無効なため定義から外した
 - 部分一覧に保存済みの話が欠ける場合は、既定では話の削除やダイジェスト化とは判定せず `Canceled` で更新を見送り、目次・本文を保持する（force 時も同じ）。サイト定義の `preserve_missing_sections: true`（Pixiv・カクヨムで有効）は、話番号と URL の同一性を確認できる保存済み本文を保持しながら、閲覧できる話を更新・追加する。対応が曖昧な場合は従来どおり見送る。閲覧できる話が 0 件なら部分一覧の目印の有無によらず保存ログインを試し、それでも 0 件なら登録・本文更新・自動変換をせず、既存データと未使用 ID を保持する。
 - サイト定義の `min_interval:` でサイトごとの最低リクエスト間隔 (秒) の下限を宣言でき、該当サイトのレートリミットスコープにだけ適用される
 - HTTP の待機は Native / Worker とも、本文の受信完了または通信失敗から次の取得開始まで確保する。`download.interval`・`min_interval`・`download.wait-steps` の長待機に通信時間を含めず、リダイレクト・通信手段の切替にも適用する。Worker は完了時刻を Durable Object に保存し、ジョブ再開・別作品の取得でも待機状態を引き継ぐ。作品間の `update.interval` は従来の開始基準を維持する。
@@ -917,6 +917,7 @@ narou setting name         # 読み取り
 - Native の一覧・バックアップ等の reader は共有 namespace ロックと gate 更新の直列化を使い、読み取り同士の一時的な競合を423として返さない。公開・削除との排他、閉鎖済み gate と失効 epoch の拒否は維持する。Windows のロックはハンドル破棄前に明示解放する。
 - Native の転送・削除回復は atomic write 用の内部一時ファイルを確定 gate として列挙しない。作品内の同じ接頭辞の利用者ファイルは保持し、壊れた確定 gate の拒否は維持する。
 - Workers の EPUB 配信は元の要求の切断通知を準備処理・上流ヘッダ待ち・本文ストリームへ伝え、上流 fetch の中止後にメモリ枠を解放する。reader は通常終了時に解放し、中断で後片付けできない場合は元の30秒リースで自然失効する。ローカル契約は実service bindingの取消で検証し、dev TCP bridgeの切断を通知受信の証拠としない。
+- Workers の小説一覧・作品情報・タグ件数は D1 の読み取りだけで応答し、作品ごとにリースを作らない。転送・削除で閉鎖された対象は D1 の同じ読み取り単位で拒否する。本文と EPUB のリースは維持する。
 - global `server-bind` を読み、未設定時は `127.0.0.1` に bind する（`localhost` は `127.0.0.1` 扱い）
 - WebSocket サーバは HTTP と別に `server-port + 1` で起動する
 - 初回起動時は Ruby版同様にファイアウォール許可と停止方法の案内を表示し、`server_setting.yaml` に起動済みフラグを保存する
@@ -936,6 +937,7 @@ narou setting name         # 読み取り
 - `queue.yaml` 保存時は Ruby版に寄せ、先頭 `---` を出さず、job id は UUIDv4 形式、`created_at` / `started_at` / `updated_at` は秒精度の ISO8601 で出力する
 - idle 中の queue worker は同一プロセス内の queue 更新通知で起床し、外部プロセスが `queue.yaml` を更新した場合だけ低頻度フォールバックで検出する。空キュー時に `.narou/queue.yaml` を 500ms ごとに読み続けない
 - Web 経由の convert job は `--no-open` で非対話化し、API 指定 device は worker 専用 override で child process に渡す
+- Native Web の `concurrency` 有効時は、新規取得・更新後の自動変換を別レーンへ投入し、取得結果を保存するときもその変換ジョブを保持する（issue #67）。
 - 一覧の作品リンクは URL を HTML 属性としてエスケープし、引用符が `href` / `title` の外へ出ないようにする。
 - 個別メニューの「変換」は、その作品 ID だけを `/api/convert` に送る。一覧で未選択でも動作し、要求送信の失敗は通知する（issue #33）。SQLite + Lite の本文のみ／端末出力の両経路は `convert.keep-txt` を接続ロック取得前に読み、CLI の Tokio 文脈からの挿絵取り出しは別スレッドで実行して EPUB 生成まで完了する。
 - 実行中ジョブの中止 API が HTTP 200 の `error` 応答を返した場合も、Web UI は失敗として通知する。

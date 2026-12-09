@@ -16,6 +16,9 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
   let baselineFormData = {};
   let loginMutationPending = false;
   let loginListStale = false;
+  // サーバー側の同時編集拒否の文言 (src/platform/cookie_store.rs の定数と同一)。
+  // この拒否だけは一覧が本当に古くなっているので、再送を許さない。
+  const CONCURRENT_EDIT_MESSAGE = 'ログイン情報が別の操作で変更されました。一覧を読み直してからもう一度操作してください';
   let loginReadGeneration = 0;
 
   // ─── Init ──────────────────────────────────────────────
@@ -499,6 +502,19 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       '</div>' +
       '</div>' +
       '<div class="list-group-item">' +
+      '<h4 class="list-group-item-heading">Cookie ヘッダーを直接登録する</h4>' +
+      '<div class="setting-help">ブラウザの開発者ツール (ネットワークタブの要求ヘッダー) からコピーした Cookie ヘッダーをそのまま貼り付けて登録します。値は暗号化して保存され、登録後はマスク表示されます。</div>' +
+      '<div class="login-form">' +
+      '<input type="text" class="setting-input" id="login-cookie-site" list="login-cookie-site-list" placeholder="サイト (例: www.alphapolis.co.jp / アルファポリス / 作品URL)">' +
+      '<datalist id="login-cookie-site-list"></datalist>' +
+      '<input type="text" class="setting-input" id="login-cookie-name" placeholder="名前 (任意。例: Firefox / 本垢)">' +
+      '</div>' +
+      '<textarea class="replace-textarea login-cookie-value" id="login-cookie-value" autocomplete="off" spellcheck="false" placeholder="Cookie: name=value; name2=value2 (先頭の Cookie: は自動で取り除きます)"></textarea>' +
+      '<div style="margin-top:0.5rem">' +
+      '<button type="button" class="btn btn-primary" id="login-cookie-save">Cookie を登録</button>' +
+      '</div>' +
+      '</div>' +
+      '<div class="list-group-item">' +
       '<h4 class="list-group-item-heading">書き出しファイルを取り込む</h4>' +
       '<div class="setting-help">narou_rs_login が書き出したファイル (YAML) を選択するか、内容を貼り付けて取り込みます。</div>' +
       '<div class="login-form">' +
@@ -516,6 +532,9 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       '<div style="margin-top:0.5rem">' +
       '<button type="button" class="btn btn-primary" id="login-import">取り込む</button>' +
       '</div>' +
+      '</div>' +
+      '<div class="list-group-item">' +
+      '<div class="setting-help">AWS WAF 等のブラウザ確認トークンを自動更新したい場合は、「詳細」タブの <code>download.browser-token</code> を有効にしてください (Native のみ。Linux の画面なし環境では <code>xvfb-run</code> で自動起動します)。</div>' +
       '</div>' +
       '</div></div>';
   }
@@ -581,10 +600,12 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
   function bindLoginPane(pane) {
     const refresh = pane.querySelector('#login-refresh');
     const clearAll = pane.querySelector('#login-clear-all');
+    const cookieSaveBtn = pane.querySelector('#login-cookie-save');
     const importBtn = pane.querySelector('#login-import');
     const envelopeFile = pane.querySelector('#login-envelope-file');
     if (refresh) refresh.addEventListener('click', loadLoginHosts);
     if (clearAll) clearAll.addEventListener('click', clearAllLogin);
+    if (cookieSaveBtn) cookieSaveBtn.addEventListener('click', saveLoginCookie);
     if (importBtn) importBtn.addEventListener('click', importLoginEnvelope);
     if (envelopeFile) envelopeFile.addEventListener('change', readLoginEnvelopeFile);
   }
@@ -623,7 +644,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
   }
 
   function setLoginControlsPending() {
-    document.querySelectorAll('#login-hosts button[data-site], #login-import, #login-clear-all').forEach(function(button) {
+    document.querySelectorAll('#login-hosts button[data-site], #login-cookie-save, #login-import, #login-clear-all').forEach(function(button) {
       button.disabled = loginMutationPending || loginListStale;
     });
     const refresh = document.getElementById('login-refresh');
@@ -668,11 +689,24 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
     try {
       const result = await action();
       assertApiSuccess(result, fallbackMessage);
-      await refreshLoginHosts(result.data);
-      showToast(result.message || 'ログイン情報を更新しました', 'success');
+      // ここ以降の失敗は「操作は成功したが一覧の再読み込みに失敗した」
+      // 場合なので、一覧は古いまま (loginListStale = true) にする。
+      try {
+        await refreshLoginHosts(result.data);
+        showToast(result.message || 'ログイン情報を更新しました', 'success');
+      } catch (e) {
+        showToast('保存は成功しましたが、一覧の再読み込みに失敗しました: ' + e.message, 'error');
+      }
       return result;
     } catch (e) {
       showToast(e.message, 'error');
+      // API が拒否を返した (success: false) 場合、サーバー側は何も保存して
+      // いない。同時編集の拒否以外は表示中の一覧がまだ正しいので、入力を
+      // 直してそのまま再送できるようにする。ネットワークエラーはサーバー側
+      // の状態が不明なため、読み直しを求めるままにする。
+      if (e.data && e.data.success === false && e.message !== CONCURRENT_EDIT_MESSAGE) {
+        loginListStale = false;
+      }
       return null;
     } finally {
       loginMutationPending = false;
@@ -685,7 +719,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
     if (!container) return;
     const sites = (data && data.sites) || [];
     if (sites.length === 0) {
-      container.innerHTML = '<em>保存されたログイン情報はありません。narou_rs_login で書き出したファイルを取り込んでください。</em>';
+      container.innerHTML = '<em>保存されたログイン情報はありません。Cookie ヘッダーを貼り付けるか、narou_rs_login で書き出したファイルを取り込んでください。</em>';
     } else {
       container.innerHTML = sites.map(renderLoginSite).join('');
       container.querySelectorAll('.login-cred-rename').forEach(function(btn) {
@@ -721,7 +755,42 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       if (data.key_source) text += ' 鍵: ' + data.key_source;
       help.textContent = text;
     }
+    const siteList = document.getElementById('login-cookie-site-list');
+    if (siteList && Array.isArray(data && data.available_sites)) {
+      siteList.innerHTML = data.available_sites.map(function(item) {
+        const label = item.name && item.name !== item.site
+          ? item.name + ' (' + item.site + ')'
+          : item.site;
+        return '<option value="' + escapeAttr(item.site) + '">' + escapeHtml(label) + '</option>';
+      }).join('');
+    }
     setLoginControlsPending();
+  }
+
+  async function saveLoginCookie() {
+    const site = document.getElementById('login-cookie-site');
+    const name = document.getElementById('login-cookie-name');
+    const cookie = document.getElementById('login-cookie-value');
+    const siteValue = site ? site.value.trim() : '';
+    const cookieValue = cookie ? cookie.value : '';
+    if (!siteValue) {
+      showToast('サイト (ドメイン・URL・サイト名) を入力してください', 'error');
+      return;
+    }
+    if (!cookieValue.trim()) {
+      showToast('Cookie ヘッダーを貼り付けてください', 'error');
+      return;
+    }
+    const submitted = {
+      site: siteValue,
+      cookie: cookieValue,
+      name: (name && name.value.trim()) || null,
+    };
+    const result = await runLoginMutation(() => postJson('/api/login/cookie', submitted), 'Cookie の登録に失敗しました');
+    if (result && cookie && cookie.value === submitted.cookie) {
+      cookie.value = '';
+      if (name && ((name.value.trim() || null) === submitted.name)) name.value = '';
+    }
   }
 
   async function importLoginEnvelope() {

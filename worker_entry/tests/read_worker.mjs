@@ -641,6 +641,85 @@ try {
     );
   });
 
+  await check('buffered listings and tag counts work without content storage or writer access', async () => {
+    const first = 880001;
+    const last = first + 50;
+    const tag = 'お気に入り';
+    const headers = { 'x-test-metadata-only': '1' };
+    const ids = Array.from({ length: 51 }, (_, i) => first + i);
+    await sql([
+      ...ids.map(id => novelInsert({
+        ...NOVEL, id, title: `Metadata ${id}`, fileTitle: `Metadata-${id}`,
+        ncode: `m${id}`, tocUrl: `https://example.test/meta-${id}/`, sections: [],
+      })),
+      `UPDATE novels SET tags_json=json_array(${quote(tag)}, 'vs_991') WHERE id BETWEEN ${first} AND ${last}`,
+      `INSERT INTO novel_tags(novel_id,position,tag,tag_fold)
+       SELECT id,0,${quote(tag)},${quote(tag)} FROM novels WHERE id BETWEEN ${first} AND ${last}`,
+    ]);
+    try {
+      const query = `?limit=50&offset=1&tag=${encodeURIComponent(tag)}`;
+      for (const version of ['read/v1', 'v1', 'v2']) {
+        const path = `/api/${version}/novels${query}`;
+        const response = version === 'read/v1'
+          ? await admin(reader.base, path, { headers })
+          : await external(path, { headers });
+        await expectStatus(response, 200, path);
+        const page = await response.json();
+        assert.equal(page.records_filtered, 51);
+        assert.equal(page.offset, 1);
+        assert.deepEqual(page.data.map(row => row.id), ids.slice(1));
+        assert.deepEqual(page.data[0].tags, [tag]);
+      }
+      const list = await admin(reader.base, '/api/novels?q=Metadata&limit=50&start=1', { headers });
+      await expectStatus(list, 200, 'internal metadata list');
+      assert.deepEqual((await list.json()).data.map(row => row.id), ids.slice(1));
+      for (const path of [`/api/novels/${first}`, `/api/read/v1/novels/${first}`]) {
+        const detail = await admin(reader.base, path, { headers });
+        await expectStatus(detail, 200, path);
+        assert.equal((await detail.json()).title, `Metadata ${first}`);
+      }
+      const tags = await external('/api/v1/tags', { headers });
+      await expectStatus(tags, 200, 'external tag counts');
+      const counts = await tags.json();
+      assert.equal(counts.find(row => row.name === tag)?.count, 51);
+      assert(!counts.some(row => row.name === 'vs_991'));
+      const mcp = await external('/api/v2/mcp', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 17, method: 'tools/call',
+          params: { name: 'list_novels', arguments: { tag, limit: 50, offset: 1 } },
+        }),
+      });
+      await expectStatus(mcp, 200, 'MCP list');
+      const payload = await mcp.json();
+      assert.deepEqual(JSON.parse(payload.result.content[0].text).data.map(row => row.id), ids.slice(1));
+      // MCP の list_tags が配信構成 (reader → writer 転送) で機能することを確認
+      // する。Worker の MCP は HTTP の /api/v1/tags と同じ D1 スナップショット
+      // 集計 (ExternalMetadataSource) を通る。
+      const mcpTags = await external('/api/v2/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 18, method: 'tools/call',
+          params: { name: 'list_tags', arguments: {} },
+        }),
+      });
+      await expectStatus(mcpTags, 200, 'MCP list_tags');
+      const mcpTagsPayload = await mcpTags.json();
+      const tagRows = JSON.parse(mcpTagsPayload.result.content[0].text);
+      assert.equal(tagRows.find(row => row.name === tag)?.count, 51);
+      assert(!tagRows.some(row => row.name === 'vs_991'));
+      const count = await admin(reader.base, '/api/novels/count', { headers });
+      await expectStatus(count, 200, 'library count');
+      assert.equal((await count.json()).count, seeded.length + 51);
+      const allIds = await admin(reader.base, '/api/novels/all_ids', { headers });
+      await expectStatus(allIds, 200, 'all library IDs');
+      assert.deepEqual((await allIds.json()).ids.slice(-51), ids);
+    } finally {
+      await sql(`DELETE FROM novels WHERE id BETWEEN ${first} AND ${last}`);
+    }
+  });
+
   // --- 6. EPUB (reader が生成する) ---------------------------------------
   const assertEpubBody = async (response, expected) => {
     await expectStatus(response, 200, 'EPUB response');
@@ -1239,6 +1318,13 @@ try {
       await expectStatus(blocked, 503, 'delivery must refuse admission on a closed gate');
       const body = await blocked.text();
       assert.match(body, /novel_recovering/, 'the rejection must report the closed gate');
+      // The grouped row is open, but its member's title is still protected.
+      const list = await external('/api/v1/novels');
+      await expectStatus(list, 503, 'grouped list must reject a closed member');
+      assert.equal((await list.json()).error.code, 'novel_recovering');
+      const tags = await external('/api/v1/tags');
+      await expectStatus(tags, 503, 'tag counts must reject a closed record');
+      assert.equal((await tags.json()).error.code, 'novel_recovering');
       const epubBlocked = await admin(reader.base, `/api/novels/${NOVEL.id}/download.epub`);
       await expectStatus(epubBlocked, 503, 'EPUB generation must refuse admission on a closed gate');
       assert.match(await epubBlocked.text(), /novel_recovering/, 'the EPUB failure must report the closed gate');

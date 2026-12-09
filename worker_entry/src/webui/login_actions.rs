@@ -20,7 +20,7 @@
 //!   には同等の経路が無いので通知は行わない。
 
 use narou_rs::application::settings_view::{MAX_WEB_TEXT_INPUT_BYTES, validate_web_text_size};
-use narou_rs::login::actions::{self, IMPORT_EMPTY_MESSAGE, plan_import};
+use narou_rs::login::actions::{self, IMPORT_EMPTY_MESSAGE, plan_cookie_paste, plan_import};
 use serde::Deserialize;
 use worker::{Env, Method, Request, Response, console_log};
 
@@ -40,6 +40,18 @@ struct ImportBody {
     #[serde(default)]
     replace: bool,
     /// このファイルが持ち込むログインにつける名前 ("本垢", "サブ垢", …)。
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// `POST /api/login/cookie` の本文 (native `LoginCookieRequest`)。
+#[derive(Debug, Deserialize)]
+struct CookieBody {
+    /// 対象サイト (ドメイン・URL・サイト名)。
+    site: String,
+    /// 開発者ツールからコピーした Cookie ヘッダー値。
+    cookie: String,
+    /// 任意の表示名 ("Firefox", "本垢", …)。
     #[serde(default)]
     name: Option<String>,
 }
@@ -74,14 +86,16 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
     let path = req.path();
     enum Route {
         Import,
+        Cookie,
         Rename,
         Order,
     }
     let route = match (req.method(), path.as_str()) {
         (Method::Post, "/api/login/import") => Route::Import,
+        (Method::Post, "/api/login/cookie") => Route::Cookie,
         (Method::Post, "/api/login/rename") => Route::Rename,
         (Method::Post, "/api/login/order") => Route::Order,
-        (_, "/api/login/import" | "/api/login/rename" | "/api/login/order") => {
+        (_, "/api/login/import" | "/api/login/cookie" | "/api/login/rename" | "/api/login/order") => {
             return json_error(405, "method_not_allowed", None);
         }
         _ => {
@@ -101,6 +115,7 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
     };
     match route {
         Route::Import => login_import(&mut req, &runtime).await,
+        Route::Cookie => login_add_cookie(&mut req, &runtime).await,
         Route::Rename => login_rename(&mut req, &runtime).await,
         Route::Order => login_order(&mut req, &runtime).await,
     }
@@ -130,6 +145,50 @@ async fn login_import(req: &mut Request, runtime: &WorkerRuntime) -> worker::Res
     }
     let store = runtime.cookie_store();
     match actions::import_logins(store.as_ref(), &plan, body.replace).await {
+        Ok(message) => {
+            let data = status_data(runtime).await;
+            Response::from_json(&serde_json::json!({
+                "success": true,
+                "message": message,
+                "data": data,
+            }))
+        }
+        Err(message) => api_failure(&message),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// POST /api/login/cookie (native: src/web/login.rs login_add_cookie)
+// ---------------------------------------------------------------------------
+
+async fn login_add_cookie(req: &mut Request, runtime: &WorkerRuntime) -> worker::Result<Response> {
+    let body: CookieBody = match req.json().await {
+        Ok(body) => body,
+        Err(_) => return json_error(400, "bad_request", Some("invalid JSON body")),
+    };
+    if let Err(message) =
+        validate_web_text_size(&body.cookie, MAX_WEB_TEXT_INPUT_BYTES, "login cookie")
+    {
+        return api_failure(&message);
+    }
+    let settings = match crate::bundled_sites::load_site_settings_uncached(&runtime.objects()).await
+    {
+        Ok(settings) => settings,
+        Err(error) => return api_failure(&error.to_string()),
+    };
+    let added_at: Option<String> = js_sys::Date::new_0().to_iso_string().as_string();
+    let plan = match plan_cookie_paste(
+        &settings,
+        &body.site,
+        &body.cookie,
+        body.name.as_deref(),
+        added_at,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return api_failure(&error.to_string()),
+    };
+    let store = runtime.cookie_store();
+    match actions::save_pasted_cookie(store.as_ref(), &plan).await {
         Ok(message) => {
             let data = status_data(runtime).await;
             Response::from_json(&serde_json::json!({

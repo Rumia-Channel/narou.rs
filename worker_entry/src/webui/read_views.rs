@@ -157,13 +157,14 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
         }
     };
 
-    // バージョン系と履歴系はリポジトリ/D1 サービスに触れないので runtime
-    // 組み立てをスキップする (履歴は PushHub DO だけを読む)。
+    // These routes do not use novel content or a downloader runtime.
     match route {
         Route::VersionCurrent => return version_current(),
         Route::VersionLatest => return version_latest().await,
         Route::History => return console_history(&req, &env).await,
         Route::ClearHistory => return clear_history(&env).await,
+        Route::NotepadRead => return notepad_read(&env).await,
+        Route::NotepadSave => return notepad_save(&mut req, &env).await,
         _ => {}
     }
 
@@ -181,12 +182,10 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
         Route::DiffListPost => diff_list_post(&mut req, &runtime).await,
         Route::DiffClean => diff_clean(&mut req, &env, &runtime).await,
         Route::Inspect => inspect(&mut req, &runtime).await,
-        Route::NotepadRead => notepad_read(&env).await,
-        Route::NotepadSave => notepad_save(&mut req, &env).await,
         Route::TagInfoGet => taginfo_get(&req, &runtime).await,
         Route::TagInfoPost => taginfo_post(&mut req, &runtime).await,
-        Route::History | Route::ClearHistory => unreachable!(),
-        Route::VersionCurrent | Route::VersionLatest => unreachable!(),
+        Route::History | Route::ClearHistory | Route::NotepadRead | Route::NotepadSave
+        | Route::VersionCurrent | Route::VersionLatest => unreachable!(),
     }
 }
 

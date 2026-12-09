@@ -461,6 +461,11 @@
   min-height: 8rem;
 }
 
+.login-cookie-value {
+  min-height: 5rem;
+  margin-top: 0.5rem;
+}
+
 .login-envelope-file {
   font-size: 0.875rem;
   color: var(--text-color, #333);

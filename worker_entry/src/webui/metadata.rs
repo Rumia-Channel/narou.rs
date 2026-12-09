@@ -32,6 +32,10 @@ pub(crate) fn primary_database(env: &Env) -> worker::Result<DbHandle> {
     Ok(DbHandle::primary(Arc::new(env.d1("DB")?)))
 }
 
+pub(crate) fn primary_novels(env: &Env) -> worker::Result<D1NovelRepository> {
+    Ok(D1NovelRepository::new(primary_database(env)?))
+}
+
 /// Backfill legacy classifications before indexed list and tag queries.
 ///
 /// 配信 Worker (reader) は source を変更しないので backfill も走らせない。

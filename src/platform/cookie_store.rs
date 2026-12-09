@@ -781,9 +781,10 @@ pub fn normalize_cookie_host(host: &str) -> String {
 
 /// Parse a `Cookie:` header value into `name=value` pairs, preserving order.
 ///
-/// Attributes (`Path`, `Domain`, …) are not part of a request header, so a
-/// value that carries them is trimmed down to the pairs before the first
-/// attribute.
+/// 属性と同名の Cookie (`path=…` 等) は RFC 上正当な名前なので、
+/// Set-Cookie の属性と解釈して打ち切らない。narou.rb と同じく、
+/// 保存済みの値に Set-Cookie 形式の属性が混ざっていても、そのまま
+/// (無害な余分の組として) 扱う。
 pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
     for part in header.split(';') {
@@ -795,19 +796,12 @@ pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
             continue;
         };
         let name = name.trim();
-        if name.is_empty() || is_cookie_attribute(name) {
-            break;
+        if name.is_empty() {
+            continue;
         }
         pairs.push((name.to_string(), value.trim().to_string()));
     }
     pairs
-}
-
-fn is_cookie_attribute(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "path" | "domain" | "expires" | "max-age" | "samesite" | "secure" | "httponly" | "version"
-    )
 }
 
 /// Render pairs back into a `Cookie:` header value.
@@ -1208,11 +1202,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_attributes_and_format_round_trips() {
-        let pairs = parse_cookie_header("a=1; b=2; Path=/; HttpOnly");
-        assert_eq!(pairs, vec![("a".into(), "1".into()), ("b".into(), "2".into())]);
-        assert_eq!(format_cookie_header(&pairs), "a=1; b=2");
+    fn parse_keeps_attribute_named_cookies_and_format_round_trips() {
+        // 属性と同じ名前の Cookie (RFC 上正当) を打ち切らない。
+        let pairs = parse_cookie_header("a=1; path=/x; b=2; Domain=example; HttpOnly");
+        assert_eq!(
+            pairs,
+            vec![
+                ("a".into(), "1".into()),
+                ("path".into(), "/x".into()),
+                ("b".into(), "2".into()),
+                ("Domain".into(), "example".into()),
+            ]
+        );
+        assert_eq!(format_cookie_header(&pairs), "a=1; path=/x; b=2; Domain=example");
     }
+
     #[test]
     fn decodes_a_pinned_at_rest_payload() {
         // native が書いた値 (固定ベクタ、版 2 のホストごと配列) をそのまま

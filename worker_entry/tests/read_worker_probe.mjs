@@ -77,6 +77,10 @@ export default class ReadWorkerProbe extends worker {
       return Response.json({ attempts });
     }
     const env = { ...this.env };
+    if (request.headers.get('x-test-metadata-only') === '1') {
+      delete env.NAROU_WRITER;
+      delete env.S3_BUCKET;
+    }
     reportEndpoint = env.NAROU_READ_PROBE_REPORT ?? null;
     if (env.DB) env.DB = guardedDatabase(env.DB);
     return new worker(this.ctx, env).fetch(request);
