@@ -725,6 +725,9 @@ impl ExternalApiService {
 
     /// タグの一覧 (名前と使用数)。
     pub async fn tags(&self, scope: &mut NovelReadScope) -> Result<Vec<ExternalTag>, ApplicationError> {
+        if let Some(metadata) = &self.metadata {
+            return metadata.tags().await;
+        }
         let records = self.library.records().await?;
         let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for record in self.content.read_discovered_records(scope, &records).await? {
@@ -1491,5 +1494,71 @@ mod tests {
         ] {
             assert_eq!(http_error(&ApplicationError::Platform(message.into())), expected);
         }
+    }
+
+    struct FixedMetadataTags;
+
+    impl ExternalMetadataSource for FixedMetadataTags {
+        fn list<'a>(
+            &'a self,
+            _request: &'a ExternalListRequest,
+        ) -> PlatformFuture<'a, Result<ExternalList, ApplicationError>> {
+            Box::pin(async { Err(ApplicationError::NotFound("list is not under test".into())) })
+        }
+        fn novel(&self, _id: i64) -> PlatformFuture<'_, Result<ExternalNovel, ApplicationError>> {
+            Box::pin(async { Err(ApplicationError::NotFound("novel is not under test".into())) })
+        }
+        fn tags(&self) -> PlatformFuture<'_, Result<Vec<ExternalTag>, ApplicationError>> {
+            Box::pin(async {
+                Ok(vec![ExternalTag { name: "お気に入り".to_string(), count: 51 }])
+            })
+        }
+    }
+
+    fn tags_service(metadata: bool) -> ExternalApiService {
+        let novels = Arc::new(crate::platform::mocks::MemoryNovelRepository::new());
+        let objects = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+        let library = Arc::new(LibraryService::new(
+            novels.clone(),
+            Arc::new(crate::platform::SystemClock),
+            Arc::new(crate::application::SystemFreezeStore),
+            Arc::new(crate::application::EmptySiteTimezoneProvider),
+        ));
+        let content = Arc::new(NovelContentService::new(novels, objects));
+        let settings = Arc::new(SettingsService::new(Arc::new(
+            crate::application::MemorySettingsStore::default(),
+        )));
+        let api_tokens =
+            ApiTokenService::new(Arc::new(crate::application::MemoryApiTokenStore::new(Vec::new())));
+        let service = ExternalApiService::new(
+            library,
+            content,
+            settings,
+            Arc::new(EmptyVirtualNovelDirectory),
+            api_tokens,
+        );
+        if metadata {
+            service.with_metadata(Arc::new(FixedMetadataTags))
+        } else {
+            service
+        }
+    }
+
+    #[test]
+    fn tags_route_through_the_metadata_source_when_configured() {
+        let service = tags_service(true);
+        let mut scope = service.read_scope("test-tags");
+        let tags = futures::executor::block_on(service.tags(&mut scope)).unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "お気に入り");
+        assert_eq!(tags[0].count, 51);
+    }
+
+    #[test]
+    fn tags_fall_back_to_the_content_path_without_a_metadata_source() {
+        let service = tags_service(false);
+        let mut scope = service.read_scope("test-tags");
+        let tags = futures::executor::block_on(service.tags(&mut scope)).unwrap();
+        assert!(tags.is_empty());
     }
 }

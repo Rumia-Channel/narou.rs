@@ -16,6 +16,9 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
   let baselineFormData = {};
   let loginMutationPending = false;
   let loginListStale = false;
+  // サーバー側の同時編集拒否の文言 (src/platform/cookie_store.rs の定数と同一)。
+  // この拒否だけは一覧が本当に古くなっているので、再送を許さない。
+  const CONCURRENT_EDIT_MESSAGE = 'ログイン情報が別の操作で変更されました。一覧を読み直してからもう一度操作してください';
   let loginReadGeneration = 0;
 
   // ─── Init ──────────────────────────────────────────────
@@ -691,6 +694,13 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       return result;
     } catch (e) {
       showToast(e.message, 'error');
+      // API が拒否を返した (success: false) 場合、サーバー側は何も保存して
+      // いない。同時編集の拒否以外は表示中の一覧がまだ正しいので、入力を
+      // 直してそのまま再送できるようにする。ネットワークエラーはサーバー側
+      // の状態が不明なため、読み直しを求めるままにする。
+      if (e.data && e.data.success === false && e.message !== CONCURRENT_EDIT_MESSAGE) {
+        loginListStale = false;
+      }
       return null;
     } finally {
       loginMutationPending = false;

@@ -693,6 +693,22 @@ try {
       await expectStatus(mcp, 200, 'MCP list');
       const payload = await mcp.json();
       assert.deepEqual(JSON.parse(payload.result.content[0].text).data.map(row => row.id), ids.slice(1));
+      // MCP の list_tags が配信構成 (reader → writer 転送) で機能することを確認
+      // する。Worker の MCP は HTTP の /api/v1/tags と同じ D1 スナップショット
+      // 集計 (ExternalMetadataSource) を通る。
+      const mcpTags = await external('/api/v2/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 18, method: 'tools/call',
+          params: { name: 'list_tags', arguments: {} },
+        }),
+      });
+      await expectStatus(mcpTags, 200, 'MCP list_tags');
+      const mcpTagsPayload = await mcpTags.json();
+      const tagRows = JSON.parse(mcpTagsPayload.result.content[0].text);
+      assert.equal(tagRows.find(row => row.name === tag)?.count, 51);
+      assert(!tagRows.some(row => row.name === 'vs_991'));
       const count = await admin(reader.base, '/api/novels/count', { headers });
       await expectStatus(count, 200, 'library count');
       assert.equal((await count.json()).count, seeded.length + 51);

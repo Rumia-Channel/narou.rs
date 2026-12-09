@@ -2324,6 +2324,12 @@ await check("POST /api/login/cookie stores a DevTools Cookie header without echo
   if (!(await loginWritable())) return;
   const secretToken = "contract-devtools-waf-secret";
   const secretSession = "contract-devtools-sid-secret";
+  const SITE = "www.alphapolis.co.jp";
+  // このサイトは実在サイトなので、配備先に既存のログインが残っている
+  // ことがある。後片付けで既存分を消さないよう、登録前に ID を控える。
+  const before = await json(await request("/api/login", auth()));
+  const beforeSite = (before.data?.sites ?? []).find((s) => s.site === SITE);
+  const preexistingIds = new Set((beforeSite?.logins ?? []).map((login) => login.id));
   // Reject malformed / Set-Cookie headers without echoing the secret.
   const bad = await request("/api/login/cookie", {
     method: "POST",
@@ -2354,12 +2360,38 @@ await check("POST /api/login/cookie stores a DevTools Cookie header without echo
     assert(body.success === true, `cookie paste must succeed: ${JSON.stringify(body).slice(0, 200)}`);
     const raw = JSON.stringify(body);
     assert(!raw.includes(secretToken) && !raw.includes(secretSession), "cookie values must stay hidden");
-    const entry = (body.data?.sites ?? []).find((s) => s.site === "www.alphapolis.co.jp");
+    const entry = (body.data?.sites ?? []).find((s) => s.site === SITE);
     assert(entry, `canonical site missing: ${raw}`);
     assert(entry.logins.some((login) => login.label === "DevTools"), `label missing: ${raw}`);
   } finally {
-    const cleared = await request("/api/login/www.alphapolis.co.jp", { method: "DELETE", ...auth() });
-    await cleared.arrayBuffer();
+    // 登録した 1 件 (既存 ID に含まれない新規 ID) だけを削除し、結果を検査する。
+    // サイト全体の削除 (`DELETE /api/login/{site}`) は既存のログインを消すため使わない。
+    const after = await json(await request("/api/login", auth()));
+    const afterSite = (after.data?.sites ?? []).find((s) => s.site === SITE);
+    const created = (afterSite?.logins ?? []).find((login) => !preexistingIds.has(login.id));
+    if (created) {
+      const cleared = await request(`/api/login/${SITE}/${created.index}`, {
+        method: "DELETE",
+        ...auth(),
+      });
+      const clearedBody = await json(cleared);
+      assert(
+        clearedBody.success === true,
+        `cleanup must remove the pasted entry: ${JSON.stringify(clearedBody).slice(0, 200)}`,
+      );
+    }
+    const verify = await json(await request("/api/login", auth()));
+    const verifySite = (verify.data?.sites ?? []).find((s) => s.site === SITE);
+    const remainingIds = new Set((verifySite?.logins ?? []).map((login) => login.id));
+    for (const id of preexistingIds) {
+      assert(remainingIds.has(id), `cleanup must keep pre-existing login ${id}`);
+    }
+    for (const login of verifySite?.logins ?? []) {
+      assert(
+        preexistingIds.has(login.id),
+        `cleanup must not leave the test entry: ${JSON.stringify(login).slice(0, 200)}`,
+      );
+    }
   }
 });
 

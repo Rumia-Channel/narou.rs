@@ -407,16 +407,20 @@ fn parse_pasted_cookie_header(raw: &str) -> Result<Vec<(String, String)>> {
     if trimmed.is_empty() {
         return Err(NarouError::Login("Cookie ヘッダーを入力してください".to_string()));
     }
-    if trimmed.len() >= "set-cookie:".len()
-        && trimmed[.."set-cookie:".len()].eq_ignore_ascii_case("set-cookie:")
+    // `get` は文字境界上でない範囲で `None` を返す。マルチバイト入力を
+    // 固定バイト位置で切ると panic するため、境界チェックは `get` に任せる。
+    if trimmed
+        .get(.."set-cookie:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set-cookie:"))
     {
         return Err(NarouError::Login(
             "Set-Cookie ではなく、要求ヘッダー (Request Headers) の Cookie ヘッダーを貼り付けてください"
                 .to_string(),
         ));
     }
-    let body = if trimmed.len() >= "cookie:".len()
-        && trimmed[.."cookie:".len()].eq_ignore_ascii_case("cookie:")
+    let body = if trimmed
+        .get(.."cookie:".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cookie:"))
     {
         trimmed["cookie:".len()..].trim()
     } else {
@@ -756,6 +760,26 @@ mod tests {
         }
         assert!(plan_cookie_paste(&sites, "", "sid=1", None, None).is_err());
         assert!(plan_cookie_paste(&sites, "unknown.example.invalid", "sid=1", None, None).is_err());
+    }
+
+    #[test]
+    fn plan_cookie_paste_returns_format_error_for_multibyte_prefixes_instead_of_panicking() {
+        let sites = sample_sites();
+        // どちらも接頭辞判定の固定バイト位置 (11 / 7) がマルチバイト文字の
+        // 途中に当たり、修正前は文字境界以外のスライスで panic していた。
+        for raw_cookie in [
+            "クッキー: sid=SUPER_SECRET_TOKEN_VALUE",
+            "クッキ sid=SUPER_SECRET_TOKEN_VALUE",
+            "クッキー: これは Set-Cookie ではありません",
+        ] {
+            let err = plan_cookie_paste(&sites, "www.alphapolis.co.jp", raw_cookie, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("SUPER_SECRET_TOKEN_VALUE"),
+                "error leaked cookie value: {err}"
+            );
+        }
     }
 
     #[test]
