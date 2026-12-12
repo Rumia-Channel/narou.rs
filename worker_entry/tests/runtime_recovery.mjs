@@ -413,6 +413,7 @@ try {
   assert((await api('/api/sites/localhost.yaml', definition, 'PUT')).success);
   assert((await api('/api/global_setting', { settings: {
     'queue.max-retries': 0, 'update.auto-schedule.enable': false, 'update.disabled-author-tracking': true,
+    'convert.keep-txt': true, // drained() verifies that the follow-up conversion also survives.
   } })).success);
 
   const target = name => `http://localhost:${sourcePort}/runtime-${name}/`;

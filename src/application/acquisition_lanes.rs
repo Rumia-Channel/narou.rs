@@ -133,6 +133,9 @@ pub fn mark_reserved(now: &str, token: &str) -> Statement {
 
 /// Shared exclusion for conversion and acquisition claims. Reservations count
 /// before delivery, closing the gap between dispatch and execution admission.
+/// The probe stays lane-driven: at most `LANE_COUNT` lane rows each look their
+/// `job_id` up by primary key. A flat join lets the planner scan the whole job
+/// ledger as `reserved` once per claim instead.
 pub fn guard_reservations(mut claim: Statement, job_id: &str, target: &str) -> Statement {
     let job_bind = claim.binds.len() + 1;
     let target_bind = job_bind + 1;
@@ -140,8 +143,8 @@ pub fn guard_reservations(mut claim: Statement, job_id: &str, target: &str) -> S
     let reserved = "COALESCE(reserved.normalized_target, reserved.target)";
     claim.sql.push_str(&format!(
         " AND NOT EXISTS (SELECT 1 FROM worker_acquisition_lanes AS lane \
-         JOIN worker_jobs AS reserved ON reserved.job_id = lane.job_id \
-         WHERE lane.job_id != ?{job_bind} AND {conflict})",
+         WHERE lane.job_id != ?{job_bind} AND EXISTS (SELECT 1 FROM worker_jobs AS reserved \
+           WHERE reserved.job_id = lane.job_id AND {conflict}))",
         conflict = same_novel(reserved, &candidate),
     ));
     claim.binds.extend([job_id.to_owned(), target.to_owned()]);
@@ -214,18 +217,22 @@ pub fn release_pending(job_id: Option<&str>) -> Statement {
     }
 }
 
-pub fn park_capacity(now: &str, envelope: &AcquisitionEnvelope) -> Statement {
+pub fn park_capacity(now: &str, retry_at: &str, envelope: &AcquisitionEnvelope) -> Statement {
     statement(
-        "UPDATE worker_jobs SET wait_reason = 'capacity', updated_at = ?1 \
-         WHERE job_id = ?3 AND status IN ('pending', 'retryable') \
+        "UPDATE worker_jobs SET wait_reason = 'capacity', updated_at = ?1, admission_waiting = 1, \
+           lease_until = MAX(COALESCE(lease_until, ?5), ?5) \
+         WHERE job_id = ?3 AND status IN ('pending', 'retryable') AND execution_token IS NULL \
            AND EXISTS (SELECT 1 FROM worker_acquisition_lanes WHERE lane = ?2 AND job_id = ?3 AND dispatch_token = ?4)",
-        &[now, lane_value(envelope.lane), envelope.job_id.as_str(), &envelope.dispatch_token],
+        &[now, lane_value(envelope.lane), envelope.job_id.as_str(), &envelope.dispatch_token, retry_at],
     )
 }
 
 /// Only a lost delivery or expired physical execution spends recovery budget.
 /// A recorded provider failure already spent its business attempt; retain that
 /// backoff instead of turning it into an immediately runnable pending row.
+/// Lane rows drive the update (`job_id` is unique per lane, so a job joins at
+/// most one expired lane): the `CROSS JOIN` order is fixed so each lane probes
+/// the ledger by primary key instead of every active-status row probing lanes.
 pub fn recover_jobs(now: &str) -> Statement {
     statement(format!(
         "UPDATE worker_jobs AS job SET \
@@ -241,11 +248,12 @@ pub fn recover_jobs(now: &str) -> Statement {
              OR (status IN ('pending', 'running') AND recovery_attempts >= {max_recovery}) THEN NULL ELSE 'lane' END, \
            lease_until = CASE WHEN status IN ('running', 'permanent') THEN NULL ELSE lease_until END, \
            execution_token = NULL, updated_at = ?1 \
-         WHERE status IN ('pending', 'running', 'retryable', 'permanent') \
-           AND (status NOT IN ('running', 'permanent') OR lease_until IS NULL OR lease_until <= ?1) \
-           AND EXISTS (SELECT 1 FROM worker_acquisition_lanes AS lane \
-             WHERE lane.job_id = job.job_id AND lane.lease_until <= ?1 \
-               AND (job.execution_token IS NULL OR job.execution_token = lane.dispatch_token))",
+         WHERE job.job_id IN (SELECT j2.job_id FROM worker_acquisition_lanes AS lane \
+           CROSS JOIN worker_jobs AS j2 ON j2.job_id = lane.job_id \
+           WHERE lane.lease_until <= ?1 \
+             AND j2.status IN ('pending', 'running', 'retryable', 'permanent') \
+             AND (j2.status NOT IN ('running', 'permanent') OR j2.lease_until IS NULL OR j2.lease_until <= ?1) \
+             AND (j2.execution_token IS NULL OR j2.execution_token = lane.dispatch_token))",
         max_recovery = worker_ledger::MAX_RECOVERY_ATTEMPTS,
     ), &[now])
 }
@@ -310,6 +318,24 @@ mod tests {
         apply(&db, finish_job(NOW,&assignments[0]));
         apply(&db, release(&assignments[0]));
         assert_eq!(reserve_one(&db,"next").unwrap().job_id.as_str(), "a2");
+    }
+
+    #[test]
+    fn capacity_parking_releases_delivery_without_spending_recovery() {
+        let db = database();
+        insert(&db, "busy", "1", "a");
+        let old = reserve_one(&db, "old").unwrap();
+        assert_eq!(apply(&db, park_capacity(NOW, LEASE, &old)), 1);
+        assert_eq!(apply(&db, release(&old)), 1);
+        assert!(reserve_one(&db, "early").is_none());
+        assert_eq!(apply(&db, recover_jobs(LATER)), 0);
+        assert_eq!(apply(&db, reserve(LATER, "2026-11-16T00:31:00Z", "new")), 1);
+        assert_eq!(apply(&db, park_capacity(LATER, LEASE, &old)), 0);
+        assert_eq!(apply(&db, release(&old)), 0);
+        let state: (i64,i64,String) = db.query_row(
+            "SELECT attempts,recovery_attempts,dispatch_token FROM worker_jobs JOIN worker_acquisition_lanes USING(job_id)",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(state, (0, 0, "new".into()));
     }
 
     #[test]
@@ -436,5 +462,84 @@ mod tests {
         assert_eq!(apply(&db, release_pending(None)), 0);
         let owner: String = db.query_row("SELECT job_id FROM worker_acquisition_lanes WHERE job_id IS NOT NULL", [], |row| row.get(0)).unwrap();
         assert_eq!(owner, "b");
+    }
+
+    /// The claim's reservation exclusion must stay lane-driven: each of the
+    /// few lane rows probes the ledger by primary key. Regressing to a flat
+    /// `lane JOIN worker_jobs AS reserved` scans the whole job history once
+    /// per claim (the measured D1 incident).
+    #[test]
+    fn claim_reservation_probe_stays_lane_driven_over_large_history() {
+        let db = database();
+        db.execute_batch(
+            "CREATE INDEX worker_jobs_status_idx ON worker_jobs(status, created_at);
+             CREATE INDEX worker_jobs_execution_owner_idx ON worker_jobs(status, execution_token, lease_until);
+             CREATE INDEX worker_jobs_site_owner_idx ON worker_jobs(site_key, kind, status)
+                 WHERE status = 'running' OR (status = 'permanent' AND execution_token IS NOT NULL);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<30000)
+             INSERT INTO worker_jobs(job_id,kind,target,status,created_at,updated_at)
+             SELECT 'history-'||i,'update',CAST(i AS TEXT),'permanent','old','old' FROM ids;",
+        ).unwrap();
+        insert(&db, "held", "555", "b");
+        insert(&db, "zz-candidate", "999", "a");
+        assert_eq!(reserve_one(&db, "held-token").unwrap().job_id.as_str(), "held");
+        let candidate = reserve_one(&db, "candidate-token").unwrap();
+        assert_eq!(candidate.job_id.as_str(), "zz-candidate");
+        let statement = claim(NOW, LEASE, &candidate, "999", "a");
+        let mut prepared = db.prepare(&statement.sql).unwrap();
+        assert_eq!(prepared.execute(rusqlite::params_from_iter(&statement.binds)).unwrap(), 1);
+        let steps = prepared.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 50_000, "reservation exclusion reread job history: {steps} VM steps");
+    }
+
+    /// Expired-lane recovery must enumerate only lane-held jobs (at most
+    /// `LANE_COUNT` primary-key probes), never the whole active ledger —
+    /// and still skip jobs whose token no longer matches the reservation
+    /// (a newer owner reclaimed it) and jobs that hold no lane at all.
+    #[test]
+    fn expired_lane_recovery_stays_lane_driven_over_large_history() {
+        let db = database();
+        db.execute_batch(
+            "CREATE INDEX worker_jobs_status_idx ON worker_jobs(status, created_at);
+             CREATE INDEX worker_jobs_execution_owner_idx ON worker_jobs(status, execution_token, lease_until);
+             CREATE INDEX worker_jobs_site_owner_idx ON worker_jobs(site_key, kind, status)
+                 WHERE status = 'running' OR (status = 'permanent' AND execution_token IS NOT NULL);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<30000)
+             INSERT INTO worker_jobs(job_id,kind,target,status,created_at,updated_at)
+             SELECT 'history-'||i,'update',CAST(i AS TEXT),'permanent','old','old' FROM ids;",
+        ).unwrap();
+        insert(&db, "expired", "555", "a");
+        insert(&db, "reowned", "888", "d");
+        let owner = reserve_one(&db, "expired-token").unwrap();
+        reserve_one(&db, "reowned-token").unwrap();
+        db.execute("UPDATE worker_jobs SET status='running', execution_token=?1, lease_until='2026-11-16T00:01:00Z', recovery_attempts=1 WHERE job_id='expired'",
+            params![owner.dispatch_token]).unwrap();
+        // The reservation is stale but the job row is owned by a newer token.
+        db.execute("UPDATE worker_jobs SET status='running', execution_token='other-token', lease_until='2026-11-16T00:01:00Z' WHERE job_id='reowned'", []).unwrap();
+        // An expired execution with no lane at all belongs to the generic
+        // reaper (`select_stuck`/`mark_reenqueue`), not to lane recovery.
+        insert(&db, "unlaned", "777", "c");
+        db.execute("UPDATE worker_jobs SET status='running', execution_token='foreign', lease_until='2026-11-16T00:01:00Z' WHERE job_id='unlaned'", []).unwrap();
+        let statement = recover_jobs(LATER);
+        let mut prepared = db.prepare(&statement.sql).unwrap();
+        assert_eq!(prepared.execute(rusqlite::params_from_iter(&statement.binds)).unwrap(), 1);
+        let steps = prepared.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(steps < 50_000, "lane recovery reread job history: {steps} VM steps");
+        let recovered: (String, i64, Option<String>, Option<String>, Option<String>, i64) = db.query_row(
+            "SELECT status, recovery_attempts, execution_token, lease_until, wait_reason, admission_waiting \
+             FROM worker_jobs WHERE job_id = 'expired'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        ).unwrap();
+        assert_eq!(recovered, ("pending".to_string(), 2, None, None, Some("lane".to_string()), 1));
+        let reowned_state: (String, Option<String>) = db.query_row(
+            "SELECT status, execution_token FROM worker_jobs WHERE job_id = 'reowned'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(reowned_state, ("running".to_string(), Some("other-token".to_string())));
+        let unlaned_state: (String, Option<String>) = db.query_row(
+            "SELECT status, execution_token FROM worker_jobs WHERE job_id = 'unlaned'",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(unlaned_state, ("running".to_string(), Some("foreign".to_string())));
     }
 }

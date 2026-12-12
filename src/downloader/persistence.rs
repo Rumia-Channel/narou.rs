@@ -20,6 +20,12 @@ use super::types::{SectionElement, SectionFile, SubtitleInfo, TocFile};
 /// 複数保持しないよう 1 件に固定し、消費側の pull を次の読み取り境界にする。
 pub const SECTION_READ_WINDOW: usize = if cfg!(target_arch = "wasm32") { 1 } else { 4 };
 
+/// スナップショット読みの先読み上限。各補充はこの件数かバイト数の早い方で
+/// 打ち切られ、バッファが空になるたびに次の分を読む。件数側は IN クエリや
+/// 呼び出し粒度の上限、バイト数側はメモリ上限。
+const SECTION_SNAPSHOT_READ_BATCH: usize = 32;
+const SECTION_SNAPSHOT_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+
 /// An owned, ordered section source. Only the section currently requested by
 /// the consumer is decoded; dropping it cancels the remaining reads.
 #[cfg(not(target_arch = "wasm32"))]
@@ -182,13 +188,48 @@ impl PersistenceService {
     /// consumer must not publish a partial result before successful EOF.
     pub fn stream_sections_snapshot(&self, lease: NovelReadLease, keys: NovelObjectKeys, toc: TocFile) -> SectionStream {
         let expected_toc = serialize_toc(&toc).map(|text| <[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+        // 先読みバッファ: canonical キーを `SECTION_SNAPSHOT_READ_BATCH` 件 /
+        // `SECTION_SNAPSHOT_BUFFER_BYTES` までまとめ読みし、ミス分だけ
+        // legacy fallback を逐次プローブする。リース側のまとめ読み
+        // (`read_small_many`) が admission 検査・参照解決をバッチ化するので、
+        // セクションあたりの制御面往復を消せる。
         Box::pin(futures::stream::try_unfold(
-            (lease, keys, toc, expected_toc, 0usize, Vec::<ObjectFingerprint>::new()),
-            |(mut lease, keys, toc, expected_toc, position, mut fingerprints)| async move {
+            (lease, keys, toc, expected_toc, 0usize, Vec::<ObjectFingerprint>::new(), std::collections::VecDeque::<(usize, Option<(ObjectKey, Vec<u8>)>)>::new()),
+            |(mut lease, keys, toc, expected_toc, mut position, mut fingerprints, mut buffer)| async move {
                 let result: Result<Option<SectionFile>> = async {
                     let expected = expected_toc.as_ref().map_err(|error| NarouError::Platform(error.to_string()))?;
-                    if let Some(subtitle) = toc.subtitles.get(position) {
-                        let (bytes, key) = read_section_bytes(&mut lease, &keys, subtitle).await?.ok_or_else(|| {
+                    if buffer.is_empty() && position < toc.subtitles.len() {
+                        let end = (position + SECTION_SNAPSHOT_READ_BATCH).min(toc.subtitles.len());
+                        let window: Vec<ObjectKey> = toc.subtitles[position..end]
+                            .iter()
+                            .map(|subtitle| keys.section(&subtitle.index, &subtitle.file_subtitle))
+                            .collect();
+                        let read = lease.read_small_many(&window, SECTION_SNAPSHOT_BUFFER_BYTES).await?;
+                        let fetched = read.len();
+                        for (offset, object) in read.into_iter().enumerate() {
+                            let section_position = position + offset;
+                            let subtitle = &toc.subtitles[section_position];
+                            let entry = match object {
+                                Some(bytes) => Some((window[offset].clone(), bytes)),
+                                None => {
+                                    let mut resolved = None;
+                                    for fallback in keys.legacy_section_fallbacks(&subtitle.index, &subtitle.file_subtitle) {
+                                        let probe = lease.read_small_many(std::slice::from_ref(&fallback), u64::MAX).await?;
+                                        if let Some(Some(bytes)) = probe.into_iter().next() {
+                                            resolved = Some((fallback, bytes));
+                                            break;
+                                        }
+                                    }
+                                    resolved
+                                }
+                            };
+                            buffer.push_back((section_position, entry));
+                        }
+                        position += fetched;
+                    }
+                    if let Some((section_position, entry)) = buffer.pop_front() {
+                        let subtitle = &toc.subtitles[section_position];
+                        let (key, bytes) = entry.ok_or_else(|| {
                             NarouError::Io(std::io::Error::new(std::io::ErrorKind::NotFound,
                                 format!("section file not found: expected '{}' in {}/本文", section_filename(subtitle), keys.prefix())))
                         })?;
@@ -214,7 +255,7 @@ impl PersistenceService {
                     Ok(None)
                 }.await;
                 match result {
-                    Ok(Some(section)) => Ok(Some((section, (lease, keys, toc, expected_toc, position + 1, fingerprints)))),
+                    Ok(Some(section)) => Ok(Some((section, (lease, keys, toc, expected_toc, position, fingerprints, buffer)))),
                     Ok(None) => { let _ = lease.release().await; Ok(None) }
                     Err(error) => { let _ = lease.release().await; Err(error) }
                 }
@@ -1056,13 +1097,99 @@ mod tests {
                 &keys.section(&subtitle.index, &subtitle.file_subtitle),
                 serialize_section(&section).unwrap().into_bytes(),
             ).await.unwrap();
-            let mut stream = service.stream_sections_snapshot(test_read(&service, &keys).await, keys, toc);
-            let error = stream.next().await.unwrap().unwrap_err();
-            assert!(matches!(error, NarouError::Platform(_)));
-        });
-    }
-
-    fn section_file(subtitle: &SubtitleInfo, body: &str) -> SectionFile {
+        let mut stream = service.stream_sections_snapshot(test_read(&service, &keys).await, keys, toc);
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(error, NarouError::Platform(_)));
+    });
+}
+#[test]
+fn section_snapshot_reads_body_stored_under_legacy_fallback_key() {
+    // Ruby 版由来のサニタイズ前キーにだけ本文が残っている配置:
+    // canonical の一括読みがミスを返し、fallback プローブで拾う。
+    let store = Arc::new(MemoryObjectStore::new());
+    let service = PersistenceService::new(store.clone());
+    let keys = NovelObjectKeys::new("site", "book", false).unwrap();
+    let mut subtitle = subtitle();
+    subtitle.file_subtitle = "第1話. ".to_string();
+    let toc = TocFile {
+        title: "title".into(), author: "author".into(), toc_url: "https://example.test/".into(),
+        story: None, subtitles: vec![subtitle.clone()], novel_type: Some(1),
+    };
+    futures::executor::block_on(async {
+        service.save_toc(&test_write(&service, store.clone(), &keys).await, &keys, &toc).await.unwrap();
+        let fallback = keys
+            .legacy_section_fallbacks(&subtitle.index, &subtitle.file_subtitle)
+            .into_iter()
+            .next()
+            .expect("trailing '. ' must produce a legacy fallback key");
+        store
+            .write_small(&fallback, serialize_section(&section_file(&subtitle, "legacy body")).unwrap().into_bytes())
+            .await
+            .unwrap();
+        let mut stream = service.stream_sections_snapshot(test_read(&service, &keys).await, keys, toc);
+        let section = stream.next().await.unwrap().unwrap();
+        assert_eq!(section.element.body, "legacy body");
+        assert!(stream.next().await.is_none());
+    });
+}
+#[test]
+fn section_snapshot_reports_missing_section_with_original_message() {
+    // canonical も fallback も無いセクションは、従来どおり走査位置の
+    // NotFound を返す (まとめ読み化で silent skip しない)。
+    let store = Arc::new(MemoryObjectStore::new());
+    let service = PersistenceService::new(store.clone());
+    let keys = NovelObjectKeys::new("site", "book", false).unwrap();
+    let mut subtitle = subtitle();
+    subtitle.file_subtitle = "第1話. ".to_string();
+    let toc = TocFile {
+        title: "title".into(), author: "author".into(), toc_url: "https://example.test/".into(),
+        story: None, subtitles: vec![subtitle.clone()], novel_type: Some(1),
+    };
+    futures::executor::block_on(async {
+        service.save_toc(&test_write(&service, store.clone(), &keys).await, &keys, &toc).await.unwrap();
+        let mut stream = service.stream_sections_snapshot(test_read(&service, &keys).await, keys, toc);
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(matches!(error, NarouError::Io(_)));
+        assert!(
+            error.to_string().contains("section file not found"),
+            "{error}"
+        );
+    });
+}
+#[test]
+fn section_snapshot_streams_all_sections_across_prefetch_windows() {
+    // SECTION_SNAPSHOT_READ_BATCH (=32) を超える件数でも、先読み窓を
+    // またいで全件・入力順で返ること。
+    let store = Arc::new(MemoryObjectStore::new());
+    let service = PersistenceService::new(store.clone());
+    let keys = NovelObjectKeys::new("site", "book", false).unwrap();
+    let subtitles: Vec<SubtitleInfo> = (1..=40)
+        .map(|index| SubtitleInfo { index: index.to_string(), ..subtitle() })
+        .collect();
+    let toc = TocFile {
+        title: "title".into(), author: "author".into(), toc_url: "https://example.test/".into(),
+        story: None, subtitles: subtitles.clone(), novel_type: Some(1),
+    };
+    futures::executor::block_on(async {
+        service.save_toc(&test_write(&service, store.clone(), &keys).await, &keys, &toc).await.unwrap();
+        for subtitle in &toc.subtitles {
+            store
+                .write_small(
+                    &keys.section(&subtitle.index, &subtitle.file_subtitle),
+                    serialize_section(&section_file(subtitle, "body")).unwrap().into_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut stream = service.stream_sections_snapshot(test_read(&service, &keys).await, keys, toc);
+        let mut indexes = Vec::new();
+        while let Some(item) = stream.next().await {
+            indexes.push(item.unwrap().index);
+        }
+        assert_eq!(indexes, (1..=40).map(|index| index.to_string()).collect::<Vec<_>>());
+    });
+}
+fn section_file(subtitle: &SubtitleInfo, body: &str) -> SectionFile {
         SectionFile {
             index: subtitle.index.clone(),
             href: subtitle.href.clone(),

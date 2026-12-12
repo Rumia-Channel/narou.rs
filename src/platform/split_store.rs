@@ -176,6 +176,30 @@ impl ObjectStore for SplitStore {
             let stream=pair.assets.read_stream_range(key,range).await?;access.renew_reader(prefix,lease,super::READER_LEASE_SECS).await?;Ok(stream)
         })
     }
+    /// 保存先 (primary / 挿絵 / staging) ごとに連続 run へ分けて各持ち側の
+    /// まとめ読みへ委譲し、入力順の接頭辞として併合する。片側がバイト上限で
+    /// 打ち切った場合は以降を読まず、全体が接頭辞に収まるようにする。
+    fn read_small_leased_many<'a>(&'a self, prefix: &'a ObjectPrefix, lease: &'a super::GateLease, keys: &'a [ObjectKey], max_bytes: u64) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(keys.len());
+            let mut total = 0u64;
+            let mut index = 0usize;
+            while index < keys.len() {
+                let side = &self.pair_for(&keys[index]).objects;
+                let mut end = index + 1;
+                while end < keys.len() && Arc::ptr_eq(&self.pair_for(&keys[end]).objects, side) { end += 1; }
+                let remaining = max_bytes.saturating_sub(total);
+                if remaining == 0 { break; }
+                let read = side.read_small_leased_many(prefix, lease, &keys[index..end], remaining).await?;
+                let got = read.len();
+                total = total.saturating_add(read.iter().map(|object| object.as_ref().map_or(0, |bytes| bytes.len() as u64)).sum::<u64>());
+                out.extend(read);
+                if got < end - index { break; }
+                index = end;
+            }
+            Ok(out)
+        })
+    }
     fn write_small_guarded<'a>(&'a self, fence: &'a super::WriteFence, key: &'a ObjectKey, data: Vec<u8>) -> PlatformFuture<'a, Result<()>> {
         self.pair_for(key).objects.write_small_guarded(fence,key,data)
     }

@@ -51,7 +51,7 @@ headers:
   Referer: \k<top_url>/
 confirm_over18: no
 append_title_to_folder_name: yes
-version: 2.0
+version: 2.1
 
 # ------------------------------------------------------------
 # 作品属性 (未一致は小説)。a は単体イラスト・漫画、c は漫画シリーズ。
@@ -101,7 +101,8 @@ preprocess: |-
   end
   if body.mangaSeries
     for series in body.mangaSeries
-      emit "author_novel::https://www.pixiv.net/ajax/series/${series.id}"
+      let owner = series.userId || url.gsub(/^.*\/ajax\/user\/(\d+)\/profile\/all.*$/, "$1")
+      emit "author_novel::https://www.pixiv.net/user/${owner}/series/${series.id}"
       emit "author_comic_series::${series.id}"
     end
   end
@@ -132,6 +133,9 @@ preprocess: |-
       emit "login_partial::1"
     end
     emit "ncode::c${series.id}"
+    if series.userId
+      emit "display_url::https://www.pixiv.net/user/${series.userId}/series/${series.id}"
+    end
     emit "title::${series.title}"
     emit "story::${series.description.replace("\n", "<br>")}"
     emit "novel_type::連載中"
@@ -168,10 +172,12 @@ preprocess: |-
           # sl 4 以上 (R-15 相当) は非ログインでは urls がすべて null になり、
           # 画像を一切取得できないのでログインが必要とみなす。
           let sl_sensitive = work.body.sl != null && work.body.sl != "" && work.body.sl != 0 && work.body.sl != 1 && work.body.sl != 2
-          let needs_cookie = work.body.restrict == 2 || (work.body.illustType == 2 && work.body.xRestrict != null && work.body.xRestrict != 0) || sl_sensitive
-          if work.body.title && (work.body.urls.original || work.body.illustType == 2) && (has_cookie || !needs_cookie)
+          # sl だけならログイン後の original で判定できる。変更のない各話の
+          # /pages を目次のたびに取得しない。限定公開・うごイラの確認は残す。
+          let verify_pages = work.body.restrict == 2 || (work.body.illustType == 2 && (sl_sensitive || (work.body.xRestrict != null && work.body.xRestrict != 0)))
+          if work.body.title && (work.body.urls.original || work.body.illustType == 2) && (has_cookie || !(verify_pages || sl_sensitive))
             let readable = 1
-            if needs_cookie
+            if verify_pages
               let pages = fetch_json_required("https://www.pixiv.net/ajax/illust/${entry.workId}/pages", [404])
               if pages == null
                 let readable = 0
@@ -269,26 +275,27 @@ preprocess: |-
       if art_text == "" && (art_pages == null || art_pages.error || !body.urls.original)
         emit "login_required::1"
       end
+      # 小説と同じくシリーズの 1 話を直接指定したときも単体で登録できる。
+      emit "ncode::a${body.id}"
+      emit "display_url::https://www.pixiv.net/artworks/${body.id}"
+      emit "title::${body.title}"
+      emit "author::${body.userName}"
       if body.seriesNavData
-        # シリーズの 1 話。作品情報はシリーズの目次ページが持つので前書きだけ出す。
         emit "introduction::"
         emit body.description.replace("\n", "<br>")
         emit "::introduction_end"
       else
-        emit "ncode::a${body.id}"
-        emit "title::${body.title}"
-        emit "author::${body.userName}"
         emit "story::${body.description.replace("\n", "<br>")}"
-        emit "novel_type::短編"
-        emit "general_all_no::1"
-        emit "general_firstup::${body.createDate}"
-        emit "general_lastup::${body.uploadDate}"
-        emit "novelupdated_at::${body.uploadDate}"
-        emit "length::0"
-        if body.tags && body.tags.tags && body.tags.tags.is_array
-          for tag in body.tags.tags
-            emit "tag::${tag.tag}"
-          end
+      end
+      emit "novel_type::短編"
+      emit "general_all_no::1"
+      emit "general_firstup::${body.createDate}"
+      emit "general_lastup::${body.uploadDate}"
+      emit "novelupdated_at::${body.uploadDate}"
+      emit "length::0"
+      if body.tags && body.tags.tags && body.tags.tags.is_array
+        for tag in body.tags.tags
+          emit "tag::${tag.tag}"
         end
       end
       emit "body::"
@@ -343,6 +350,7 @@ preprocess: |-
         if body.total
           # 小説シリーズの詳細ページ
           emit "ncode::s${body.id}"
+          emit "display_url::https://www.pixiv.net/novel/series/${body.id}"
           emit "title::${body.title}"
           emit "author::${body.userName}"
           emit "story::${body.caption.replace("\n", "<br>")}"
@@ -367,6 +375,7 @@ preprocess: |-
             # 小説ページ (単体作品、またはシリーズの各話)。レコードの同一性は話その
             # ものなので、シリーズの一部でも話の ID を使う。
             emit "ncode::n${body.id}"
+            emit "display_url::https://www.pixiv.net/novel/show.php?id=${body.id}"
             emit "title::${body.title}"
             emit "author::${body.userName}"
             # キャプションは話の前書き。単体作品ではあらすじそのものなので story に
@@ -489,6 +498,8 @@ novel_info_url: \\k<toc_url>
 # ncode (n = 小説, s = シリーズ)。URL の数値だけでは作品種別をまたいで
 # 衝突するため、ページが持つ種別付きの ID を採用する。
 ncode: ^ncode::(?<ncode>[^\n]+)$
+# 表示用 URL の未記録や旧版の Ajax リンクも次の取得で修復する。
+display_url: ^display_url::(?<display_url>https://www\.pixiv\.net/(?:user/\d+/series/|artworks/|novel/series/|novel/show\.php\?id=)\d+)$
 
 # タイトル
 t: ^title::(?<title>[^\n]+)$

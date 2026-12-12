@@ -183,6 +183,9 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - 保存に成功した挿絵は、その取得処理が保持する実体一覧にも直ちに反映する。同じ画像が抽出本文と取得直後の HTML に重複して現れても取り直さず、保存に失敗した画像を「実体あり」とは扱わない。Native / Worker の共通処理で、欠落画像の自己修復は維持する
 - ハーメルンのタグ抽出は `webnovel/syosetu.org.yaml` の詳細表・目次ページ両方のパターンで行い、短編ページのあらすじ・本文をタグとして取り込まない
 - Pixiv (`webnovel/www.pixiv.net.yaml`) は小説 / 小説シリーズ / イラスト・漫画 (`/artworks/A`) / 漫画シリーズ (`/user/U/series/S`) の 4 種を扱い、ncode は `n`/`s`/`a`/`c` + ID。イラストは 1 話・本文がページ画像のみ、漫画シリーズは各作品を 1 話とする連載。取得先 API は `toc_url` の `by_target` (ターゲット URL ごとのテンプレート) で切り替える
+- 作者追跡で追加する Pixiv 漫画シリーズのリンクは `/user/U/series/S` の作品ページを使う。旧版の Ajax リンクや表示用 URL が未記録の作品も、次の更新成功時にサイト定義の `display_url` から同じ作品のページを特定できればリンクを直す。作品 ID・取得先 URL は変わらない。
+- Pixiv 漫画シリーズの更新では、ログイン後の作品情報で閲覧できることが分かる通常の画像について、変更のない話の画像一覧を取り直さない。新着・変更のあった話、マイピク限定や閲覧制限のあるうごイラの画像確認は従来どおり行う。
+- Pixiv 漫画シリーズに属する作品も、個別の `/artworks/A` を直接指定したときはその作品だけを登録できる。
 - Pixiv (`webnovel/www.pixiv.net.yaml`) は `/ajax/*` の JSON を `preprocess:` DSL で中間テキスト化して取得する。単体作品 URL (`/novel/show.php?id=N`) は短編 (novel_type 2) として 1 話、シリーズ URL (`/novel/series/S`) は目次 30 話ずつの複数ページ取得で全話を登録する。シリーズの 1 話 URL はその話だけを単体作品として登録する
 - Pixiv 小説シリーズのタグは、シリーズ自身と全話の目次メタデータから収集する。後続ページや後半の話だけに付いたタグも初出順に重複除去し、`auto-add-tags=true` なら本文を再取得しない更新でも追加する。既存の手動タグは保持する。サイト固有の抽出は YAML (`version: 1.6`)、ページ間の収集・統合は共通 downloader が担う。漫画シリーズはシリーズ情報にタグが無く各話の作品 API (`/ajax/illust/{workId}`) にだけタグがあるため、同じ仕組みで各話のタグを統合する (2026-10-21 修正)。
 - Pixiv の ncode はサイト定義の `ncode:` キーで `n` + 数値 (小説) / `s` + 数値 (小説シリーズ) / `a` + 数値 (イラスト・漫画) / `c` + 数値 (漫画シリーズ) を組み立てる。URL の数値だけでは作品種別をまたいで衝突するため
@@ -930,6 +933,9 @@ narou setting name         # 読み取り
 - queue worker が `.narou/queue.yaml` 永続キューを読み書きし、download / update / auto_update / convert / send / backup / mail の queued job を別プロセスまたは worker 内処理で実行する。Ruby版同様 `pending` / `running` を分けて保持し、legacy `cmd` / `args` / `meta` / `status` / `created_at` / `started_at` を維持したまま復元できる。`concurrency` 有効時は外部通信あり(download/update/auto_update)とその他(convert/send/backup/mail)を別 lane で並列実行し、無効時は全 job を投入順に逐次実行する
 - 外部 API v2 は通常の取得・更新キューを利用する。`POST /api/v2/jobs` は `kind: download|update`・対象の配列（1〜100 件）・任意の `force` を受け付け、対象ごとの投入結果とジョブ ID を返す。`GET /api/v2/jobs/{id}` は共通状態・進捗・失敗理由・作品 ID と新着話を返す。v1 の読み取りと `/api/read/v1` は変更しない。
 - Workers の更新は上記 `update` 節の取得専用4レーンを使う。`GET /api/jobs/{id}` の任意の診断項目 `site_key`・`normalized_target`・`waiting_reason`・`acquisition_lane` で、同系列待ち・空き枠待ち・配信待ち・容量待ちを区別できる。配信トークンは返さない。
+- Workers では時間のかかる目次の取得をページ単位で再開する。先頭ページは再確認し、同じジョブ・ログイン・サイト定義の解析済みページだけを再利用する。再開しても目次・本文・挿絵が進まない場合は、無制限に同じ作品を実行せず、通常の再試行設定に従う。容量待ちは再試行回数に含めない。変換の順番待ちは先行する変換の実行中に配信消失として数えない。
+- Workers で新規取得が中止されたとき、後片付けは削除待ちの作品だけを対象にする。通常作品の件数によって同じ作品の再取得が長時間待たされることはない。保存先に所有者不明のデータが残っている場合は上書きしない。
+- Workers の `convert.keep-txt=false`（既定）では、変換済みテキストを残さないため、取得後の不要な自動変換を省略する。手動の変換は実行でき、EPUB は従来どおりダウンロード時に生成する。
 - Workers の未実行の取得予約は、待機ジョブの取消・キュークリアと同じ D1 batch で解放する。旧配信が失われていても後続の同系列を止めず、実行中・中止処理中の所有権は物理処理が戻るまで保持する。
 - 一時的なネットワーク失敗で夜間更新全体が止まらないよう、queue worker は失敗した job を `JobOutcome::Failed` 時に判定し、`retry_count < max_retries` かつ恒久失敗 (detail に "not found" / "invalid argument" / "no such file" / "permanent failure" / "永久失敗" / "恒久失敗" を含む) でなければ `available_at` 付きで `active_pending` へ自動再投入する。`available_at` 経過後の job だけが `pop` 系で取り出されるためスリープを挟まない。Web UI には `queue_retry` イベントを、追加試行なしで `failed` へ落ちた場合は従来どおり `queue_failed` イベントを通知する
 - Web UI は初期表示でキューの件数と復元案内だけを取得する。キュー詳細はモーダルを開いたときに取得し、開いている間だけキューイベント・定期更新で再取得する

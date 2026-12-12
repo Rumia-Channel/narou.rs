@@ -97,11 +97,8 @@ pub(crate) async fn table_reload_after_job(runtime: &WorkerRuntime) -> bool {
 /// 文字列で判定して `queue_cancelled` を送出する ([`settle_lost_execution`])。
 pub(crate) const USER_CANCEL_REASON: &str = "cancelled by user via Web UI";
 
-/// Delay of the rare capacity retry of an assigned acquisition.
-///
-/// The reservation is retained by the capacity park, so the same envelope can
-/// be delivered again without losing the job.
-const CAPACITY_RETRY_DELAY_SECS: u32 = 5;
+/// A failed identity lookup has not acquired an execution claim yet.
+const PREFLIGHT_RETRY_DELAY_SECS: u32 = 5;
 
 /// A lightweight ledger for the paths that must not build the full runtime.
 fn bare_ledger(env: &Env) -> Result<crate::ledger::D1JobLedger> {
@@ -206,12 +203,9 @@ pub async fn process_acquisition_batch(
         let Some(memory_permit) = crate::memory_budget::try_heavy() else {
             let ledger = bare_ledger(env)?;
             ledger.park_acquisition_capacity(&envelope).await?;
-            // The assignment is retained, so the same envelope may be
-            // delivered again without losing the job.
-            let options = QueueRetryOptionsBuilder::new()
-                .with_delay_seconds(CAPACITY_RETRY_DELAY_SECS)
-                .build();
-            message.retry_with_options(&options);
+            // D1 owns the hold and the next dispatch. Contention must not
+            // exhaust provider retries and strand this lane in the DLQ.
+            message.ack();
             continue;
         };
         let runtime = WorkerRuntime::build(env).await.map_err(worker_error)?;
@@ -762,7 +756,7 @@ async fn execute_assigned(
                         // A transient failure keeps the assignment: the
                         // delivery is retried by the queue.
                         let options = QueueRetryOptionsBuilder::new()
-                            .with_delay_seconds(CAPACITY_RETRY_DELAY_SECS)
+                            .with_delay_seconds(PREFLIGHT_RETRY_DELAY_SECS)
                             .build();
                         message.retry_with_options(&options);
                         return Ok(AcquisitionCompletion::Retain);

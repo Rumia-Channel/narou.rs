@@ -522,6 +522,31 @@ impl NovelReadLease {
         Ok(Some(bytes))
     }
 
+    /// `read_small` のまとめ読み。`keys` を順に読み、object が無い要素は
+    /// `None` として、入力の**接頭辞**を返す (`max_bytes` 分を集めた時点で
+    /// 打ち切る実装があり得るため、呼び出し側は返数分だけ読み位置を進める)。
+    /// admission の検査はこの lease が担い、ストア側はまとめて行える形。
+    pub async fn read_small_many(
+        &mut self,
+        keys: &[ObjectKey],
+        max_bytes: u64,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
+        for key in keys {
+            if !self.prefix.matches(key) {
+                return Err(key_outside_novel(&self.prefix, key));
+            }
+        }
+        self.refresh().await?;
+        let read = self
+            .objects
+            .read_small_leased_many(&self.prefix, &self.lease, keys, max_bytes)
+            .await?;
+        if !keys.is_empty() && read.is_empty() {
+            return Err(NarouError::Platform("leased batch read returned no objects".into()));
+        }
+        Ok(read)
+    }
+
     /// Recheck immutable references without re-fetching their bodies. Mutable
     /// fallbacks still read through this exact lease, never an unguarded store.
     pub async fn verify_fingerprints<'input>(
