@@ -2258,6 +2258,13 @@ impl Downloader {
             preserved: bool,
         }
 
+        // Old parsers accepted notes without a body. The section digest covers
+        // all three fields, so it cannot identify these rows. Check the stored
+        // bodies once, within the same budget and checkpoint as normal updates.
+        const VERIFIED_BODIES: &str = "required_bodies_verified";
+        let verify_saved_bodies = setting.require_body && existing_record.as_ref().is_some_and(|record| {
+            record.extra_fields.get(VERIFIED_BODIES).and_then(serde_yaml::Value::as_bool) != Some(true)
+        });
         let mut updated_count = 0usize;
         let mut new_arrivals = existing_id.is_none();
         let mut new_arrival_subtitles = Vec::new();
@@ -2403,8 +2410,19 @@ impl Downloader {
                     }
                 }
                 let is_new_arrival = plan.is_new_arrival;
-                let needs_download = plan.needs_download;
                 let resumed_was_tracked = plan.resumed || plan.checkpointed.is_some();
+                if verify_saved_bodies && !resumed_was_tracked && !plan.needs_download
+                    && plan.predownloaded.is_none()
+                    && self.persistence.load_section(access.ensure_read().await?, &object_keys, subtitle)
+                        .await?.is_none_or(|saved| saved.element.body.trim().is_empty())
+                {
+                    plan.needs_download = true;
+                    download_count += 1;
+                    if let Some(progress) = self.progress.as_deref() {
+                        progress.set_length_async(download_count as u64).await;
+                    }
+                }
+                let needs_download = plan.needs_download;
                 // 中断された実行を再開したセクションは、前回の索引保存前に実行が
                 // 終わっている可能性がある (挿絵の実体だけが残り、対応表が無い
                 // 状態)。再開したセクションは取得を省く分だけ挿絵の登録も
@@ -2845,10 +2863,16 @@ impl Downloader {
             sections_deleted,
         );
 
+        let bodies_verified = setting.require_body && preserved_indices.is_empty();
         let id = if let Some(eid) = existing_id {
             match self.novels.get_current(eid.into()).await? {
                 Some(existing) => {
                     let mut updated = existing.clone();
+                    if bodies_verified && verify_saved_bodies {
+                        updated.extra_fields.insert(VERIFIED_BODIES.into(), true.into());
+                    } else if !setting.require_body {
+                        updated.extra_fields.remove(VERIFIED_BODIES);
+                    }
                     if !record.author.is_empty() {
                         updated.author = record.author.clone();
                     }
@@ -2924,6 +2948,9 @@ impl Downloader {
             rec.id = new_id;
             rec.tags = auto_tags;
             rec.set_attribute_tag(work_type.tag());
+            if bodies_verified {
+                rec.extra_fields.insert(VERIFIED_BODIES.into(), true.into());
+            }
             let creation = creation.as_deref_mut().ok_or_else(|| NarouError::Platform("new download lost its create claim".into()))?;
             self.novels.apply_create_guarded(write.fence(), &creation.reservation, rec).await?;
             creation.committed = true;
@@ -5629,6 +5656,48 @@ is_narou: false
     }
 
 
+
+    #[tokio::test]
+    async fn required_body_repairs_unchanged_legacy_sections_and_protects_valid_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd_guard = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir_all(temp.path().join(".narou")).unwrap();
+        let (mut downloader, objects, _, http, keys) = creation_download_fixture();
+        downloader.settings = Arc::new(crate::downloader::settings::SnapshotDownloaderSettings::default());
+        let target = "https://example.com/n1234ab/";
+        let first = "https://example.com/n1234ab/1/";
+        let second = "https://example.com/n1234ab/2/";
+        http.add_text(target, 200, concat!(
+            r#"<h1>Creation Identity</h1><span>Author</span>"#,
+            r#"<a href="/n1234ab/1/" data-date="2000-01-01">第1話</a>"#,
+            r#"<a href="/n1234ab/2/" data-date="2000-01-02">第2話</a>"#,
+        ));
+        http.add_text(second, 200, "<main>本文の抽出に失敗</main>");
+        let initial = downloader.download_novel(target).await.unwrap();
+        let good = keys.section("1", "第1話");
+        let broken = keys.section("2", "第2話");
+        let original = objects.read_small(&good).await.unwrap().unwrap();
+        let saved = objects.read_small(&broken).await.unwrap().unwrap();
+        let section: super::types::SectionFile = serde_yaml::from_slice(&saved).unwrap();
+        assert!(section.element.body.is_empty());
+
+        Arc::make_mut(&mut downloader.site_settings)[0].require_body = true;
+        downloader.section_hash_cache.clear();
+        http.add_text(first, 200, "<main>must not overwrite the good section</main>");
+        http.add_text(second, 200, r#"<div class="body">復旧した本文</div>"#);
+        let repaired = downloader.download_novel(target).await.unwrap();
+        assert_eq!(repaired.id, initial.id);
+        assert_eq!(repaired.updated_count, 1);
+        let restored = objects.read_small(&broken).await.unwrap().unwrap();
+        let section: super::types::SectionFile = serde_yaml::from_slice(&restored).unwrap();
+        assert_eq!(section.element.body, "復旧した本文");
+        assert_eq!(downloader.download_novel(target).await.unwrap().updated_count, 0);
+
+        let err = downloader.download_novel_with_force(target, true).await.unwrap_err();
+        assert!(matches!(err, NarouError::SiteSetting(_)), "{err}");
+        assert_eq!(objects.read_small(&good).await.unwrap().unwrap(), original);
+        assert_eq!(objects.read_small(&broken).await.unwrap().unwrap(), restored);
+    }
 
     #[tokio::test]
     async fn renamed_subtitle_and_chapter_preserve_history_and_allow_later_updates() {

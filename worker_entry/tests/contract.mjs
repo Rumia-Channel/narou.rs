@@ -1098,6 +1098,112 @@ if (QUEUE_CHECKS) {
       }
     }
   }));
+
+  // require_body: true のサイト定義では body_pattern が空を返す話を保存前に
+  // 拒否する。成功扱いにも空本文への上書きにもならないことを確認する。
+  await checkLocal("API v2 jobs require_body refuses a vanished body and keeps the stored section", async () => withExternalApi(async (headers) => {
+    const family = `require-body-${crypto.randomBytes(6).toString("hex")}`;
+    const site = `${family}-book`;
+    const source = await startFamilySource({ family });
+    const target = `${source.origin}/${family}/${family}-book/`;
+    const bodyText = `${family} 第1話の本文です`;
+    let novelId;
+    let activeJobId;
+    const removeNovel = async (id) => {
+      // 失敗した取得の後続ジョブが lease を保持している間は削除が 423 を
+      // 返すので、queue が空になるのを待ってからリトライループに入る。
+      const idleDeadline = Date.now() + 30_000;
+      while (Date.now() < idleDeadline) {
+        const q = await json(await request("/api/queue/status", auth()));
+        if (q.pending === 0 && q.running_count === 0) break;
+        await delay(100);
+      }
+      const removeDeadline = Date.now() + 15_000;
+      let removed;
+      while (true) {
+        removed = await request("/api/novels/remove", {
+          method: "POST", ...auth(),
+          body: JSON.stringify({ ids: [id], with_file: true }),
+        });
+        if (removed.status !== 423 || Date.now() >= removeDeadline) break;
+        await removed.arrayBuffer();
+        await delay(100);
+      }
+      assert.equal(removed.status, 200);
+      await removed.arrayBuffer();
+    };
+    try {
+      const definition = `${familySiteDefinition({ family, novel: "book", port: source.port })}require_body: true\n`;
+      const stored = await request(`/api/sites/${site}`, {
+        method: "PUT", ...auth(), body: definition,
+      });
+      assert.equal(stored.status, 200);
+      assert.equal((await json(stored)).success, true);
+      const created = await createExternalJobs(headers, { kind: "download", targets: [target] });
+      assert.equal(created.jobs.length, 1);
+      activeJobId = created.jobs[0].job_id;
+      const completed = await waitForExternalJob(headers, activeJobId, externalTerminal);
+      activeJobId = undefined;
+      assert.equal(completed.status, "succeeded", JSON.stringify(completed));
+      novelId = completed.results?.[0]?.novel_id;
+      assert(Number.isInteger(novelId) && novelId > 0);
+      const section = async () => {
+        const response = await request(`/api/v1/novels/${novelId}/sections/1`, { headers });
+        assert.equal(response.status, 200);
+        return json(response);
+      };
+      assert((await section()).body.includes(bodyText), "the first download must store the body");
+      // 目次の日付だけ進み、話ページは 200 のまま本文マークアップが消えた
+      // 状態 (body_pattern の capture が空になる)。
+      source.episodes.set("1", { subtitle: "第1話", date: "2000-01-02", body: null });
+      const update = await createExternalJobs(headers, { kind: "update", targets: [String(novelId)] });
+      assert.equal(update.jobs[0].status, "queued");
+      activeJobId = update.jobs[0].job_id;
+      const refused = await waitForExternalJob(headers, activeJobId, externalTerminal);
+      activeJobId = undefined;
+      assert.notEqual(refused.status, "succeeded", `an empty body must fail the update: ${JSON.stringify(refused)}`);
+      assert.equal(typeof refused.error, "string");
+      assert(refused.error.length > 0, "the refused update must explain itself");
+      assert(
+        (await section()).body.includes(bodyText),
+        "the refused update must not overwrite the stored body",
+      );
+      // 取得済みのものを消してから本文の取れない小説を新規 download しても
+      // 成功と報告されない (空の本文が保存されない) こと。
+      await removeNovel(novelId);
+      novelId = undefined;
+      const failed = await createExternalJobs(headers, { kind: "download", targets: [target] });
+      assert.equal(failed.jobs.length, 1);
+      activeJobId = failed.jobs[0].job_id;
+      const rejected = await waitForExternalJob(headers, activeJobId, externalTerminal);
+      activeJobId = undefined;
+      assert.notEqual(rejected.status, "succeeded", `an empty body must fail the download: ${JSON.stringify(rejected)}`);
+      assert.equal(typeof rejected.error, "string");
+      assert(rejected.error.length > 0, "the rejected download must explain itself");
+    } finally {
+      source.release();
+      try {
+        // 実行中のジョブを先に終端まで追う (失敗した download がレコードだけ
+        // 残す場合があるので削除は toc_url で掃除する)。
+        if (activeJobId) {
+          await waitForExternalJob(headers, activeJobId, externalTerminal);
+        }
+        const listed = await json(await request("/api/novels?limit=1000", auth()));
+        for (const record of listed.data ?? []) {
+          // family はテストごとに一意なので URL 正規化差を気にせず拾える。
+          if (String(record.toc_url ?? "").includes(`/${family}/`)) await removeNovel(record.id);
+        }
+      } finally {
+        try {
+          const removed = await request(`/api/sites/${site}`, { method: "DELETE", ...auth() });
+          assert.equal(removed.status, 200);
+          await removed.arrayBuffer();
+        } finally {
+          await source.close();
+        }
+      }
+    }
+  }));
 }
 
 await check("HEAD preserves text and JSON error metadata without a body", async () => {

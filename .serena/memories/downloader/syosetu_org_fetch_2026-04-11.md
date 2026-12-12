@@ -1,5 +1,8 @@
 # syosetu.org fetch / UA / brotli / title-author fix (2026-04-11)
 
+## v0.7.2 — 2026-12-12
+`webnovel/syosetu.org.yaml` 2.0 accepts shaded episode links and extra attributes on the body and note containers. `require_body: true` rejects missing or whitespace-only bodies before caching or replacing a section. Native and Worker updates check unchanged legacy sections in execution order, refetch empty bodies, then mark the record `required_bodies_verified` to avoid scanning on every update. The digest covers author notes too, so a nonempty digest alone is not proof of valid body text. Do not bypass the existing TOC shrink guard.
+
 Implemented and verified after the syosetu.org 403 report for `download https://syosetu.org/novel/232822/`.
 
 ## Implemented

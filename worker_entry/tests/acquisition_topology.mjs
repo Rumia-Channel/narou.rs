@@ -303,6 +303,12 @@ export function createObservationSink() {
 export async function startFamilySource({ family }) {
   const requests = [];
   let gate = null;
+  // 系列内のどの novel にも同じ話集合を返す。テストが `source.episodes` を
+  // 書き換えると以後の応答に反映される (`body: null` はページが 200 のまま
+  // 本文マークアップだけを落とす。require_body 系の検査用)。
+  const episodes = new Map([
+    ['1', { subtitle: '第1話', date: '2000-01-01', body: `<p>${family} 第1話の本文です。</p>` }],
+  ]);
 
   const handler = async (req, res) => {
     try {
@@ -323,16 +329,29 @@ export async function startFamilySource({ family }) {
       }
       const episode = new RegExp(`^/${family}/[^/]+/(\\d+)/$`).exec(path);
       if (episode) {
+        const entry = episodes.get(episode[1]);
+        if (!entry) {
+          res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h1>Not Found</h1>');
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<div class="body"><p>${family} 第${episode[1]}話の本文です。</p></div>`);
+        res.end(entry.body === null
+          ? `<h2>${entry.subtitle}</h2>`
+          : `<div class="body">${entry.body}</div>`);
         return;
       }
       if (new RegExp(`^/${family}/[^/]+/$`).test(path)) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         const novel = path.split('/')[2];
+        const list = [...episodes.entries()]
+          .sort((a, b) => Number(a[0]) - Number(b[0]))
+          .map(([index, entry]) =>
+            `<a href="/${family}/${novel}/${index}/">${entry.subtitle}</a>` +
+            `<time class="episode-date">${entry.date}</time>`)
+          .join('');
         res.end(
-          `<h1>${family} ${novel} Story</h1><span class="author">Source Author</span>` +
-          `<a href="/${family}/${novel}/1/">第1話</a><time class="episode-date">2000-01-01</time>`,
+          `<h1>${family} ${novel} Story</h1><span class="author">Source Author</span>${list}`,
         );
         return;
       }
@@ -366,6 +385,7 @@ export async function startFamilySource({ family }) {
     port,
     origin: `http://localhost:${port}`,
     requests,
+    episodes,
     /** 以後の GET 応答を保留する (保留中は応答しない)。 */
     hold() {
       gate = { holds: [] };
