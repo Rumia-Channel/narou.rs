@@ -50,6 +50,7 @@ jobs:
           url: ${{ secrets.WEBDAV_URL }}
           username: ${{ secrets.WEBDAV_USERNAME }}
           password: ${{ secrets.WEBDAV_PASSWORD }}
+          key-prefix: ${{ secrets.SCCACHE_WEBDAV_KEY_PREFIX }}
 
       - uses: actions/setup-node@v5
         with:
@@ -101,3 +102,5 @@ jobs:
             narou_rs-*-linux-x86_64-gpl.tar.gz
             narou_rs-*-linux-x86_64-gpl.tar.gz.sha256
           retention-days: 30
+      - if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
+        uses: ./.github/actions/sccache-stats

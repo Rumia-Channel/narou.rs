@@ -1,0 +1,16 @@
+name: Rust compilation cache statistics
+description: Report cache counters without publishing the private WebDAV path.
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $counts = sccache --show-stats 2>$null | Where-Object {
+          $_ -match '^(Cache hits|Cache misses|Cache errors|Cache writes|Cache write errors)\s+\d+\s*$'
+        }
+        if (!$counts) {
+          Write-Output '::warning::No sccache statistics available.'
+          exit 0
+        }
+        $counts
+        '### sccache', '```', $counts, '```' | Out-File -Append $env:GITHUB_STEP_SUMMARY

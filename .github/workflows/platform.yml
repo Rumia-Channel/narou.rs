@@ -54,6 +54,7 @@ jobs:
           url: ${{ secrets.WEBDAV_URL }}
           username: ${{ secrets.WEBDAV_USERNAME }}
           password: ${{ secrets.WEBDAV_PASSWORD }}
+          key-prefix: ${{ secrets.SCCACHE_WEBDAV_KEY_PREFIX }}
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
@@ -126,6 +127,9 @@ jobs:
           name: transfer-browser-surfaces
           path: target/transfer-browser-artifacts/*.png
           if-no-files-found: ignore
+      - &cache-stats
+        if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
+        uses: ./.github/actions/sccache-stats
 
   native-gpl:
     name: Native check (lite/GPL)
@@ -154,6 +158,7 @@ jobs:
       - run: cargo test -p narou_rs --test digest_cancellation --features lite -- --test-threads=1
       # Verify the GPL (embedded AozoraEpub3_Lite) binary links.
       - run: cargo build -p narou_rs --bin narou_rs --features lite
+      - *cache-stats
 
   wasm:
     name: Portable wasm check
@@ -182,6 +187,7 @@ jobs:
         run: |
           wasm-bindgen target/wasm32-unknown-unknown/release/narou_transfer_wasm.wasm --target nodejs --out-dir target/transfer-wasm-smoke
           node transfer_wasm/tests/streaming.mjs target/transfer-wasm-smoke/narou_transfer_wasm.js
+      - *cache-stats
 
   worker:
     name: Worker release artifact
@@ -211,6 +217,7 @@ jobs:
       # public/assets/transfer; the deployable artifact is incomplete without it.
       - run: node build_assets.mjs
       - run: worker-build --release
+      - *cache-stats
 
   worker-contract:
     name: Worker contract tests (local workerd)
@@ -256,8 +263,9 @@ jobs:
         run: node tests/runtime_recovery.mjs
       - name: Worker acquisition lane concurrency
         run: node tests/acquisition_concurrency.mjs
+      - *cache-stats
 
-  # デプロイ。GitHub Environments は用途で 2 つに分ける:
+  # デプロイと署名は SharedCompilationCache とは別の Environment を使う:
   #   `Cloudflare` … この 2 ジョブ (develop / production) が使う Workers 用の値
   #     secrets: CLOUDFLARE_ACCOUNT_ID (または CLOUDFLARE_ACCOUT_ID) / CLOUDFLARE_API_TOKEN /
   #              SERVICE_DOMAIN (production 必須) / DEVELOP_DOMAIN (develop・任意。ドメインは
@@ -504,3 +512,4 @@ jobs:
       # a stale table, so compare it against the manifest.
       - name: Direct dependency table is current
         run: python3 scripts/check-license-table.py
+      - *cache-stats

@@ -89,6 +89,7 @@ jobs:
           url: ${{ secrets.WEBDAV_URL }}
           username: ${{ secrets.WEBDAV_USERNAME }}
           password: ${{ secrets.WEBDAV_PASSWORD }}
+          key-prefix: ${{ secrets.SCCACHE_WEBDAV_KEY_PREFIX }}
 
       - name: Add Rust target
         shell: pwsh
@@ -145,6 +146,9 @@ jobs:
           name: unsigned-mcp-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/narou_rs_mcp.exe
           if-no-files-found: error
+      - &cache-stats
+        if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
+        uses: ./.github/actions/sccache-stats
 
   sign-helpers:
     name: Sign Windows helper binaries
@@ -569,6 +573,7 @@ jobs:
           name: ${{ steps.package.outputs.archive_name }}
           path: ${{ steps.package.outputs.archive_path }}
           if-no-files-found: error
+      - *cache-stats
 
   sign-windows:
     name: Sign Windows binaries
