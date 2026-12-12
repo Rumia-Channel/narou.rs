@@ -44,16 +44,16 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
     // 対象パスとメソッドの組を先に検証する (native のルート定義と同じく、
     // パスはあるがメソッドが違う場合は 405)。
     enum Route {
-        FeatureTourPending,
-        FeatureTourAll,
-        FeatureTourSeen,
-        FeatureTourConfig,
+        Pending,
+        All,
+        Seen,
+        Config,
     }
     let route = match (req.method(), path.as_str()) {
-        (Method::Get, "/api/feature_tour/pending") => Route::FeatureTourPending,
-        (Method::Get, "/api/feature_tour/all") => Route::FeatureTourAll,
-        (Method::Post, "/api/feature_tour/seen") => Route::FeatureTourSeen,
-        (Method::Post, "/api/feature_tour/config") => Route::FeatureTourConfig,
+        (Method::Get, "/api/feature_tour/pending") => Route::Pending,
+        (Method::Get, "/api/feature_tour/all") => Route::All,
+        (Method::Post, "/api/feature_tour/seen") => Route::Seen,
+        (Method::Post, "/api/feature_tour/config") => Route::Config,
         (
             _,
             "/api/webui/config"
@@ -76,10 +76,10 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
         }
     };
     match route {
-        Route::FeatureTourPending => feature_tour_pending(&runtime).await,
-        Route::FeatureTourAll => feature_tour_all(&runtime).await,
-        Route::FeatureTourSeen => feature_tour_seen(&mut req, &runtime).await,
-        Route::FeatureTourConfig => feature_tour_config(&mut req, &runtime).await,
+        Route::Pending => feature_tour_pending(&runtime).await,
+        Route::All => feature_tour_all(&runtime).await,
+        Route::Seen => feature_tour_seen(&mut req, &runtime).await,
+        Route::Config => feature_tour_config(&mut req, &runtime).await,
     }
 }
 

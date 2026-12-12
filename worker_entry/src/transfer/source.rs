@@ -82,7 +82,7 @@ impl WorkerTransferBackend{
     pub(super) async fn frozen_source(&self,session:&SessionId,ordinal:u32)->Result<Option<FrozenSource>,TransferError>{statement(&self.db,"SELECT novel_id,kind,record_revision,content_revision,membership_digest,member_count FROM transfer_export_sources WHERE session_id=? AND novel_ordinal=?",&[session.0.as_str().into(),(ordinal as f64).into()])?.first(None).await.map_err(error)}
     async fn verify_source(&self,source:&FrozenSource)->Result<(),TransferError>{
         if self.revision(source.novel_id).await?!=(source.record_revision.clone(),source.content_revision.clone()){return Err(stale("selected source changed while freezing metadata"));}
-        if let Some(expected)=source.membership_digest.as_deref(){if self.membership(source.novel_id).await?!=expected{return Err(stale("selected parent membership changed while freezing metadata"));}}Ok(())
+        if let Some(expected)=source.membership_digest.as_deref() && self.membership(source.novel_id).await?!=expected{return Err(stale("selected parent membership changed while freezing metadata"));}Ok(())
     }
     async fn add_normal(&self,session:&SessionId,id:i64,next:&mut u32,seen:&mut HashSet<i64>,statements:&mut Vec<D1PreparedStatement>)->Result<(String,String),TransferError>{
         let (revision,content)=self.revision(id).await?;

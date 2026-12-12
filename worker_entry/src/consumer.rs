@@ -173,7 +173,7 @@ pub async fn process_acquisition_batch(
             // Legacy envelopes are ingress notifications: they are drained into
             // the dispatcher, never executed in a lane.
             let runtime = WorkerRuntime::build(env).await.map_err(worker_error)?;
-            drain_ingress(&runtime, runtime.push(), &value, &message).await?;
+            drain_ingress(&runtime, runtime.push(), value, &message).await?;
             continue;
         }
         let envelope: AcquisitionEnvelope = match serde_json::from_value(value.clone()) {
@@ -694,7 +694,6 @@ async fn process_discrete(
     };
     settle_outcome(
         runtime,
-        push,
         &job_id,
         job,
         execution_token,
@@ -835,7 +834,6 @@ async fn execute_assigned(
         };
         settle_outcome(
             runtime,
-            push,
             &envelope.job_id,
             &job,
             execution_token,
@@ -883,7 +881,6 @@ async fn execute_assigned(
     };
     settle_outcome(
         runtime,
-        push,
         &envelope.job_id,
         &job,
         execution_token,
@@ -909,7 +906,6 @@ enum RetryDispatch {
 /// Write the durable outcome of one execution and settle the message.
 async fn settle_outcome(
     runtime: &WorkerRuntime,
-    push: &PushHubClient,
     job_id: &JobId,
     job: &JobPlan,
     execution_token: &str,
@@ -917,6 +913,7 @@ async fn settle_outcome(
     message: &Message<serde_json::Value>,
     retry: RetryDispatch,
 ) -> Result<()> {
+    let push = runtime.push();
     match outcome {
         JobOutcome::Succeeded => {
             if let Err(error) = runtime
@@ -931,10 +928,10 @@ async fn settle_outcome(
             {
                 // Distinguish cancellation from a superseding execution
                 // without changing the successor's row or reservations.
-                settle_lost_execution(runtime, push, &job_id, &execution_token, message, error).await?;
+                settle_lost_execution(runtime, push, job_id, execution_token, message, error).await?;
                 return Ok(());
             }
-            advance_terminal_creation(runtime, &job_id).await?;
+            advance_terminal_creation(runtime, job_id).await?;
             broadcast_terminal_events(
                 push,
                 job_id,
@@ -957,10 +954,10 @@ async fn settle_outcome(
                 )
                 .await
             {
-                settle_lost_execution(runtime, push, &job_id, &execution_token, message, error).await?;
+                settle_lost_execution(runtime, push, job_id, execution_token, message, error).await?;
                 return Ok(());
             }
-            advance_terminal_creation(runtime, &job_id).await?;
+            advance_terminal_creation(runtime, job_id).await?;
             broadcast_terminal_events(
                 push,
                 job_id,
@@ -984,7 +981,7 @@ async fn settle_outcome(
                 .await
             {
                 // 中断されたジョブを再投入しない (行は terminal 済み)。
-                settle_lost_execution(runtime, push, &job_id, &execution_token, message, error).await?;
+                settle_lost_execution(runtime, push, job_id, execution_token, message, error).await?;
                 return Ok(());
             }
             broadcast_terminal_events(
@@ -1019,10 +1016,10 @@ async fn settle_outcome(
                 .await
             {
                 // 実行中にキャンセルされたなら queue_failed は出さない。
-                settle_lost_execution(runtime, push, &job_id, &execution_token, message, error).await?;
+                settle_lost_execution(runtime, push, job_id, execution_token, message, error).await?;
                 return Ok(());
             }
-            advance_terminal_creation(runtime, &job_id).await?;
+            advance_terminal_creation(runtime, job_id).await?;
             console_log!("job {job_id} blocked: {reason}");
             broadcast_failure(runtime, push, job_id, &reason).await;
             message.ack();
@@ -1039,10 +1036,10 @@ async fn settle_outcome(
                 .await
             {
                 // 実行中にキャンセルされたなら queue_failed は出さない。
-                settle_lost_execution(runtime, push, &job_id, &execution_token, message, error).await?;
+                settle_lost_execution(runtime, push, job_id, execution_token, message, error).await?;
                 return Ok(());
             }
-            advance_terminal_creation(runtime, &job_id).await?;
+            advance_terminal_creation(runtime, job_id).await?;
             console_log!("job {job_id} failed permanently: {reason}");
             broadcast_failure(runtime, push, job_id, &reason).await;
             message.ack();
@@ -1052,7 +1049,7 @@ async fn settle_outcome(
                 Err(error) => {
                     // Confirm cancellation or lost authority in D1. A stale
                     // physical execution must not retry/fail its successor.
-                    settle_lost_execution(runtime, push, &job_id, &execution_token, message, error).await?;
+                    settle_lost_execution(runtime, push, job_id, execution_token, message, error).await?;
                     return Ok(());
                 }
                 Ok(RetryDisposition::Rescheduled {

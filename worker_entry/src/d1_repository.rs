@@ -801,7 +801,8 @@ impl FreezeStore for D1FreezeStore {
 
 impl FreezeMutationStore for D1FreezeStore {
     fn set_frozen_guarded_many<'a>(&'a self,fences:&'a [narou_rs::platform::WriteFence],ids:&'a [NovelId],frozen:bool)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
-        if ids.is_empty(){return Ok(());}if fences.is_empty(){return Err(NarouError::Platform("freeze has no captured fence".into()));}
+        if ids.is_empty(){return Ok(());}
+        if fences.is_empty(){return Err(NarouError::Platform("freeze has no captured fence".into()));}
         let db=self.db.primary_view();let repository=D1NovelRepository::new(db.clone());let records=repository.get_many_current(ids).await?;
         let storage=crate::d1_object_store::D1ObjectStore::new(db.clone());let mut statements=Vec::new();let mut tokens=Vec::with_capacity(fences.len());
         for fence in fences{let token=crate::content_store::nonce()?;statements.push(storage.open_guard(fence,&token)?);tokens.push(token);}
@@ -1374,7 +1375,7 @@ fn record_binds(record: &NovelRecord) -> Result<Vec<BindValue>> {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
-    use narou_rs::db::novel_query::{self, select_sql, sort_direction, WhereSql};
+    use narou_rs::db::novel_query::{self, sort_direction, WhereSql};
     use narou_rs::platform::{NovelSortKey, SearchField, SearchTerm};
 
     /// D1's bind type *is* the shared [`NovelBind`], so the tests below run the
