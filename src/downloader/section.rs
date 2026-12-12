@@ -151,6 +151,13 @@ pub fn parse_section_html(
             .unwrap_or_default();
     }
 
+    if setting.require_body && element.body.trim().is_empty() {
+        return Err(crate::error::NarouError::SiteSetting(format!(
+            "{}: 本文を抽出できませんでした。サイト定義の body_pattern を確認してください。",
+            setting.sitename
+        )));
+    }
+
     Ok((element, html_source))
 }
 
@@ -210,6 +217,62 @@ mod tests {
             "<p>本文<ruby><rb>死線</rb><rp>(</rp><rt>デッドライン</rt><rp>)</rp></ruby></p>"
         );
         assert_eq!(section.postscript, "後書き");
+    }
+
+    /// 現行マークアップ (2026-12 以降): honbun div は
+    /// `data-correct-episode` / `data-correct-revision` などの属性を持つ。
+    /// `<div id="honbun">` に完全一致した旧パターンは本文を拾えず、
+    /// 空のまま保存されていた。
+    #[test]
+    fn hameln_section_patterns_extract_body_with_data_attributes() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        let html = concat!(
+            r#"<div id="maegaki" data-novel="1">前書き<br><hr><br></div>"#,
+            "\n",
+            r#"<div id="honbun" data-correct-episode="4427664" data-correct-revision="d421215"><p>本文</p><a href="https://pic.syosetu.org/novel/1.png" alt="挿絵" name='img'>【挿絵表示】</a></div>"#,
+            "\n",
+            r#"<div id="atogaki" data-post="x"><br><hr><br>後書き</div>"#,
+            "\n",
+            r#"<span id="analytics_end"></span>"#,
+        );
+
+        let (section, _) = parse_section_html(setting, html.to_string()).unwrap();
+
+        assert_eq!(section.introduction, "前書き");
+        assert_eq!(
+            section.body,
+            "<p>本文</p><a href=\"https://pic.syosetu.org/novel/1.png\" alt=\"挿絵\" name='img'>【挿絵表示】</a>"
+        );
+        assert_eq!(section.postscript, "後書き");
+
+        // 挿絵リンクは illust_grep_pattern が本文から拾える。
+        let illust = regex::Regex::new(setting.illust_grep_pattern.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            &illust.captures(&section.body).unwrap()["src"],
+            "https://pic.syosetu.org/novel/1.png"
+        );
+    }
+
+    /// `require_body: true` により honbun が無い・空のページはエラーになり、
+    /// 空本文がそのまま保存されない。
+    #[test]
+    fn hameln_section_rejects_empty_or_missing_body() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        assert!(setting.require_body);
+
+        for html in [
+            r#"<div class="ss">本文を含まないページ</div><span id="analytics_end"></span>"#,
+            r#"<div id="honbun" data-correct-episode="1"></div><span id="analytics_end"></span>"#,
+            r#"<div id="honbun"></div><div id="atogaki"><br><hr><br>後書き</div><span id="analytics_end"></span>"#,
+            r#"<div id="honbun">　 </div><span id="analytics_end"></span>"#,
+        ] {
+            assert!(
+                parse_section_html(setting, html.to_string()).is_err(),
+                "{html}"
+            );
+        }
     }
 
     #[test]

@@ -222,6 +222,9 @@ pub struct SiteSetting {
     pub toc_page_max: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_pattern: Option<String>,
+    /// Reject an empty capture before writing a section. Some sites allow notes-only posts.
+    #[serde(default, deserialize_with = "deserialize_yes_no_bool")]
+    pub require_body: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduction_pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

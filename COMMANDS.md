@@ -182,6 +182,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - 索引 (`.illustration_cache.yaml`) が知っている挿絵でも、`<prefix>/挿絵` の一覧に実体が無ければ取り直す (自己修復)。索引が空でないときだけ 1 小説 1 回一覧するので、通常の更新に余分な往復は付かない (2026-10-08 修正)
 - 保存に成功した挿絵は、その取得処理が保持する実体一覧にも直ちに反映する。同じ画像が抽出本文と取得直後の HTML に重複して現れても取り直さず、保存に失敗した画像を「実体あり」とは扱わない。Native / Worker の共通処理で、欠落画像の自己修復は維持する
 - ハーメルンのタグ抽出は `webnovel/syosetu.org.yaml` の詳細表・目次ページ両方のパターンで行い、短編ページのあらすじ・本文をタグとして取り込まない
+- ハーメルンのサイト定義 2.0 は目次の色分けと本文の追加属性に対応。`require_body: true` のサイトでは本文を抽出できなかった話をエラーにし、保存済みの本文を空で上書きしない。未指定の場合は従来どおり前書き・後書きだけの話も許可する。
 - Pixiv (`webnovel/www.pixiv.net.yaml`) は小説 / 小説シリーズ / イラスト・漫画 (`/artworks/A`) / 漫画シリーズ (`/user/U/series/S`) の 4 種を扱い、ncode は `n`/`s`/`a`/`c` + ID。イラストは 1 話・本文がページ画像のみ、漫画シリーズは各作品を 1 話とする連載。取得先 API は `toc_url` の `by_target` (ターゲット URL ごとのテンプレート) で切り替える
 - 作者追跡で追加する Pixiv 漫画シリーズのリンクは `/user/U/series/S` の作品ページを使う。旧版の Ajax リンクや表示用 URL が未記録の作品も、次の更新成功時にサイト定義の `display_url` から同じ作品のページを特定できればリンクを直す。作品 ID・取得先 URL は変わらない。
 - Pixiv 漫画シリーズの更新では、ログイン後の作品情報で閲覧できることが分かる通常の画像について、変更のない話の画像一覧を取り直さない。新着・変更のあった話、マイピク限定や閲覧制限のあるうごイラの画像確認は従来どおり行う。
@@ -261,6 +262,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - `-f`/`--force`: 凍結小説も更新
 - `-s`/`--sort-by KEY`: 更新順ソート（設定 `update.sort-by` にも対応）。有効キーは `db::sort_keys` (`src/db/sort.rs`) の `id`, `last_update`, `general_lastup`, `last_check_date`, `title`, `author`, `sitename`, `novel_type`, `tags`, `general_all_no`, `length`, `status`, `toc_url`, `new_arrivals_date`
 - `-i`/`--ignore-all`: 引数なし時の全更新を無効化
+- ハーメルンなど `require_body: true` のサイトは、移行後の初回更新で旧版の保存本文を確認し、掲載日に変更がなくても空の話・目次から抜けていた話を再取得する。強制再ダウンロードは不要。
 - 標準入力からのターゲット読み取りに対応。Ruby版同様 `narou tag ... | narou u` や `narou l -t "foo bar" | narou u` のようなパイプ入力を解決
 - ターゲット解決: Ruby版 `tagname_to_ids`/`Downloader.get_data_by_target` 相当に合わせ、ID、URL、Nコード、タイトル、`.narou/alias.yaml` 別名、通常タグ名、`tag:NAME`、`^tag:NAME` を解決
 - 既存小説更新時は Ruby版同様に DB の `toc_url` から `ncode` などのURLキャプチャを復元し、登録済みの `sitename` / `file_title` を保存先として維持する。サイト定義の `append_title_to_folder_name` やサイト名が変わっても既存フォルダへ保存し、旧目次を使って話数減少を判定する。通常更新による旧フォルダの自動削除は行わず、個別設定・置換規則・EPUB を保持する（明示的な更新で本文・目次を変更する挙動は維持）

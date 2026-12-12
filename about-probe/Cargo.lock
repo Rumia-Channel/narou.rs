@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "narou_rs"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "argon2",
  "async-compression",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "narou_transfer_wasm"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "futures",
  "js-sys",

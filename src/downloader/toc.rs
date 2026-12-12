@@ -1275,6 +1275,85 @@ mod tests {
         assert_eq!(subtitles[1].subtitle, "通常タイトル");
     }
 
+    /// 現行マークアップ (2026-12 以降): 奇数行は
+    /// `episode-list__link episode-list__link--shaded`、偶数行は素の
+    /// `episode-list__link` で、子要素の間に空白を挟まない。<time> は
+    /// itemprop / datetime を持つ。`class="episode-list__link"` に完全一致
+    /// した旧パターンは shaded の奇数行を拾えず話が抜けていた。
+    #[test]
+    fn hameln_episode_list_parses_shaded_and_plain_rows() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        let toc_source = concat!(
+            r#"<ul class="episode-list__items">"#,
+            r#"<li class="episode-list__chapter"><div class="episode-list__chapter-title">第一章</div></li>"#,
+            r#"<li class="episode-list__item"><a href="./1.html" class="episode-list__link episode-list__link--shaded"><span class="episode-list__mark"></span><span class="episode-list__title">first</span><time class="episode-list__date" itemprop="datePublished" datetime="2026-12-10T22:00Z">2026/12/10 22:00</time><span class="episode-list__revision"> </span></a></li>"#,
+            r#"<li class="episode-list__item"><a href="./2.html" class="episode-list__link"><span class="episode-list__mark"></span><span class="episode-list__title">second</span><time class="episode-list__date" itemprop="datePublished" datetime="2026-12-11T10:30Z">2026/12/11 10:30</time><span class="episode-list__revision" title="2026/12/12 09:15改稿">(<u>改</u>)</span></a></li>"#,
+            r#"</ul>"#,
+        );
+
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].index, "1");
+        assert_eq!(subtitles[0].href, "1.html");
+        assert_eq!(subtitles[0].chapter, "第一章");
+        assert_eq!(subtitles[0].subtitle, "first");
+        assert_eq!(subtitles[0].subdate, "2026/12/10 22:00");
+        assert_eq!(subtitles[0].subupdate, None);
+        assert_eq!(subtitles[1].index, "2");
+        assert_eq!(subtitles[1].chapter, "");
+        assert_eq!(subtitles[1].subtitle, "second");
+        assert_eq!(subtitles[1].subdate, "2026/12/11 10:30");
+        assert_eq!(subtitles[1].subupdate.as_deref(), Some("2026/12/12 09:15"));
+    }
+
+    /// 追加 class / data-* / id などの属性を持つ行は拾いつつ、リンク class を
+    /// 持たない別種の <li> やリンク class の無い壊れた行を飲み込んで次の話が
+    /// 消えないこと (属性許容はタグ内の `[^>]*` 止まり)。
+    #[test]
+    fn hameln_episode_list_tolerates_attributes_without_crossing_rows() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        let toc_source = r#"
+<li class="episode-list__item episode-list__item--featured" data-nid="55">
+  <a id="ep3" href="./3.html" class="episode-list__link episode-list__link--shaded" data-x="1">
+    <span class="episode-list__mark" data-kind="new"><i class="icon">new</i></span>
+    <span class="episode-list__title" data-t="3">第三話</span>
+    <time class="episode-list__date" itemprop="datePublished" datetime="2026-12-01T00:00Z">2026/12/01 00:00</time>
+    <span class="episode-list__revision" data-n="1" title="2026/12/05 12:34改稿">改</span>
+  </a>
+</li>
+<li class="recommendation"><a href="./4.html">回覧板</a></li>
+<li class="episode-list__item"><a href="./5.html"><span class="episode-list__title">リンクclassなし</span></a></li>
+<li class="episode-list__item">
+  <a href="./6.html" class="episode-list__link">
+    <span class="episode-list__mark"></span>
+    <span class="episode-list__title">第四話</span>
+    <time class="episode-list__date">2026/12/02 00:00</time>
+    <span class="episode-list__revision"></span>
+  </a>
+</li>
+"#;
+
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            subtitles
+                .iter()
+                .map(|subtitle| subtitle.index.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "6"],
+            "追加属性の行は拾い、リンク class を欠く行は取り込まない"
+        );
+        assert_eq!(subtitles[0].subtitle, "第三話");
+        assert_eq!(subtitles[0].subdate, "2026/12/01 00:00");
+        assert_eq!(subtitles[0].subupdate.as_deref(), Some("2026/12/05 12:34"));
+        assert_eq!(subtitles[1].subtitle, "第四話");
+        assert_eq!(subtitles[1].subdate, "2026/12/02 00:00");
+        assert_eq!(subtitles[1].subupdate, None);
+    }
+
     #[test]
     fn an_empty_display_number_falls_back_to_the_episode_id() {
         let setting = SiteSetting::load_bundled(&[r#"
