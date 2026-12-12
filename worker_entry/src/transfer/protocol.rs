@@ -51,8 +51,17 @@ pub struct WorkerTransferBackend{
     pub(super) sites:Arc<Vec<narou_rs::downloader::site_setting::SiteSetting>>,
 }
 impl WorkerTransferBackend{
-    pub fn new(db:DbHandle,journal:Arc<D1TransferJournal>,objects:Arc<dyn ObjectStore>,assets:Arc<dyn AssetStore>,stage:Arc<dyn TransferStageStore>,d1:Arc<D1ObjectStore>,s3:bool,signing_key:Vec<u8>,sites:Arc<Vec<narou_rs::downloader::site_setting::SiteSetting>>)->Self{
-        let db=db.primary_view();let repository=D1NovelRepository::new(db.clone()).with_sites(sites.clone()).with_objects(objects.clone());Self{db,journal,objects,assets,stage,d1,s3,signing_key,sites,repository}
+    pub fn new(
+        db: DbHandle, journal: Arc<D1TransferJournal>, objects: Arc<dyn ObjectStore>,
+        assets: Arc<dyn AssetStore>, stage: Option<Arc<dyn TransferStageStore>>,
+        signing_key: Vec<u8>, sites: Arc<Vec<narou_rs::downloader::site_setting::SiteSetting>>,
+    ) -> Self {
+        let db = db.primary_view();
+        let d1 = Arc::new(D1ObjectStore::new(db.clone()));
+        let s3 = stage.is_some();
+        let stage = stage.unwrap_or_else(|| d1.clone());
+        let repository = D1NovelRepository::new(db.clone()).with_sites(sites.clone()).with_objects(objects.clone());
+        Self { db, journal, objects, assets, stage, d1, s3, signing_key, sites, repository }
     }
     pub(super) async fn stage_owner(&self,handle:&str)->Result<StageOwner,TransferError>{
         statement(&self.db,"SELECT stage_id,session_id,expected_size,epoch,backend,active,sealed_key,sha256,initialized,purpose FROM transfer_stage_owners WHERE stage_id=?",&[handle.into()])?.first(None).await.map_err(error)?.ok_or_else(||invalid("stage_expired","stage is not retained"))
@@ -149,7 +158,7 @@ impl WorkerTransferBackend{
         let source_keys=keys(&record)?;drop(record);
         let previous=statement(&self.db,"SELECT stage_id FROM transfer_catalog_indexes WHERE session_id=? AND novel_ordinal=?",&[session.0.as_str().into(),(entry.novel_ordinal as f64).into()])?.first::<String>(Some("stage_id")).await.map_err(error)?;
         if let Some(id)=previous {let owner=self.stage_owner(&id).await?;if owner.session_id!=session.0||owner.purpose!="illustration_index"{return Err(invalid("source_pin_conflict","catalog index owner differs"));}let store=self.stage_store(&owner.backend)?;
-            if let Some(cursor)=store.stage_cursor(&id).await.map_err(error)?{if owner.active!=0&&owner.initialized!=0&&cursor.confirmed_bytes==owner.expected_size{if let Some(sha)=cursor.prefix_sha256(){let sealed=store.stage_seal(&id,&session.0,owner.epoch,owner.expected_size,&sha).await.map_err(error)?;run(&self.db,"UPDATE transfer_stage_owners SET sealed_key=?,sha256=? WHERE stage_id=?",&[sealed.key.as_ref().into(),sealed.sha256.into(),id.as_str().into()]).await?;return Ok(Some(id));}}}
+            if let Some(cursor)=store.stage_cursor(&id).await.map_err(error)? && owner.active!=0&&owner.initialized!=0&&cursor.confirmed_bytes==owner.expected_size && let Some(sha)=cursor.prefix_sha256(){let sealed=store.stage_seal(&id,&session.0,owner.epoch,owner.expected_size,&sha).await.map_err(error)?;run(&self.db,"UPDATE transfer_stage_owners SET sealed_key=?,sha256=? WHERE stage_id=?",&[sealed.key.as_ref().into(),sealed.sha256.into(),id.as_str().into()]).await?;return Ok(Some(id));}
             self.abort_owned_stage(session,&id).await?;
         }
         let key=source_keys.illustration_cache();let Some(meta)=self.objects.stat(&key).await.map_err(error)?else{return Ok(None)};
@@ -247,7 +256,7 @@ impl WorkerTransferBackend{
         let fingerprint=format!("{}:{}",entry.record_revision,entry.content_revision);
         let previous=statement(&self.db,"SELECT stage_id,source_fingerprint FROM transfer_source_materializations WHERE session_id=? AND novel_ordinal=? AND logical_path=?",&[snapshot.session_id.as_str().into(),(entry.novel_ordinal as f64).into(),file.logical_path.as_str().into()])?.first::<SourcePointer>(None).await.map_err(error)?;
         if let Some(pointer)=previous{if pointer.source_fingerprint!=fingerprint{return Err(invalid("snapshot_changed","initialized source revision differs"));}let id=pointer.stage_id;let owner=self.stage_owner(&id).await?;if owner.session_id!=snapshot.session_id||owner.expected_size!=file.size||owner.purpose!="legacy_source"{return Err(invalid("source_pin_conflict","initialized source owner differs"));}let store=self.stage_store(&owner.backend)?;
-            if let Some(cursor)=store.stage_cursor(&id).await.map_err(error)?{if owner.active!=0&&owner.initialized!=0&&cursor.confirmed_bytes==file.size{if let Some(sha)=cursor.prefix_sha256(){let sealed=store.stage_seal(&id,&snapshot.session_id,owner.epoch,file.size,&sha).await.map_err(error)?;run(&self.db,"UPDATE transfer_stage_owners SET sealed_key=?,sha256=? WHERE stage_id=?",&[sealed.key.as_ref().into(),sealed.sha256.into(),id.as_str().into()]).await?;return Ok(Some(id));}}}
+            if let Some(cursor)=store.stage_cursor(&id).await.map_err(error)? && owner.active!=0&&owner.initialized!=0&&cursor.confirmed_bytes==file.size && let Some(sha)=cursor.prefix_sha256(){let sealed=store.stage_seal(&id,&snapshot.session_id,owner.epoch,file.size,&sha).await.map_err(error)?;run(&self.db,"UPDATE transfer_stage_owners SET sealed_key=?,sha256=? WHERE stage_id=?",&[sealed.key.as_ref().into(),sealed.sha256.into(),id.as_str().into()]).await?;return Ok(Some(id));}
             self.abort_owned_stage(&SessionId(snapshot.session_id.clone()),&id).await?;
         }
         let id=self.opaque_id("source");
@@ -277,7 +286,8 @@ impl WorkerTransferBackend{
         Err(TransferError::Busy{code:"snapshot_preparing",message:"legacy source initialized; retry the same advance identity".into()})
     }
     pub(super) async fn resolve_record(&self,entry:&ExportNovelEntry)->Result<NovelRecord,TransferError>{self.repository.get(entry.id).await.map_err(error)?.ok_or_else(||invalid("source_missing","source novel was deleted"))}
-    pub(super) async fn check_snapshot(&self,entry:&ExportNovelEntry)->Result<NovelRecord,TransferError>{let record=self.resolve_record(entry).await?;if self.revision(record.id).await?!=(entry.record_revision.clone(),entry.content_revision.clone()){return Err(TransferError::PlanStale{message:"source changed after catalog selection".into()});}if let Some(expected)=entry.membership_digest.as_deref(){if self.membership(record.id).await?!=expected{return Err(TransferError::PlanStale{message:"source parent membership changed after catalog selection".into()});}}Ok(record)}
+    pub(super) async fn check_snapshot(&self,entry:&ExportNovelEntry)->Result<NovelRecord,TransferError>{let record=self.resolve_record(entry).await?;if self.revision(record.id).await?!=(entry.record_revision.clone(),entry.content_revision.clone()){return Err(TransferError::PlanStale{message:"source changed after catalog selection".into()});}
+    if let Some(expected)=entry.membership_digest.as_deref() && self.membership(record.id).await?!=expected{return Err(TransferError::PlanStale{message:"source parent membership changed after catalog selection".into()});}Ok(record)}
 }
 impl TransferBackend for WorkerTransferBackend{
     fn opaque_id(&self,prefix:&str)->String{format!("{prefix}_{}",crate::content_store::nonce().expect("Worker Web Crypto is required"))}
@@ -327,7 +337,7 @@ impl TransferBackend for WorkerTransferBackend{
         self.journal.ensure_execution(session).await?;
         let id=self.opaque_id("file");
         let file=self.journal.file(session,file_id).await?;
-        if let Some(file)=&file{if matches!(file.role,FileRole::Raw|FileRole::Internal)&&file_id!=MANIFEST_FILE_ID{return Err(invalid("file_policy","Worker never stages raw or internal files"));}}
+        if let Some(file)=&file && matches!(file.role,FileRole::Raw|FileRole::Internal)&&file_id!=MANIFEST_FILE_ID{return Err(invalid("file_policy","Worker never stages raw or internal files"));}
         let backend=if self.s3&&file_id!=MANIFEST_FILE_ID&&!file.as_ref().is_some_and(|file|crate::content_store::metadata_in_d1(file.role)){"s3"}else{"d1"};
         run(&self.db,"INSERT OR IGNORE INTO transfer_stage_owners(stage_id,session_id,file_id,expected_size,epoch,backend) SELECT ?,?,?,?,1,? WHERE EXISTS(SELECT 1 FROM transfer_sessions WHERE session_id=? AND state NOT IN ('completed','completed_with_errors','released','cancelled','failed','expired')) AND (?='s3' OR COALESCE((SELECT SUM(o.expected_size) FROM transfer_stage_owners o JOIN transfer_sessions s USING(session_id) WHERE o.backend='d1' AND o.active=1 AND o.stage_id<>? AND s.state NOT IN ('completed','completed_with_errors','released','cancelled','failed','expired')),0)+?<=10737418240)",&[id.as_str().into(),session.0.as_str().into(),(file_id as f64).into(),(expected_size as f64).into(),backend.into(),session.0.as_str().into(),backend.into(),id.as_str().into(),(expected_size as f64).into()]).await?;
         let owner=statement(&self.db,"SELECT * FROM transfer_stage_owners WHERE session_id=? AND file_id=? AND active=1",&[session.0.as_str().into(),(file_id as f64).into()])?.first::<StageOwner>(None).await.map_err(error)?.ok_or_else(||TransferError::InsufficientStorage{message:"outstanding transfer reservations exceed the D1 storage profile".into()})?;
@@ -343,7 +353,7 @@ impl TransferBackend for WorkerTransferBackend{
         let part=statement(&self.db,"SELECT size,sha256 FROM transfer_stage_parts WHERE stage_id=? AND offset=?",&[handle.into(),(offset as f64).into()])?.first::<StagePart>(None).await.map_err(error)?.ok_or_else(||error("missing reserved stage part"))?;
         if part.size!=data.len() as u64||part.sha256!=digest{return Err(TransferError::ChunkConflict{code:"chunk_conflict",message:"stage part already has different bytes".into()});}
         let cursor=self.stage_store(&owner.backend)?.stage_cursor(handle).await.map_err(error)?.ok_or_else(||invalid("stage_expired","stage cursor missing"))?;
-        if cursor.confirmed_bytes==end&&(data.len()>0||cursor.sealed){return Ok(());}
+        if cursor.confirmed_bytes==end&&(!data.is_empty()||cursor.sealed){return Ok(());}
         if cursor.confirmed_bytes!=offset{return Err(TransferError::ChunkConflict{code:"unexpected_offset",message:"stage cursor differs from confirmed offset".into()});}
         self.stage_store(&owner.backend)?.stage_append(handle,&owner.session_id,owner.epoch,offset,data,end==owner.expected_size).await.map_err(error)?;Ok(())
     })}
@@ -369,9 +379,9 @@ impl TransferBackend for WorkerTransferBackend{
         self.journal.ensure_execution(session).await?;
         let mut position:InventoryCursor=cursor.map(serde_json::from_str).transpose().map_err(|_|invalid("invalid_cursor","invalid export inventory cursor"))?.unwrap_or_default();
         if !super::publication::namespace_index_ready(self,session).await?{return Ok(Page{items:vec![],next_cursor:Some(serde_json::to_string(&position).map_err(error)?)});}
-        if !self.freeze_selection(&session,ids).await?{return Ok(Page{items:vec![],next_cursor:Some(serde_json::to_string(&position).map_err(error)?)});}
-        let Some(source)=self.frozen_source(&session,position.ordinal).await?else{return Ok(Page{items:vec![],next_cursor:None})};
-        let Some(mut entry)=self.frozen_inventory(&session,&source,position.ordinal,!position.metadata_emitted).await?else{return Ok(Page{items:vec![],next_cursor:Some(serde_json::to_string(&position).map_err(error)?)});};
+        if !self.freeze_selection(session,ids).await?{return Ok(Page{items:vec![],next_cursor:Some(serde_json::to_string(&position).map_err(error)?)});}
+        let Some(source)=self.frozen_source(session,position.ordinal).await?else{return Ok(Page{items:vec![],next_cursor:None})};
+        let Some(mut entry)=self.frozen_inventory(session,&source,position.ordinal,!position.metadata_emitted).await?else{return Ok(Page{items:vec![],next_cursor:Some(serde_json::to_string(&position).map_err(error)?)});};
         let record=self.check_snapshot(&entry).await?;
         if !position.metadata_emitted {
             if entry.metadata.is_none(){return Err(invalid("metadata_missing","frozen source metadata is incomplete"));}
@@ -390,28 +400,30 @@ impl TransferBackend for WorkerTransferBackend{
                     let mut request=ObjectListRequest::new(ObjectPrefix::new(prefix).map_err(error)?,NonZeroUsize::new(100).unwrap());request.cursor=position.after.clone();
                     let page=self.objects.list_page(&request).await.map_err(error)?;
                     for meta in page.objects{let root=format!("{}/",keys(&record)?.prefix());let Some(path)=meta.key.as_ref().strip_prefix(&root)else{return Err(error("storage listing escaped requested novel prefix"));};
-                        if position.phase==0&&path.starts_with("挿絵/"){continue;}if narou_rs::transfer::projection::classify(path,false,&ClassifyContext::default())==FileRole::Internal{continue;}
-                        if !self.source_already_catalogued(&session,position.ordinal,path).await?{entry.files.push(self.source_entry(&record,path.to_string(),meta.size).await?);}
+                        if position.phase==0&&path.starts_with("挿絵/"){continue;}
+                        if narou_rs::transfer::projection::classify(path,false,&ClassifyContext::default())==FileRole::Internal{continue;}
+                        if !self.source_already_catalogued(session,position.ordinal,path).await?{entry.files.push(self.source_entry(&record,path.to_string(),meta.size).await?);}
                     }
                     match page.next_cursor{Some(next)=>{if Some(&next)==position.after.as_ref(){return Err(error("storage returned non-advancing cursor"));}position.after=Some(next);},None=>{position.phase+=1;position.after=None;}}
                 },
                 2=>{
-                    if position.index_stage.is_none(){position.index_stage=self.catalog_index(&session,&entry,record).await?;position.index_offset=0;
+                    if position.index_stage.is_none(){position.index_stage=self.catalog_index(session,&entry,record).await?;position.index_offset=0;
                         if position.index_stage.is_none(){entry.files_complete=true;position.ordinal+=1;position.metadata_emitted=false;position.phase=0;}
                     }else{
                         let stage=position.index_stage.as_ref().ok_or_else(||error("missing index stage"))?;let owner=self.stage_owner(stage).await?;let end=(position.index_offset+256*1024).min(owner.expected_size);
-                        let bytes=collect(self.stage_store(&owner.backend)?.stage_read(stage,position.index_offset..end).await.map_err(error)?.ok_or_else(||invalid("snapshot_missing","catalog index spool missing"))?,end-position.index_offset).await?;let mut consumed=0usize;let mut records=0;let mut page_names=HashSet::new();
-                        for line in bytes.split_inclusive(|b|*b==b'\n'){if records==100{break;}if line.last()!=Some(&b'\n'){if end==owner.expected_size{return Err(invalid("metadata_truncated","index filename did not terminate"));}break;}
+                        let bytes=collect(self.stage_store(&owner.backend)?.stage_read(stage,position.index_offset..end).await.map_err(error)?.ok_or_else(||invalid("snapshot_missing","catalog index spool missing"))?,end-position.index_offset).await?;let mut consumed=0usize;let mut page_names=HashSet::new();
+                        for line in bytes.split_inclusive(|b|*b==b'\n').take(100) {
+                            if line.last()!=Some(&b'\n'){if end==owner.expected_size{return Err(invalid("metadata_truncated","index filename did not terminate"));}break;}
                             let name=std::str::from_utf8(&line[..line.len()-1]).map_err(error)?;let path=format!("挿絵/{name}");
-                            if page_names.insert(path.clone())&&!self.source_already_catalogued(&session,position.ordinal,&path).await?{let key=keys(&record)?.illustration(name).map_err(error)?;let meta=self.objects.stat(&key).await.map_err(error)?.ok_or_else(||invalid("source_missing","indexed illustration is missing"))?;entry.files.push(self.source_entry(&record,path,meta.size).await?);}
-                            consumed+=line.len();records+=1;
+                            if page_names.insert(path.clone())&&!self.source_already_catalogued(session,position.ordinal,&path).await?{let key=keys(&record)?.illustration(name).map_err(error)?;let meta=self.objects.stat(&key).await.map_err(error)?.ok_or_else(||invalid("source_missing","indexed illustration is missing"))?;entry.files.push(self.source_entry(&record,path,meta.size).await?);}
+                            consumed+=line.len();
                         }
                         position.index_offset+=consumed as u64;if position.index_offset==owner.expected_size{entry.files_complete=true;position.ordinal+=1;position.metadata_emitted=false;position.phase=0;position.after=None;position.index_stage=None;position.index_offset=0;}
                     }
                 },_=>return Err(invalid("invalid_cursor","invalid catalog phase")),
             }
         }
-        let next_cursor=if self.frozen_source(&session,position.ordinal).await?.is_some(){Some(serde_json::to_string(&position).map_err(error)?)}else{None};
+        let next_cursor=if self.frozen_source(session,position.ordinal).await?.is_some(){Some(serde_json::to_string(&position).map_err(error)?)}else{None};
         Ok(Page{items:vec![entry],next_cursor})
     })}
     fn snapshot_gate<'a>(&'a self,session:&'a SessionId,entry:&'a ExportNovelEntry,release:bool)->PlatformFuture<'a,Result<PublicationStep,TransferError>>{Box::pin(async move{

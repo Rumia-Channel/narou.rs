@@ -247,7 +247,8 @@ impl ObjectStore for TransferReferenceStore{
         if let Some(row)=self.d1.transfer_reference(key).await?{if row.backend=="deleted"{return Ok(None);}return Ok(Some(ObjectMetadata{key:key.clone(),size:row.size,etag:Some(row.sha256),content_type:content_type_for_key(key).map(str::to_owned),last_modified:chrono::DateTime::parse_from_rfc3339(&row.updated_at).ok().map(|time|time.with_timezone(&Utc))}));}self.ordinary_objects.stat(key).await
     })}
     fn read_small<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<Vec<u8>>>>{Box::pin(async move{
-        let Some(row)=self.d1.transfer_reference(key).await?else{return self.ordinary_objects.read_small(key).await;};if row.backend=="deleted"{return Ok(None);}if row.size>CAP as u64{return Err(error("logical object exceeds small read cap"));}
+        let Some(row)=self.d1.transfer_reference(key).await?else{return self.ordinary_objects.read_small(key).await;};if row.backend=="deleted"{return Ok(None);}
+        if row.size>CAP as u64{return Err(error("logical object exceeds small read cap"));}
         let mut stream=self.reference_stream(row,0..u64::MAX).await?.ok_or_else(||error("missing reference"))?;let mut out=Vec::new();while let Some(chunk)=stream.next().await{out.extend_from_slice(&chunk?);}Ok(Some(out))
     })}
     fn write_small<'a>(&'a self,key:&'a ObjectKey,data:Vec<u8>)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
@@ -636,7 +637,8 @@ impl ContentStore {
         let token=nonce()?;let results=self.db.batch(vec![self.legacy.open_guard(fence,&token)?,self.statement("UPDATE content_objects SET verified=1 WHERE object_key=? AND blob_key=?",&[key.as_ref().into(),reference.blob_key.into()])?,self.legacy.finish_publication_guard(&token)?]).await.map_err(error)?;crate::d1_repository::ensure_batch_success(&results)
     }
     pub async fn purge_legacy_guarded(&self,key:&ObjectKey,fence:&narou_rs::platform::WriteFence)->Result<u64>{
-        if !fence.prefix.matches(key){return Err(error("legacy purge outside fence"));}if backend(&self.db).await?!=ContentBackend::S3{return Err(error("legacy purge requires S3 cutover"));}
+        if !fence.prefix.matches(key){return Err(error("legacy purge outside fence"));}
+        if backend(&self.db).await?!=ContentBackend::S3{return Err(error("legacy purge requires S3 cutover"));}
         let token=nonce()?;let values=[key.as_ref().into(),key.as_ref().into()];
         let results=self.db.batch(vec![self.legacy.open_guard(fence,&token)?,
             self.statement("INSERT INTO content_deletions(object_key) SELECT ?1 WHERE EXISTS(SELECT 1 FROM content_objects WHERE object_key=?1 AND verified=1) OR EXISTS(SELECT 1 FROM transfer_object_refs WHERE object_key=?1 AND backend IN ('s3','deleted'))",&values[..1])?,

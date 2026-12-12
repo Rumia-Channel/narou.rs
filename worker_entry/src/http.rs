@@ -303,46 +303,40 @@ impl WorkerHttpClient {
                 // `download.relay-sites` に `force:<ホスト>` が指定されている対象は
                 // 直接取得を試さず、最初からリレーへ送る (検証用の一時切替)。
                 let mut relay_attempted = false;
-                let forced = self
-                    .relay
-                    .as_ref()
-                    .is_some_and(|relay| relay.sites.forced(&request.url));
-                if forced {
-                    if let Some(relay) = self.relay.as_ref() {
-                        if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) {
-                            policy.limiter.acquire(scope).await?;
-                        }
-                        let deadline_ms = js_sys::Date::now() + TOTAL_TIMEOUT_SECS as f64 * 1_000.0;
-                        let forced_result = self.exchange_hop(
-                            &HopExchange::Relay(relay), &request.url,
-                            &request.headers, deadline_ms,
-                        ).await;
-                        if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) {
-                            policy.limiter.complete(scope).await?;
-                        }
-                        relay_attempted = true;
-                        match forced_result {
-                            Ok(response)
-                                if response.is_success() || response.is_redirection()
-                                    || response.browser_challenge().is_some() =>
-                            {
-                                if let Some(store) = self.cookie_store.as_deref() {
-                                    narou_rs::platform::cookie_store::persist_response_set_cookie(
-                                        store, &response, chain.request().header("Cookie"),
-                                    ).await;
-                                }
-                                if !chain.advance(&response)? {
-                                    return Ok(response);
-                                }
-                                continue;
+                if let Some(relay) = self.relay.as_ref().filter(|relay| relay.sites.forced(&request.url)) {
+                    if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) {
+                        policy.limiter.acquire(scope).await?;
+                    }
+                    let deadline_ms = js_sys::Date::now() + TOTAL_TIMEOUT_SECS as f64 * 1_000.0;
+                    let forced_result = self.exchange_hop(
+                        &HopExchange::Relay(relay), &request.url,
+                        &request.headers, deadline_ms,
+                    ).await;
+                    if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) {
+                        policy.limiter.complete(scope).await?;
+                    }
+                    relay_attempted = true;
+                    match forced_result {
+                        Ok(response)
+                            if response.is_success() || response.is_redirection()
+                                || response.browser_challenge().is_some() =>
+                        {
+                            if let Some(store) = self.cookie_store.as_deref() {
+                                narou_rs::platform::cookie_store::persist_response_set_cookie(
+                                    store, &response, chain.request().header("Cookie"),
+                                ).await;
                             }
-                            Ok(response) => console_warn!(
-                                "forced relay returned {}, falling back to direct fetch", response.status
-                            ),
-                            Err(error) => console_warn!(
-                                "forced relay failed, falling back to direct fetch: {error}"
-                            ),
+                            if !chain.advance(&response)? {
+                                return Ok(response);
+                            }
+                            continue;
                         }
+                        Ok(response) => console_warn!(
+                            "forced relay returned {}, falling back to direct fetch", response.status
+                        ),
+                        Err(error) => console_warn!(
+                            "forced relay failed, falling back to direct fetch: {error}"
+                        ),
                     }
                 }
                 // Fetch is always manual. A partial/failed Fetch body returns

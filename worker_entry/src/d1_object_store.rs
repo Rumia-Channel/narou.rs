@@ -116,15 +116,17 @@ impl D1ObjectStore {
     /// abort (`abs(INT64_MIN)` -> "integer overflow") records which write
     /// path rejected it instead of an opaque D1 message.
     #[track_caller]
-    async fn checked_batch(&self, statements: Vec<D1PreparedStatement>) -> Result<Vec<worker::D1Result>> {
+    fn checked_batch(&self, statements: Vec<D1PreparedStatement>) -> impl Future<Output = Result<Vec<worker::D1Result>>> + '_ {
         let site = std::panic::Location::caller();
-        let results = self.db.batch(statements).await.map_err(|error| {
-            worker_error(format!("D1 batch failed at {site}: {error}"))
-        })?;
-        crate::d1_repository::ensure_batch_success(&results).map_err(|error| {
-            worker_error(format!("guard batch rejected at {site}: {error}"))
-        })?;
-        Ok(results)
+        async move {
+            let results = self.db.batch(statements).await.map_err(|error| {
+                worker_error(format!("D1 batch failed at {site}: {error}"))
+            })?;
+            crate::d1_repository::ensure_batch_success(&results).map_err(|error| {
+                worker_error(format!("guard batch rejected at {site}: {error}"))
+            })?;
+            Ok(results)
+        }
     }
 
     async fn read_snapshot(&self, key: &ObjectKey) -> Result<(update::Snapshot, Vec<JsValue>)> {
@@ -299,7 +301,8 @@ impl D1ObjectStore {
     async fn logical_stream_range(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{
         use futures::StreamExt;
         let Some(row)=self.transfer_reference(key).await?else{return self.read_asset_stream_range(key,range).await;};
-        if row.backend=="deleted"{return Ok(None);}if row.backend!="d1"{return Err(worker_error("S3 reference requires the composed reference store"));}
+        if row.backend=="deleted"{return Ok(None);}
+        if row.backend!="d1"{return Err(worker_error("S3 reference requires the composed reference store"));}
         let end=if range.end==u64::MAX{row.size}else{range.end};if range.start>end||end>row.size{return Err(worker_error("reference range exceeds object"));}let full=range.start==0&&end==row.size;let size=end-range.start;
         let stream=self.read_bound_reference(&row,range.start..end).await?.ok_or_else(||worker_error("referenced D1 bytes are missing"))?;
         Ok(Some(Box::pin(futures::stream::try_unfold((stream,Sha256::new(),0u64,row.sha256),move|(mut stream,mut hash,seen,sha)|async move{
@@ -456,13 +459,13 @@ impl D1ObjectStore {
         Ok(vec![self.prepare("INSERT INTO transfer_storage_guards(token,prefix,owner,epoch,closed) VALUES (?,?,?,?,1)",vec![token.into(),prefix.as_ref().trim_end_matches('/').into(),owner.into(),JsValue::from_f64(epoch as f64)])?])
     }
     pub fn finish_publication_guard(&self,token:&str)->Result<D1PreparedStatement>{self.prepare("DELETE FROM transfer_storage_guards WHERE token=? RETURNING token",vec![token.into()])}
-    pub fn push_transfer_reference_statements(&self,prefix:&ObjectPrefix,owner:&str,epoch:u64,token:&str,key:&ObjectKey,sealed:&SealedAsset,statements:&mut Vec<D1PreparedStatement>)->Result<()>{
-        self.push_reference(prefix,owner,epoch,token,key,sealed,"d1",statements)
-    }
-    pub(crate) fn push_reference(&self,prefix:&ObjectPrefix,owner:&str,epoch:u64,token:&str,key:&ObjectKey,sealed:&SealedAsset,backend:&str,statements:&mut Vec<D1PreparedStatement>)->Result<()>{
+    fn transfer_reference_statement(
+        &self, prefix: &ObjectPrefix, owner: &str, epoch: u64, token: &str,
+        key: &ObjectKey, sealed: &SealedAsset,
+    ) -> Result<D1PreparedStatement> {
         if !prefix.matches(key)||!narou_rs::platform::is_transfer_key(&sealed.key){return Err(worker_error("reference outside publication namespace"));}
-        statements.push(self.prepare("INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at,blob_generation) SELECT ?1,?2,?3,?4,?5,?6,CASE WHEN ?5='d1' THEN (SELECT v.generation FROM transfer_verified_objects v JOIN objects o ON o.object_key=v.blob_key AND o.generation=v.generation WHERE v.blob_key=?2 AND v.size=?3 AND v.sha256=?4) ELSE '' END WHERE EXISTS(SELECT 1 FROM transfer_storage_guards WHERE token=?7 AND prefix=?8 AND owner=?9 AND epoch=?10) ON CONFLICT(object_key) DO UPDATE SET blob_key=excluded.blob_key,size=excluded.size,sha256=excluded.sha256,backend=excluded.backend,updated_at=excluded.updated_at,blob_generation=excluded.blob_generation",
-            vec![key.as_ref().into(),sealed.key.as_ref().into(),JsValue::from_f64(sealed.size as f64),sealed.sha256.as_str().into(),backend.into(),chrono::Utc::now().to_rfc3339().into(),token.into(),prefix.as_ref().trim_end_matches('/').into(),owner.into(),JsValue::from_f64(epoch as f64)])?);Ok(())
+        self.prepare("INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at,blob_generation) SELECT ?1,?2,?3,?4,?5,?6,CASE WHEN ?5='d1' THEN (SELECT v.generation FROM transfer_verified_objects v JOIN objects o ON o.object_key=v.blob_key AND o.generation=v.generation WHERE v.blob_key=?2 AND v.size=?3 AND v.sha256=?4) ELSE '' END WHERE EXISTS(SELECT 1 FROM transfer_storage_guards WHERE token=?7 AND prefix=?8 AND owner=?9 AND epoch=?10) ON CONFLICT(object_key) DO UPDATE SET blob_key=excluded.blob_key,size=excluded.size,sha256=excluded.sha256,backend=excluded.backend,updated_at=excluded.updated_at,blob_generation=excluded.blob_generation",
+            vec![key.as_ref().into(),sealed.key.as_ref().into(),JsValue::from_f64(sealed.size as f64),sealed.sha256.as_str().into(),"d1".into(),chrono::Utc::now().to_rfc3339().into(),token.into(),prefix.as_ref().trim_end_matches('/').into(),owner.into(),JsValue::from_f64(epoch as f64)])
     }
     async fn load_stage(&self,id:&str)->Result<Option<(ts::StageLedgerRecord,u64)>>{
         ts::stage_data_key(id)?;let row=self.prepare("SELECT record_json,revision FROM transfer_stage_ledger WHERE stage_id=?",vec![id.into()])?.first::<StageRow>(None).await.map_err(worker_error)?;
@@ -528,7 +531,7 @@ impl TransferStageStore for D1ObjectStore {
         record.rewind(owner,epoch,&trusted)?;let key=ts::stage_data_key(id)?;let token=crate::content_store::nonce()?;let size=checkpoint.confirmed_bytes;let mut statements=vec![
             self.prepare("DELETE FROM object_chunks WHERE object_key=? AND seq>=? AND EXISTS(SELECT 1 FROM transfer_stage_ledger WHERE stage_id=? AND mutation_id=?)",vec![key.as_ref().into(),JsValue::from_f64(size.div_ceil(CHUNK_SIZE as u64) as f64),id.into(),token.as_str().into()])?,
             self.prepare("UPDATE objects SET size=?,crc32=? WHERE object_key=? AND EXISTS(SELECT 1 FROM transfer_stage_ledger WHERE stage_id=? AND mutation_id=?)",vec![JsValue::from_f64(size as f64),JsValue::from_f64(record.crc32 as f64),key.as_ref().into(),id.into(),token.as_str().into()])?];
-        if size%CHUNK_SIZE as u64!=0{statements.push(self.prepare("UPDATE object_chunks SET data=substr(data,1,?) WHERE object_key=? AND seq=? AND EXISTS(SELECT 1 FROM transfer_stage_ledger WHERE stage_id=? AND mutation_id=?)",vec![JsValue::from_f64((size%CHUNK_SIZE as u64) as f64),key.as_ref().into(),JsValue::from_f64((size/CHUNK_SIZE as u64) as f64),id.into(),token.as_str().into()])?);}
+        if !size.is_multiple_of(CHUNK_SIZE as u64){statements.push(self.prepare("UPDATE object_chunks SET data=substr(data,1,?) WHERE object_key=? AND seq=? AND EXISTS(SELECT 1 FROM transfer_stage_ledger WHERE stage_id=? AND mutation_id=?)",vec![JsValue::from_f64((size%CHUNK_SIZE as u64) as f64),key.as_ref().into(),JsValue::from_f64((size/CHUNK_SIZE as u64) as f64),id.into(),token.as_str().into()])?);}
         if !self.stage_cas(id,revision,&record,statements,&token).await?{return Err(worker_error("stage_offset_conflict"));}Ok(record.cursor())
     })}
     fn stage_read<'a>(&'a self,id:&'a str,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{if !self.stage_cursor(id).await?.is_some_and(|cursor|cursor.sealed){return Ok(None);}self.read_stream_range(&ts::stage_data_key(id)?,range).await})}
@@ -645,7 +648,8 @@ impl NovelAccessFence for D1ObjectStore {
     fn commit_staged<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,stage:&'a ObjectKey,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
         if !prefix.matches(key)||!narou_rs::platform::is_reserved_key(stage){return Err(worker_error("invalid fenced install namespace"));}
         let sealed=self.sealed_object(stage).await?;let token=crate::content_store::nonce()?;let mut statements=self.publication_guard(prefix,owner,epoch,&token)?;
-        self.push_transfer_reference_statements(prefix,owner,epoch,&token,key,&sealed,&mut statements)?;statements.push(self.finish_publication_guard(&token)?);
+        statements.push(self.transfer_reference_statement(prefix, owner, epoch, &token, key, &sealed)?);
+        statements.push(self.finish_publication_guard(&token)?);
         self.checked_batch(statements).await.map(|_|())
     })}
     fn remove_committed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey,sha:&'a str)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
@@ -708,7 +712,8 @@ impl ObjectStore for D1ObjectStore {
     ) -> PlatformFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(async move {
             if let Some(reference)=self.transfer_reference(key).await?{
-                use futures::StreamExt;if reference.backend=="deleted"{return Ok(None);}if reference.size>SMALL_CAP{return Err(worker_error("reference exceeds small read cap"));}
+                use futures::StreamExt;if reference.backend=="deleted"{return Ok(None);}
+                if reference.size>SMALL_CAP{return Err(worker_error("reference exceeds small read cap"));}
                 let mut stream=self.logical_stream_range(key,0..u64::MAX).await?.ok_or_else(||worker_error("reference disappeared"))?;let mut bytes=Vec::with_capacity(reference.size as usize);while let Some(chunk)=stream.next().await{bytes.extend_from_slice(&chunk?);}return Ok(Some(bytes));
             }
             let (snapshot, rows) = self.read_snapshot(key).await?;
@@ -823,7 +828,8 @@ impl AssetStore for D1ObjectStore {
         key: &'a ObjectKey,
         stream: AssetStream,
     ) -> PlatformFuture<'a, Result<()>> {
-        Box::pin(async move{if let Some(sha)=ts::hash_named_digest(key){return self.write_stream_once(key,stream,u64::MAX,&sha).await.map(|_|());}if let Some(fence)=self.writer_for_key(key).await?{self.write_stream_guarded(&fence,key,stream).await}else{self.write_asset(key,stream).await}})
+        Box::pin(async move{if let Some(sha)=ts::hash_named_digest(key){return self.write_stream_once(key,stream,u64::MAX,&sha).await.map(|_|());}
+            if let Some(fence)=self.writer_for_key(key).await?{self.write_stream_guarded(&fence,key,stream).await}else{self.write_asset(key,stream).await}})
     }
 
     fn delete<'a>(&'a self, key: &'a ObjectKey) -> PlatformFuture<'a, Result<()>> {

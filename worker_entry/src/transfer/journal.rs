@@ -697,7 +697,7 @@ impl TransferJournal for D1TransferJournal {
             let mut values=session_binds(row);
             values.push(t(row.scope.library_id.clone()));
             values.push(t(row.scope.principal.clone()));
-            let statement=bind(self.db.prepare(&format!(
+            let statement=bind(self.db.prepare(format!(
                 "INSERT INTO transfer_sessions ({SESSION_COLUMNS}) SELECT {} WHERE
                  (SELECT COUNT(*) FROM transfer_sessions WHERE library_id=? AND principal=?
                   AND state NOT IN ('completed','completed_with_errors','released','cancelled','failed','expired')) < 2",
@@ -737,7 +737,7 @@ impl TransferJournal for D1TransferJournal {
             values.push(t(row.session_id.0.clone()));
             values.push(u(expected_revision));
             let statement = bind(
-                self.db.prepare(&format!(
+                self.db.prepare(format!(
                     "UPDATE transfer_sessions SET {SESSION_UPDATE_SETS} WHERE session_id = ? AND revision = ?"
                 )),
                 values,
@@ -828,7 +828,7 @@ impl TransferJournal for D1TransferJournal {
             let states = live_state_set();
             let count = self
                 .db
-                .prepare(&format!(
+                .prepare(format!(
                     "SELECT COUNT(*) AS n FROM transfer_sessions
                      WHERE library_id = ? AND principal = ? AND state IN ({states})"
                 ))
@@ -855,7 +855,7 @@ impl TransferJournal for D1TransferJournal {
             let states = live_state_set();
             let result = self
                 .db
-                .prepare(&format!(
+                .prepare(format!(
                     "SELECT * FROM transfer_sessions
                      WHERE library_id = ? AND principal = ? AND expires_at <= ?
                        AND state IN ({states})
@@ -1056,9 +1056,9 @@ impl TransferJournal for D1TransferJournal {
     fn put_file<'a>(&'a self, row: &'a FileRow) -> PlatformFuture<'a, Result<(), TransferError>> {
         Box::pin(async move {
             let statement = bind(
-                self.db.prepare(&format!(
+                self.db.prepare(format!(
                     "INSERT OR IGNORE INTO transfer_files ({FILE_COLUMNS}) VALUES ({})",
-                    vec!["?"; 15].join(",")
+                    ["?"; 15].join(",")
                 )),
                 file_binds(row),
             )?;
@@ -1128,7 +1128,7 @@ impl TransferJournal for D1TransferJournal {
             let guard=bind(self.db.prepare("INSERT INTO transfer_batch_guard(id) SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM transfer_files WHERE session_id=? AND file_id=? AND state IN ('pending','receiving','failed'))"),vec![t(row.session_id.0.clone()),u32v(row.file_id)])?;
             let count=bind(self.db.prepare("UPDATE transfer_sessions SET confirmed_bytes=confirmed_bytes-(SELECT confirmed_bytes FROM transfer_files WHERE session_id=? AND file_id=?),revision=revision+1,updated_at=?,expires_at=?,ext_json=CASE WHEN ?=4294967295 THEN json_set(ext_json,'$.manifest_confirmed',0) ELSE ext_json END WHERE session_id=?"),vec![t(row.session_id.0.clone()),u32v(row.file_id),t(rfc3339(Utc::now())),t(rfc3339(Utc::now()+chrono::Duration::seconds(24*3600))),u32v(row.file_id),t(row.session_id.0.clone())])?;
             let chunks=bind(self.db.prepare("DELETE FROM transfer_chunks WHERE session_id=? AND file_id=?"),vec![t(row.session_id.0.clone()),u32v(row.file_id)])?;
-            let update=bind(self.db.prepare(&format!("INSERT OR REPLACE INTO transfer_files ({FILE_COLUMNS}) VALUES ({})",vec!["?";15].join(","))),file_binds(row))?;
+            let update=bind(self.db.prepare(format!("INSERT OR REPLACE INTO transfer_files ({FILE_COLUMNS}) VALUES ({})",["?";15].join(","))),file_binds(row))?;
             self.guarded_batch(&row.session_id,vec![guard,count,chunks,update]).await?;Ok(())
         })
     }
@@ -1142,7 +1142,7 @@ impl TransferJournal for D1TransferJournal {
             values.push(t(row.session_id.0.clone()));
             values.push(u32v(row.file_id));
             let statement = bind(
-                self.db.prepare(&format!(
+                self.db.prepare(format!(
                     "UPDATE transfer_files SET {} WHERE session_id = ? AND file_id = ?",
                     "novel_ordinal=?, logical_path=?, role=?, size=?, sha256=?, state=?,
                      confirmed_bytes=?, next_chunk_index=?, confirmed_prefix_sha256=?,
@@ -1735,7 +1735,7 @@ impl D1TransferJournal {
         let filter = if selected_only { "AND selected = 1" } else { "" };
         let result = self
             .db
-            .prepare(&format!(
+            .prepare(format!(
                 "SELECT * FROM transfer_catalog_entries
                  WHERE session_id = ? {filter}
                    AND (novel_ordinal > ? OR (novel_ordinal = ? AND logical_path > ?))
