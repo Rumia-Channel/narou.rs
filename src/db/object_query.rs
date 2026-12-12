@@ -16,6 +16,22 @@ WHERE ?1 = '' AND object_key > ?4
 ORDER BY object_key LIMIT ?5
 "#;
 
+/// Same contract as `LIST_PAGE_SQL` over the canonical transfer reference
+/// table: exact prefix key plus descendants, strictly after the last returned
+/// key, one indexed seek per arm so a narrow prefix never scans the table.
+/// Binds: exact prefix, descendant lower bound, upper bound, cursor, row cap.
+pub const TRANSFER_REF_PAGE_SQL: &str = r#"
+SELECT object_key, blob_key, size, sha256, backend, updated_at, blob_generation FROM transfer_object_refs
+WHERE object_key = ?1 AND object_key > ?4
+UNION ALL
+SELECT object_key, blob_key, size, sha256, backend, updated_at, blob_generation FROM transfer_object_refs
+WHERE ?1 != '' AND object_key >= max(?2, ?4) AND object_key < ?3 AND object_key > ?4
+UNION ALL
+SELECT object_key, blob_key, size, sha256, backend, updated_at, blob_generation FROM transfer_object_refs
+WHERE ?1 = '' AND object_key > ?4
+ORDER BY object_key LIMIT ?5
+"#;
+
 /// Native schema v16; the Worker migration carries the same storage tables.
 pub const TRANSFER_STORAGE_SCHEMA: &str = r#"
 ALTER TABLE objects ADD COLUMN generation TEXT NOT NULL DEFAULT '';
@@ -110,6 +126,39 @@ mod tests {
             vec!["novels/book/000999", "novels/book/001000", "novels/book/本文"]);
         assert_eq!(page("", "other/029998", 3), vec!["other/029999", "other/030000", "\u{10ffff}tail"]);
         conn.execute("DELETE FROM objects WHERE object_key='novels/book/000998'", []).unwrap();
+        assert_eq!(page("novels/book", "novels/book/000998", 1), vec!["novels/book/000999"]);
+    }
+
+    #[test]
+    fn transfer_ref_pages_seek_and_keep_sibling_boundaries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE transfer_object_refs(object_key TEXT PRIMARY KEY, blob_key TEXT NOT NULL,
+                 size INTEGER NOT NULL, sha256 TEXT NOT NULL, backend TEXT NOT NULL DEFAULT 'd1',
+                 updated_at TEXT NOT NULL, blob_generation TEXT NOT NULL DEFAULT '') WITHOUT ROWID;
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<30000)
+             INSERT INTO transfer_object_refs SELECT printf('other/%06d',i),'b',1,'h','d1','now','' FROM ids;
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<1000)
+             INSERT INTO transfer_object_refs SELECT printf('novels/book/%06d',i),'b',1,'h','d1','now','' FROM ids;
+             INSERT INTO transfer_object_refs VALUES ('novels/book','b',1,'h','d1','now',''),
+                 ('novels/bookish/1','b',1,'h','d1','now',''),('novels/book/本文','b',1,'h','d1','now',''),
+                 ('\u{10ffff}tail','b',1,'h','d1','now','');",
+        ).unwrap();
+        let page = |prefix: &str, cursor: &str, cap: i64| {
+            let descendants = format!("{prefix}/");
+            let mut statement = conn.prepare(TRANSFER_REF_PAGE_SQL).unwrap();
+            let rows = statement.query_map(
+                params![prefix, descendants, prefix_upper_bound(&descendants), cursor, cap],
+                |row| row.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert!(statement.get_status(StatementStatus::VmStep) < 2000);
+            rows
+        };
+        assert_eq!(page("novels/book", "", 2), vec!["novels/book", "novels/book/000001"]);
+        assert_eq!(page("novels/book", "novels/book/000998", 4),
+            vec!["novels/book/000999", "novels/book/001000", "novels/book/本文"]);
+        assert_eq!(page("", "other/029998", 3), vec!["other/029999", "other/030000", "\u{10ffff}tail"]);
+        conn.execute("DELETE FROM transfer_object_refs WHERE object_key='novels/book/000998'", []).unwrap();
         assert_eq!(page("novels/book", "novels/book/000998", 1), vec!["novels/book/000999"]);
     }
 }
