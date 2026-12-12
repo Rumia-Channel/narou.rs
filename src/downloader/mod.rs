@@ -2793,11 +2793,21 @@ impl Downloader {
             login_session: auth.active().map(|active| active.id.clone()),
             extra_fields: Default::default(),
         };
-        // 取得に使う URL (toc_url) と利用者が指定した URL が違う場合、後者を
-        // 控えておく。Pixiv は toc_url が API なので、Web UI のリンクが
-        // API を開いてしまうのを避ける (通常サイトは両者同じなので記録しない)。
-        if target != record.toc_url {
-            record.set_original_url(target);
+        // Accept a public page from the site definition only if it resolves
+        // back to this exact work. It never changes the fetch/storage identity.
+        let display_url = setting.resolve_info_pattern("display_url", &toc_source).await
+            .filter(|url| setting.toc_url_with_url_captures(url).as_deref() == Some(record.toc_url.as_str()));
+        // Preserve anchors and query options on a matching public link.
+        let page = match display_url.as_deref() {
+            Some(public) => existing_record.as_ref().and_then(NovelRecord::original_url)
+                .into_iter().chain([target])
+                .find(|url| url.strip_prefix(public).is_some_and(|tail|
+                    tail.is_empty() || tail.starts_with(['?', '&', '#'])))
+                .unwrap_or(public),
+            None => target,
+        };
+        if page != record.toc_url {
+            record.set_original_url(page);
         }
         if track_raw_title {
             record.set_raw_title(raw_title);
@@ -2858,9 +2868,11 @@ impl Downloader {
                     if login_site_changed || login_session.is_some() {
                         updated.login_session = login_session;
                     }
-                    // 既存の小説をページ URL 指定で取り直したときも控え直す。
-                    if target != updated.toc_url && updated.original_url().is_none() {
-                        updated.set_original_url(target);
+                    if let Some(url) = record.original_url()
+                        && (display_url.is_some() || updated.original_url().is_none())
+                        && updated.original_url() != Some(url)
+                    {
+                        updated.set_original_url(url);
                     }
                     for tag in &auto_tags {
                         if !updated.tags.contains(tag) {
@@ -7447,7 +7459,7 @@ is_narou: false
         assert!(html.contains("author_novel::https://www.pixiv.net/novel/series/272850"));
         assert!(html.contains("author_novel::https://www.pixiv.net/novel/series/551006"));
         // 漫画シリーズも作品として並ぶ。
-        assert!(html.contains("author_novel::https://www.pixiv.net/ajax/series/329992"));
+        assert!(html.contains("author_novel::https://www.pixiv.net/user/1/series/329992"));
         assert!(html.contains("author_comic_series::329992"));
         // 単体イラストも作品。古い順に並べる (一覧は新しい順で返る)。
         assert!(html.contains("author_novel::https://www.pixiv.net/artworks/149803200"));
@@ -7463,7 +7475,7 @@ is_narou: false
         let setting = pixiv_setting();
         let urls = setting.author_novel_urls(&html).expect("Pixiv lists works");
         assert_eq!(urls.len(), 7, "got {urls:?}");
-        assert!(urls.iter().any(|url| url.ends_with("/ajax/series/329992")));
+        assert!(urls.iter().any(|url| url.ends_with("/user/1/series/329992")));
         assert_eq!(setting.author_comic_series_ids(&html), vec!["329992"]);
         let mut captures = HashMap::new();
         captures.insert("user_id".to_string(), "6519870".to_string());

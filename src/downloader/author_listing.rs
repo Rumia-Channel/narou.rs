@@ -1125,7 +1125,7 @@ toc_url: https://paged-total.example/book/\k<ncode>
         let urls = works(&http, &FakeRateLimiter::new(), &setting, page).unwrap();
         assert_eq!(
             urls,
-            vec!["https://www.pixiv.net/ajax/series/9001".to_string()],
+            vec!["https://www.pixiv.net/user/1/series/9001".to_string()],
             "漫画シリーズ自身は作品、各ページは一覧から除かれる: {urls:?}"
         );
         assert_eq!(http.request_count(), 1 + PAGES + 1);
@@ -1157,7 +1157,7 @@ toc_url: https://paged-total.example/book/\k<ncode>
             "https://www.pixiv.net/novel/show.php?id=55",
             "https://www.pixiv.net/novel/series/10",
             "https://www.pixiv.net/novel/series/42",
-            "https://www.pixiv.net/ajax/series/20",
+            "https://www.pixiv.net/user/6519870/series/20",
             "https://www.pixiv.net/artworks/42",
         ]);
     }

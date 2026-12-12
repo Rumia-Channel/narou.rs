@@ -148,7 +148,7 @@ fn comic_toc(series_id: usize, total: usize) -> Value {
         "workId": if series_id == 92 { 104 } else { 100 + order }.to_string(), "order": order,
     })).collect();
     json!({"error": false, "message": "", "body": {
-        "illustSeries": [{"id": series_id.to_string(), "title": format!("漫画シリーズ{series_id}"),
+        "illustSeries": [{"id": series_id.to_string(), "userId": "7", "title": format!("漫画シリーズ{series_id}"),
             "description": "シリーズのあらすじ", "total": total,
             "createDate": DATE, "updateDate": DATE}],
         "page": {"seriesId": series_id.to_string(), "total": total, "series": entries},
@@ -218,8 +218,13 @@ impl HttpClient for ReaderFixture {
             let entitled = visibility.member_has_access && cookie.as_deref().is_some_and(|cookie| {
                 cookie.split(';').any(|part| part.trim() == "session=member")
             });
-            if request.url == COMIC_TOC {
+            if let Some(page) = request.url.strip_prefix("https://www.pixiv.net/ajax/series/91?p=")
+                .and_then(|s| s.strip_suffix("&lang=ja")).and_then(|s| s.parse::<usize>().ok())
+            {
                 let mut toc = comic_toc(91, visibility.total);
+                let entries = toc["body"]["page"]["series"].as_array_mut().unwrap();
+                entries.drain(..((page - 1) * 12).min(entries.len()));
+                entries.truncate(12);
                 if matches!(visibility.private_reply, PrivateReply::MaskedThumbnail) {
                     toc["body"]["thumbnails"] = json!({"illust": (1..=visibility.total).map(|order| json!({
                         "id": (100 + order).to_string(),
@@ -241,7 +246,7 @@ impl HttpClient for ReaderFixture {
                 let is_pages = suffix.ends_with("/pages");
                 let id: usize = suffix.strip_suffix("/pages").unwrap_or(suffix).parse()
                     .map_err(|_| NarouError::Http("unexpected artwork URL".into()))?;
-                if !(101..=104).contains(&id) {
+                if !(101..=127).contains(&id) {
                     return Err(NarouError::Http("unexpected artwork id".into()));
                 }
                 let private = visibility.private_orders.contains(&(id - 100)) && !entitled;
@@ -296,7 +301,7 @@ impl HttpClient for ReaderFixture {
             }
             if let Some(suffix) = request.url.strip_prefix(IMAGE) {
                 suffix.strip_suffix("_p0.png").and_then(|id| id.parse::<usize>().ok())
-                    .filter(|id| (101..=104).contains(id))
+                    .filter(|id| (101..=127).contains(id))
                     .ok_or_else(|| NarouError::Http("unexpected image URL".into()))?;
                 return Ok(HttpResponse {
                     status: 200, headers: vec![("Content-Type".into(), "image/png".into())],
@@ -506,6 +511,66 @@ async fn mixed_private_comic_metadata_saves_only_readable_chapters() {
 }
 
 #[tokio::test]
+async fn comic_update_repairs_a_legacy_ajax_link_without_changing_identity() {
+    let http = Arc::new(ReaderFixture::new(Visibility::default()));
+    let store = Arc::new(MemoryObjectStore::new());
+    let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+    let mut downloader = downloader(http.clone(), novels.clone(), store);
+    let legacy = "https://www.pixiv.net/ajax/series/92";
+    let initial = downloader.download_novel(legacy).await.unwrap();
+    let mut old = novels.get(initial.id.into()).await.unwrap().unwrap();
+    assert_eq!(old.display_url(), PUBLIC_COMIC);
+    old.set_original_url(legacy);
+    novels.apply_batch(vec![narou_rs::platform::NovelMutation::Upsert(old)]).await.unwrap();
+    http.clear_requests();
+    let update = downloader.download_novel(&initial.id.to_string()).await.unwrap();
+    assert_eq!(update.id, initial.id);
+    assert_eq!(update.updated_count, 0);
+    let saved = novels.get(initial.id.into()).await.unwrap().unwrap();
+    assert_eq!(saved.display_url(), PUBLIC_COMIC);
+    assert_eq!(saved.toc_url, PUBLIC_COMIC_TOC);
+    assert_eq!(http.calls(PUBLIC_COMIC_TOC), 1);
+    assert_eq!(http.calls(legacy), 0);
+}
+
+#[tokio::test]
+async fn comic_link_keeps_the_registered_page_fragment() {
+    let http = Arc::new(ReaderFixture::new(Visibility::default()));
+    let store = Arc::new(MemoryObjectStore::new());
+    let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+    let mut downloader = downloader(http, novels.clone(), store);
+    let public = format!("{PUBLIC_COMIC}?p=1#seriesContents");
+    let initial = downloader.download_novel(&public).await.unwrap();
+    downloader.download_novel(&initial.id.to_string()).await.unwrap();
+    let saved = novels.get(initial.id.into()).await.unwrap().unwrap();
+    assert_eq!(saved.display_url(), public);
+    assert_eq!(saved.toc_url, PUBLIC_COMIC_TOC);
+}
+
+#[tokio::test]
+async fn api_only_records_recover_public_pages_on_update() {
+    for (api, public) in [
+        (format!("{NOVEL}201"), "https://www.pixiv.net/novel/show.php?id=201"),
+        (novel_series_url(93), "https://www.pixiv.net/novel/series/93"),
+        (metadata_url(101), "https://www.pixiv.net/artworks/101"),
+    ] {
+        let http = Arc::new(ReaderFixture::new(Visibility::default()));
+        let store = Arc::new(MemoryObjectStore::new());
+        let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+        let mut downloader = downloader(http, novels.clone(), store);
+        let id = downloader.download_novel(&api).await.unwrap().id;
+        let mut old = novels.get(id.into()).await.unwrap().unwrap();
+        old.extra_fields.remove("original_url");
+        assert_eq!(old.display_url(), api);
+        novels.apply_batch(vec![narou_rs::platform::NovelMutation::Upsert(old)]).await.unwrap();
+        assert_eq!(downloader.download_novel(&id.to_string()).await.unwrap().id, id);
+        let saved = novels.get(id.into()).await.unwrap().unwrap();
+        assert_eq!(saved.display_url(), public);
+        assert_eq!(saved.toc_url, api);
+    }
+}
+
+#[tokio::test]
 async fn entitled_login_recovers_private_metadata_and_persists_the_winning_session() {
     let http = Arc::new(ReaderFixture::new(Visibility {
         private_orders: vec![2], member_has_access: true, ..Default::default()
@@ -582,6 +647,30 @@ async fn stored_login_recovers_sensitive_comic_members() {
     assert_eq!(http.calls_with_cookie(&metadata_url(102), Some("session=member")), 1,
         "sl-4 の作品情報はログイン済みの資格情報で取り直す");
     assert_eq!(http.calls(&image_url(102)), 1, "ログイン済みなら sl-4 の画像も保存できる");
+}
+
+#[tokio::test]
+async fn unchanged_logged_in_comic_does_not_refetch_every_image_listing() {
+    let http = Arc::new(ReaderFixture::new(Visibility {
+        total: 27, sensitive_orders: (1..=27).collect(), ..Default::default()
+    }));
+    let store = Arc::new(MemoryObjectStore::new());
+    let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+    let mut downloader = downloader(http.clone(), novels, store).with_cookie_store(logins().await);
+    let initial = downloader.download_novel(COMIC).await.unwrap();
+    assert_eq!(initial.updated_count, 27);
+    for id in 101..=127 {
+        assert_eq!(http.calls_with_cookie(&pages_url(id), Some("session=member")), 1);
+        assert_eq!(http.calls(&image_url(id)), 1);
+    }
+    http.clear_requests();
+    let update = downloader.download_novel(COMIC).await.unwrap();
+    assert_eq!((update.id, update.status, update.total_count), (initial.id, UpdateStatus::None, 27));
+    for id in 101..=127 {
+        assert_eq!(http.calls_with_cookie(&metadata_url(id), Some("session=member")), 1);
+        assert_eq!(http.calls(&pages_url(id)), 0);
+    }
+    assert_eq!(http.requests().len(), 3 + 27, "only the TOC and work metadata");
 }
 
 #[tokio::test]
