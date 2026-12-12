@@ -2265,6 +2265,10 @@ impl Downloader {
         let verify_saved_bodies = setting.require_body && existing_record.as_ref().is_some_and(|record| {
             record.extra_fields.get(VERIFIED_BODIES).and_then(serde_yaml::Value::as_bool) != Some(true)
         });
+        let body_repair = setting.body_repair.clone();
+        let repair_saved_bodies = body_repair.as_ref().is_some_and(|repair| {
+            existing_record.as_ref().is_some_and(|record| repair.pending(record))
+        });
         let mut updated_count = 0usize;
         let mut new_arrivals = existing_id.is_none();
         let mut new_arrival_subtitles = Vec::new();
@@ -2294,7 +2298,7 @@ impl Downloader {
             let existed = existing_sections.contains(&subtitle.index);
             let (needs_download, predownloaded) = if checkpointed.is_some() || resumed {
                 (false, None)
-            } else if force {
+            } else if force || repair_saved_bodies {
                 (true, None)
             } else {
                 self.section_needs_download(&mut access, SectionDecision {
@@ -2505,6 +2509,11 @@ impl Downloader {
                             .await?
                         },
                     };
+                    if repair_saved_bodies && section.body.trim().is_empty() {
+                        return Err(NarouError::SiteSetting(
+                            "本文を取得できなかったため、既存の本文と挿絵は置き換えません。".into(),
+                        ));
+                    }
                     let had_existing = plan.existed;
                     if had_existing {
                         // The stored section still has the previous TOC's filename.
@@ -2864,6 +2873,10 @@ impl Downloader {
         );
 
         let bodies_verified = setting.require_body && preserved_indices.is_empty();
+        // Don't mark a partial or failed repair as complete. The normal
+        // fetch/write checkpoints still bound the work and are safe to resume.
+        let body_repair_complete = !partial_listing && preserved_indices.is_empty()
+            && failed_illustrations.is_empty() && !subtitles.is_empty();
         let id = if let Some(eid) = existing_id {
             match self.novels.get_current(eid.into()).await? {
                 Some(existing) => {
@@ -2872,6 +2885,9 @@ impl Downloader {
                         updated.extra_fields.insert(VERIFIED_BODIES.into(), true.into());
                     } else if !setting.require_body {
                         updated.extra_fields.remove(VERIFIED_BODIES);
+                    }
+                    if body_repair_complete && let Some(repair) = &body_repair {
+                        repair.mark_complete(&mut updated);
                     }
                     if !record.author.is_empty() {
                         updated.author = record.author.clone();
@@ -2950,6 +2966,9 @@ impl Downloader {
             rec.set_attribute_tag(work_type.tag());
             if bodies_verified {
                 rec.extra_fields.insert(VERIFIED_BODIES.into(), true.into());
+            }
+            if body_repair_complete && let Some(repair) = &body_repair {
+                repair.mark_complete(&mut rec);
             }
             let creation = creation.as_deref_mut().ok_or_else(|| NarouError::Platform("new download lost its create claim".into()))?;
             self.novels.apply_create_guarded(write.fence(), &creation.reservation, rec).await?;
@@ -8051,6 +8070,139 @@ is_narou: false
             "got: {body}"
         );
         assert!(!body.contains("pixivimage"), "got: {body}");
+    }
+
+    #[tokio::test]
+    async fn pixiv_illustration_tokens_keep_adjacent_text_and_each_image_separate() {
+        let setting = pixiv_setting();
+        let http = MockHttpClient::new();
+        http.add_text(
+            "https://www.pixiv.net/ajax/illust/111/pages",
+            200,
+            r#"{"body":[{"urls":{"original":"https://i.pximg.net/art-a.jpg"}},{"urls":{"original":"https://i.pximg.net/art-b.jpg"}}]}"#,
+        );
+        let mut jobs = super::preprocess::PreprocessJobs::new();
+        let mut source = serde_json::json!({ "body": {
+            "id":"7", "title":"Fixture", "userName":"Author", "description":"",
+            "content":"前[uploadedimage:4]本文[pixivimage:111][pixivimage:111-2][uploadedimage:5]後[uploadedimage:6]末尾",
+            "textEmbeddedImages":{
+                "4":{"urls":{"original":"https://i.pximg.net/upload-a.png"}},
+                "5":{"urls":{"original":"https://i.pximg.net/upload-b.png"}},
+                "6":{"urls":{"original":"https://i.pximg.net/not-an-image\" data-injected=\"bad"}}
+            }
+        }}).to_string();
+        super::util::pretreatment_source_with_jobs(super::util::PretreatmentRequest {
+            http: &http, rate_limiter: &FakeRateLimiter::new(),
+            policy: &crate::downloader::http_policy::FetchPolicy::for_site(setting),
+            src: &mut source, encoding: "UTF-8", setting: Some(setting), jobs: &mut jobs,
+            url: "https://www.pixiv.net/ajax/novel/7",
+        }).await.unwrap();
+        let body = setting_body(&source);
+        assert_eq!(body, concat!(
+            "前", r#"<img src="https://i.pximg.net/upload-a.png">"#, "本文",
+            r#"<img src="https://i.pximg.net/art-a.jpg">"#,
+            r#"<img src="https://i.pximg.net/art-b.jpg">"#,
+            r#"<img src="https://i.pximg.net/upload-b.png">"#, "後",
+            "<!--uploadedimage:6-->", "末尾",
+        ));
+        assert_eq!(jobs.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pixiv_body_repair_reprocesses_existing_unchanged_story_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd_guard = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir_all(temp.path().join(".narou")).unwrap();
+        let store = Arc::new(MemoryObjectStore::new());
+        let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+        let http = Arc::new(MockHttpClient::new());
+        let target = "https://www.pixiv.net/novel/show.php?id=7";
+        let toc = "https://www.pixiv.net/ajax/novel/7";
+        let image = "https://i.pximg.net/novel/test.jpg";
+        http.add_text(toc, 200, serde_json::json!({ "body": {
+            "id":"7", "title":"Fixture", "userName":"Author", "description":"Summary",
+            "content":"本文[uploadedimage:4]続き",
+            "createDate":"2026-09-23T07:48:07+00:00", "uploadDate":"2026-09-23T07:48:07+00:00",
+            "textEmbeddedImages":{"4":{"urls":{"original":image}}}
+        }}).to_string());
+        let fixed = pixiv_setting();
+        let mut old = fixed.clone();
+        old.body_repair = None;
+        old.preprocess = Some(old.preprocess.take().unwrap().replace(
+            "let text = body.content",
+            "let text = body.content.replace(\"[uploadedimage:4]\", \"\")",
+        ));
+        old.compile();
+        let make = |setting: SiteSetting| {
+            Downloader::with_platform_and_storage_and_settings_and_support(
+                DownloaderPlatform {
+                    http: http.clone(),
+                    rate_limiter: Arc::new(FakeRateLimiter::new()),
+                    novels: novels.clone(), objects: store.clone(), assets: store.clone(),
+                    clock: Arc::new(SystemClock),
+                },
+                vec![setting], HashMap::new(),
+                Arc::new(crate::downloader::settings::SnapshotDownloaderSettings::default()),
+            ).unwrap()
+        };
+        let created = make(old).download_novel(target).await.unwrap();
+        let record = novels.get_current(created.id.into()).await.unwrap().unwrap();
+        assert!(super::site_setting::needs_automatic_site_repair(std::slice::from_ref(fixed), &record));
+
+        // A network failure resolving the image must not mark the migration done.
+        let mut downloader = make(fixed.clone());
+        http.add_text(image, 503, "not available yet");
+        assert_eq!(downloader.download_novel(&created.id.to_string()).await.unwrap().updated_count, 1);
+        let pending = novels.get_current(created.id.into()).await.unwrap().unwrap();
+        assert!(super::site_setting::needs_automatic_site_repair(std::slice::from_ref(fixed), &pending));
+
+        http.add_text(image, 200, "synthetic image bytes");
+        let mut downloader = make(fixed.clone());
+        let repaired = downloader.download_novel(&created.id.to_string()).await.unwrap();
+        assert_eq!(repaired.id, created.id);
+        assert!(!repaired.new_arrivals);
+        assert_eq!(repaired.updated_count, 1);
+        let saved = novels.get_current(created.id.into()).await.unwrap().unwrap();
+        assert!(!super::site_setting::needs_automatic_site_repair(std::slice::from_ref(fixed), &saved));
+        assert_eq!(saved.general_lastup, record.general_lastup);
+        let keys = NovelObjectKeys::new(&saved.sitename, &saved.file_title, saved.use_subdirectory).unwrap();
+        let mut lease = test_read(&downloader.persistence, &keys).await;
+        let toc = downloader.persistence.load_toc(&mut lease, &keys).await.unwrap().unwrap();
+        let part = downloader.persistence.load_section(&mut lease, &keys, &toc.subtitles[0]).await.unwrap().unwrap();
+        assert_eq!(part.element.body, r#"本文<img src="https://i.pximg.net/novel/test.jpg">続き"#);
+        let cache = downloader.persistence.load_cache(&mut lease, &keys).await.unwrap().unwrap();
+        assert!(cache.filename_for_source(image).is_some());
+        lease.release().await.unwrap();
+        assert_eq!(make(fixed.clone()).download_novel(&created.id.to_string()).await.unwrap().updated_count, 0);
+    }
+
+    #[test]
+    fn pixiv_body_repair_excludes_artwork_and_suspended_records() {
+        use super::site_setting::needs_automatic_site_repair;
+        let sites = std::slice::from_ref(pixiv_setting());
+        let mut item = sample_record(chrono::Utc::now());
+        for url in [
+            "https://www.pixiv.net/ajax/novel/7",
+            "https://www.pixiv.net/ajax/novel/series/7",
+            "https://www.pixiv.net/novel/show.php?id=7",
+        ] {
+            item.toc_url = url.into();
+            assert!(needs_automatic_site_repair(sites, &item), "{url}");
+        }
+        item.suspend = true;
+        assert!(!needs_automatic_site_repair(sites, &item));
+        item.suspend = false;
+        for url in [
+            "https://www.pixiv.net/ajax/illust/7",
+            "https://ncode.syosetu.com/n1234ab/",
+        ] {
+            item.toc_url = url.into();
+            assert!(!needs_automatic_site_repair(sites, &item), "{url}");
+        }
+        item.toc_url = "https://www.pixiv.net/ajax/series/7?p=1&lang=ja".into();
+        assert!(needs_automatic_site_repair(sites, &item));
+        item.set_original_url("https://www.pixiv.net/user/47/series/7");
+        assert!(!needs_automatic_site_repair(sites, &item));
     }
 
     #[test]

@@ -225,6 +225,12 @@ pub struct SiteSetting {
     /// Reject an empty capture before writing a section. Some sites allow notes-only posts.
     #[serde(default, deserialize_with = "deserialize_yes_no_bool")]
     pub require_body: bool,
+    /// Rebuild stored bodies once when a definition's parser repair changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_repair: Option<SiteRepair>,
+    /// Refresh legacy display URLs without forcing section downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_url_repair: Option<SiteRepair>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduction_pattern: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,6 +616,59 @@ pub fn merge_user_definition_yaml(bundled_yaml: &str, user_yaml: &str) -> String
     serde_yaml::to_string(&bundled).unwrap_or_else(|_| bundled_yaml.to_string())
 }
 
+const BODY_REPAIR_REVISION: &str = "body_repair_revision";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteRepair {
+    revision: u64,
+    url_match: String,
+    #[serde(skip)]
+    compiled_url_match: Option<Regex>,
+}
+
+impl SiteRepair {
+    /// A single stable campaign per parser revision, not per app startup.
+    fn revision(&self) -> u64 { self.revision }
+
+    fn matches(&self, url: &str) -> bool {
+        self.revision > 0
+            && self.compiled_url_match.as_ref().is_some_and(|pattern| pattern.is_match(url))
+    }
+
+    pub(crate) fn pending(&self, record: &crate::db::NovelRecord) -> bool {
+        self.matches(&record.toc_url)
+            && record.extra_fields.get(BODY_REPAIR_REVISION)
+                .and_then(serde_yaml::Value::as_u64).unwrap_or_default() < self.revision
+    }
+
+    pub(crate) fn mark_complete(&self, record: &mut crate::db::NovelRecord) {
+        if self.pending(record) {
+            record.extra_fields.insert(BODY_REPAIR_REVISION.into(), self.revision.into());
+        }
+    }
+}
+
+/// Version of the maintenance scan. Each record separately tracks its repair.
+pub fn site_repair_generation(sites: &[SiteSetting]) -> u64 {
+    sites.iter().flat_map(|site| [site.body_repair.as_ref(), site.display_url_repair.as_ref()].into_iter().flatten())
+        .filter(|repair| repair.compiled_url_match.is_some()).map(SiteRepair::revision)
+        .max().unwrap_or_default()
+}
+
+/// Only queue records selected by the effective site's repair rule.
+/// Callers apply their own library freeze policy.
+pub fn needs_automatic_site_repair(sites: &[SiteSetting], record: &crate::db::NovelRecord) -> bool {
+    !crate::virtual_novel::is_virtual_record(record)
+        && !record.suspend
+        && sites.iter().find(|site| site.matches_url(&record.toc_url))
+            .is_some_and(|site| site.allows_automatic_update(record)
+                && (site.body_repair.as_ref().is_some_and(|repair| repair.pending(record))
+                    || site.display_url_repair.as_ref().is_some_and(|repair| {
+                        repair.matches(&record.toc_url) && repair.matches(record.display_url())
+                    })))
+}
+
 impl SiteSetting {
     /// Evaluate metadata rules without fetching the work. Manual updates bypass this policy.
     pub fn allows_automatic_update(&self, record: &crate::db::NovelRecord) -> bool {
@@ -693,6 +752,9 @@ impl SiteSetting {
     }
 
     pub(super) fn compile(&mut self) {
+        for repair in [&mut self.body_repair, &mut self.display_url_repair].into_iter().flatten() {
+            repair.compiled_url_match = crate::downloader::util::compile_html_pattern(&repair.url_match).ok();
+        }
         if looks_like_pattern(&self.sitename) && self.sitename_pattern.is_none() {
             self.sitename_pattern = Some(SiteSettingValue::Single(self.sitename.clone()));
             self.sitename = self.name.clone();
