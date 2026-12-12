@@ -569,8 +569,23 @@ impl NovelAccessFence for D1ObjectStore {
         results.last().ok_or_else(||worker_error("missing retirement result"))?.results::<Epoch>().map_err(worker_error)?.into_iter().next().map(|row|row.epoch).ok_or_else(||af::gate_closed_error(&fence.prefix))
     })}
     fn pending_removals<'a>(&'a self,cursor:Option<&'a str>,limit:usize)->PlatformFuture<'a,Result<(Vec<(ObjectPrefix,String,u64)>,Option<String>)>>{Box::pin(async move{
-        #[derive(Deserialize)]struct Row{prefix:String,owner:Option<String>,epoch:u64,closed:i64}let cap=limit.clamp(1,100);let rows=self.prepare("SELECT prefix,owner,epoch,closed FROM novel_access_gates WHERE prefix>? ORDER BY prefix LIMIT ?",vec![cursor.unwrap_or("").into(),JsValue::from_f64((cap+1) as f64)])?.all().await.map_err(worker_error)?.results::<Row>().map_err(worker_error)?;let next=(rows.len()>cap).then(||rows[cap-1].prefix.clone());let mut out=Vec::new();
-        for row in rows.into_iter().take(cap){if row.closed!=0&&let Some(owner)=row.owner.filter(|owner|owner.starts_with("remove-v1:")){af::parse_removal_owner(&owner)?;out.push((ObjectPrefix::new(row.prefix)?,owner,row.epoch));}}Ok((out,next))
+        #[derive(Deserialize)]
+        struct Row { prefix: String, owner: String, epoch: u64 }
+        let cap = limit.clamp(1, 100);
+        // Apply the page budget to removal owners, never to ordinary works.
+        // The partial closed-gate index is ordered by (closed, prefix).
+        let rows = self.prepare(
+            "SELECT prefix,owner,epoch FROM novel_access_gates
+             WHERE closed=1 AND owner GLOB 'remove-v1:*' AND prefix>? ORDER BY prefix LIMIT ?",
+            vec![cursor.unwrap_or("").into(), JsValue::from_f64((cap + 1) as f64)],
+        )?.all().await.map_err(worker_error)?.results::<Row>().map_err(worker_error)?;
+        let next = (rows.len() > cap).then(|| rows[cap - 1].prefix.clone());
+        let mut out = Vec::with_capacity(rows.len().min(cap));
+        for row in rows.into_iter().take(cap) {
+            af::parse_removal_owner(&row.owner)?;
+            out.push((ObjectPrefix::new(row.prefix)?, row.owner, row.epoch));
+        }
+        Ok((out, next))
     })}
     fn rebind_writer<'a>(&'a self,prefix:&'a ObjectPrefix,expected_epoch:u64)->PlatformFuture<'a,Result<WriteFence>>{Box::pin(async move{
         #[derive(Deserialize)]struct Epoch{epoch:u64}let key=prefix.as_ref().trim_end_matches('/');let results=self.db.primary_view().batch(vec![self.prepare("INSERT OR IGNORE INTO novel_access_gates(prefix,updated_at) VALUES (?,?)",vec![key.into(),JsValue::from_f64(ts::now_secs() as f64)])?,self.prepare("SELECT epoch FROM novel_access_gates WHERE prefix=? AND closed=0 AND epoch=?",vec![key.into(),JsValue::from_f64(expected_epoch as f64)])?]).await.map_err(worker_error)?;crate::d1_repository::ensure_batch_success(&results)?;

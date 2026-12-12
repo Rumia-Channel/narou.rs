@@ -1677,7 +1677,7 @@ export default class extends Entry {
 
   for (const scenario of [
     { name: 'cancel-before-toc', episodes: 3, pauseToc: true },
-    { name: 'cancel-between-episodes', episodes: 3 },
+    { name: 'cancel-between-episodes', episodes: 3, largeLibrary: true },
     { name: 'cancel-final-episode', episodes: 1 },
     { name: 'cancel-between-images', episodes: 1, images: 3 },
     { name: 'cancel-expired-live-invocation', episodes: 1, images: 3, revokeExpired: true },
@@ -1686,6 +1686,10 @@ export default class extends Entry {
     await defaultLibrary(scenario.name, { required: true, ...(scenario.revokeExpired ? { entrypoint: wrapper } : {}) });
     await installDefaultSource();
     sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','download.interval','0','0'),('local','download.wait-steps','0','0');");
+    if (scenario.largeLibrary) {
+      sql(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<11000)
+           INSERT INTO novel_access_gates(prefix,updated_at) SELECT 'novels/A/'||i,unixepoch() FROM n`);
+    }
     const objectSnapshotSql = "SELECT object_key,size,encoding,crc32,hex(data) AS payload FROM objects ORDER BY object_key";
     const unrelatedObjects = sql(objectSnapshotSql)[0].results;
     sourceEpisodeCount = scenario.episodes;
@@ -1828,7 +1832,13 @@ export default class extends Entry {
         assert.equal(scalar("SELECT COUNT(*) FROM objects WHERE object_key LIKE '%/.illustration_cache.yaml'"), 0,
           'an image still in flight at cancellation is never durably committed, so no saved mapping can exist');
       }
-      await settleCreation(jobId);
+      if (scenario.largeLibrary) {
+        await tick();
+        assert.equal(scalar(`SELECT checkpoint_json IS NULL FROM worker_jobs WHERE job_id=${quote(jobId)}`), 1,
+          'open works must not exhaust the removal page before the cancelled creation');
+      } else {
+        await settleCreation(jobId);
+      }
       // Full fenced cleanup leaves nothing behind for an unpublished creation:
       // no owned numeric reservation, namespace claim, publication receipt,
       // durable checkpoint, record, or stored object survives settlement.
@@ -1844,6 +1854,11 @@ export default class extends Entry {
         'settlement drains every unpublished canonical object');
       assert.deepEqual(sql(objectSnapshotSql)[0].results, unrelatedObjects,
         'settlement removes creation-owned objects but preserves the saved site definition and other unrelated data');
+      if (scenario.largeLibrary) {
+        await download(target, false);
+        assert.equal(scalar("SELECT general_all_no FROM novels WHERE ncode='smoke-novel'"), scenario.episodes);
+        assert.equal(scalar("SELECT COUNT(*) FROM novel_access_gates WHERE prefix GLOB 'novels/A/*' AND closed=0"), 11000);
+      }
       console.log(`PASS ${scenario.name}: durable cancellation, no later fetches or follow-up conversion, full fenced reservation cleanup`);
     } finally {
       sourcePause = null;
