@@ -1002,6 +1002,14 @@ try {
     await expectStatus(anonymous, 401, 'POST epub_order without a credential');
     await anonymous.text();
 
+    const dates = async () => {
+      const response = await admin(reader.base, `/api/read/v1/novels/${NOVEL.id}`);
+      await expectStatus(response, 200, 'browser read API novel dates');
+      const body = await response.json();
+      const novel = body.data ?? body;
+      return { published: novel.general_lastup, updated: Date.parse(novel.last_update) };
+    };
+    const before = await dates();
     const view = await admin(reader.base, `/api/novels/${NOVEL.id}/epub_order`);
     await expectStatus(view, 200, 'GET epub_order via the reader');
     const first = await view.json();
@@ -1016,6 +1024,9 @@ try {
     await expectStatus(posted, 200, 'POST epub_order forwarded to the writer');
     const updated = await posted.json();
     assert.equal(updated.custom, true);
+    const changed = await dates();
+    assert.equal(changed.published, before.published);
+    assert(changed.updated > before.updated);
     assert.deepEqual(updated.episodes.map((episode) => episode.position), [2, 1]);
 
     // Read-after-write は service binding 越しにも成立する: reader の
@@ -1028,7 +1039,7 @@ try {
       'the reader must observe the writer-applied order',
     );
 
-    const epub = await admin(reader.base, `/api/novels/${NOVEL.id}/download.epub`);
+    const epub = await admin(reader.base, `/api/read/v1/novels/${NOVEL.id}/epub`);
     const bytes = await assertEpubBody(epub, NOVEL.sections.map((section) => section.marker));
     const orderedText = epubText(bytes);
     assert(
@@ -1043,6 +1054,9 @@ try {
     });
     await expectStatus(reset, 200, 'POST epub_order reset via the reader');
     assert.equal((await reset.json()).custom, false, 'reset must restore the source order');
+    const restored = await dates();
+    assert.equal(restored.published, before.published);
+    assert(restored.updated > changed.updated);
   });
 
   // --- 8. reader は source を書き換えない --------------------------------

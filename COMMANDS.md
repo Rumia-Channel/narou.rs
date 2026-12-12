@@ -521,6 +521,8 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 
 ### `epub-order` — EPUB の話順（Rust 拡張）
 
+話順が実際に変わると、掲載順に戻した場合も含め、対象作品の更新日 (`last_update`) だけを保存日時に更新する。最新話掲載日 (`general_lastup`) は変更しない。バーチャル小説は親作品だけを更新する。同じ並びの再保存では日時を変更しない。
+
 `narou epub-order 12` で現在の並びと元の目次番号を確認し、`narou epub-order 12 3,1,2` のように元の番号を全話分、重複なく指定する。バーチャル小説も `narou epub-order vs_7 1,3,2,4` のようにメンバーをまたいで指定できる。
 
 変更は次回の EPUB 生成から反映する。既存のファイルは `narou convert 12` などで再生成する。元の目次や更新順は変更しない。新着は末尾に加わる。`narou epub-order 12 --reset` で現在の目次順（バーチャル小説は現在のメンバー順）に戻す。

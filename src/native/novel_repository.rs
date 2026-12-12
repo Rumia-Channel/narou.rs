@@ -314,6 +314,21 @@ pub(crate) async fn sqlite_tag_inventory(attributes: bool) -> Result<Option<TagI
 }
 
 impl NovelRepository for NativeNovelRepository {
+    fn touch_book_guarded<'a>(
+        &'a self, fence: &'a crate::platform::WriteFence, record: &'a NovelRecord, at: chrono::DateTime<chrono::Utc>,
+    ) -> PlatformFuture<'a, Result<()>> {
+        let fence = fence.clone();
+        let id = NovelId(record.id);
+        Box::pin(run_db(move || {
+            let found = Self::new().update_existing_guarded_sync(&fence, id, |row| {
+                row.last_update = at;
+                Ok(())
+            })?;
+            if !found { return Err(NarouError::NotFound(id.0.to_string())); }
+            Ok(())
+        }))
+    }
+
     fn resume_id(&self,id:NovelId,generation:i64)->PlatformFuture<'_,Result<crate::platform::NovelIdReservation>>{Box::pin(run_db(move||crate::db::with_database_mut(|db|db.resume_id(id,generation))))}
     fn reserve_create<'a>(&'a self,fence:&'a crate::platform::WriteFence,reservation:&'a crate::platform::NovelIdReservation,toc_url:&'a str)->PlatformFuture<'a,Result<()>>{Box::pin(async move{crate::native::object_store::run_scoped_blocking(||self.reserve_native_creation(fence,reservation,toc_url))})}
     fn apply_create_guarded<'a>(&'a self,fence:&'a crate::platform::WriteFence,reservation:&'a crate::platform::NovelIdReservation,mut record:NovelRecord)->PlatformFuture<'a,Result<()>>{Box::pin(async move{crate::native::object_store::run_scoped_blocking(||{
