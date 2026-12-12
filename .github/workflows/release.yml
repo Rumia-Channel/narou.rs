@@ -60,6 +60,9 @@ jobs:
 
   build-helpers:
     name: Build helper binaries (${{ matrix.name }})
+    environment: &cache-environment
+      name: SharedCompilationCache
+      deployment: false
     needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
@@ -80,6 +83,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-updater-${{ matrix.os }}-${{ matrix.target }}
+      - &shared-cache
+        uses: ./.github/actions/setup-sccache
+        with:
+          url: ${{ secrets.WEBDAV_URL }}
+          username: ${{ secrets.WEBDAV_USERNAME }}
+          password: ${{ secrets.WEBDAV_PASSWORD }}
 
       - name: Add Rust target
         shell: pwsh
@@ -223,6 +232,7 @@ jobs:
           if-no-files-found: error
 
   build:
+    environment: *cache-environment
     needs:
       - validate
       - sign-helpers
@@ -383,6 +393,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.variant }}
+      - *shared-cache
 
       - name: Add Rust targets
         shell: pwsh
@@ -404,7 +415,10 @@ jobs:
       - name: Install cross
         if: runner.os == 'Linux' && matrix.builder == 'cross'
         shell: bash
-        run: cargo install cross --locked
+        run: |
+          cargo install cross --locked
+          # The host wrapper is not installed in the cross build container.
+          echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
 
       - name: Build backup binary
         if: matrix.platform != 'win'

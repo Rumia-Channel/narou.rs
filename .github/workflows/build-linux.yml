@@ -34,6 +34,9 @@ jobs:
   build:
     name: narou_rs (linux x86_64, lite/GPL)
     runs-on: ubuntu-22.04
+    environment:
+      name: SharedCompilationCache
+      deployment: false
     steps:
       - uses: actions/checkout@v5
 
@@ -42,6 +45,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-release
+      - uses: ./.github/actions/setup-sccache
+        with:
+          url: ${{ secrets.WEBDAV_URL }}
+          username: ${{ secrets.WEBDAV_USERNAME }}
+          password: ${{ secrets.WEBDAV_PASSWORD }}
 
       - uses: actions/setup-node@v5
         with:

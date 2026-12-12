@@ -1,0 +1,40 @@
+name: Shared Rust compilation cache
+description: Start a WebDAV-backed sccache daemon without exporting credentials to Cargo.
+inputs:
+  url:
+    description: WebDAV endpoint
+    required: true
+  username:
+    description: WebDAV user
+    required: true
+  password:
+    description: WebDAV password
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      with:
+        version: v0.21.0
+    - name: Connect to the shared compilation cache
+      shell: pwsh
+      env:
+        SCCACHE_WEBDAV_ENDPOINT: ${{ inputs.url }}
+        SCCACHE_WEBDAV_USERNAME: ${{ inputs.username }}
+        SCCACHE_WEBDAV_PASSWORD: ${{ inputs.password }}
+        SCCACHE_WEBDAV_KEY_PREFIX: narou-rs
+        SCCACHE_IDLE_TIMEOUT: '0'
+        SCCACHE_CACHE_READ_TIMEOUT_SECS: '8'
+      run: |
+        if ($env:SCCACHE_WEBDAV_ENDPOINT -notmatch '^https://' -or !$env:SCCACHE_WEBDAV_USERNAME -or !$env:SCCACHE_WEBDAV_PASSWORD) {
+          Write-Output '::warning::Missing HTTPS WebDAV configuration; using the Cargo cache only.'
+          exit 0
+        }
+        $env:SCCACHE_WEBDAV_ENDPOINT = $env:SCCACHE_WEBDAV_ENDPOINT.TrimEnd('/')
+        # Startup checks the remote store. Diagnostics can contain the private endpoint.
+        sccache --start-server *> $null
+        if ($LASTEXITCODE -ne 0) {
+          Write-Output '::warning::WebDAV cache unavailable; using the Cargo cache only.'
+          exit 0
+        }
+        'RUSTC_WRAPPER=sccache', 'CARGO_INCREMENTAL=0', 'SCCACHE_IGNORE_SERVER_IO_ERROR=1' >> $env:GITHUB_ENV
