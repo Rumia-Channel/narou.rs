@@ -1655,7 +1655,9 @@ async fn process_novel_for_update(
             }
 
             if needs_convert {
-                match auto_convert(&write, &dl, ctx.is_bulk) {
+                // Web jobs (including automatic repair) show progress in the
+                // Web UI, not by opening an OS viewer for every converted book.
+                match auto_convert(&write, &dl, ctx.is_bulk || is_web_mode()) {
                     Ok(()) => {
                         if let Err(error) = clear_convert_failure(&write, dl.id) {
                             ctx.sink.emit(Stream::Stderr, &messages::indented_error(error));
