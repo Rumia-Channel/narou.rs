@@ -1,1 +1,1 @@
-EPUB 話順: narou epub-order ID [3,1,2 | --reset]、Native/Workers GET/POST /api/novels/{id}/epub_order。src/application/epub_order.rs で作品別に epub-order.json に保存。バーチャル小説も話単位で混在可。元目次・更新順は保持し、新着は末尾。
+narou epub-order ID [3,1,2 | --reset]、Native/Workers GET/POST /api/novels/{id}/epub_order。実際に順序が変わった時だけ対象作品の last_update を更新。general_lastup は保持。Dantalian は /api/read/v1/novels/{id} の last_update で EPUB キャッシュを判定する。

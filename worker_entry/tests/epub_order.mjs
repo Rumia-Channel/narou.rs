@@ -331,6 +331,14 @@ try {
     const interleaved = await postOrder(VIRTUAL.id, { revision: view.revision, order: [3, 1, 4, 2] });
     assert.equal(interleaved.status, 200, `interleave: ${JSON.stringify(interleaved.data).slice(0, 300)}`);
     assert.equal(interleaved.data.custom, true);
+    const dates = sql(`SELECT id,last_update,general_lastup FROM novels WHERE id IN (${VIRTUAL.id},${MEMBER_ONE.id},${MEMBER_TWO.id})`);
+    const parent = dates.find(row => row.id === VIRTUAL.id);
+    assert.equal(parent.general_lastup, null);
+    assert(Date.parse(parent.last_update) > Date.parse('2026-10-15T00:00:00Z'));
+    for (const member of dates.filter(row => row.id !== VIRTUAL.id)) {
+      assert.equal(member.general_lastup, null);
+      assert.equal(member.last_update, '2026-10-15T00:00:00Z');
+    }
     assert.deepEqual(interleaved.data.episodes.map((episode) => episode.position), [3, 1, 4, 2]);
     assert.deepEqual(
       interleaved.data.episodes.map((episode) => episode.member_id),

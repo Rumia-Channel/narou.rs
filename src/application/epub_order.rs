@@ -86,6 +86,18 @@ pub(super) fn member_keys(owner: i64, subtitles: &[SubtitleInfo]) -> Vec<String>
 impl SavedOrder {
     pub fn is_custom(&self) -> bool { !self.0.is_empty() }
 
+    fn differs_from(&self, previous: &Self, keys: &[String]) -> bool {
+        if self.0 == previous.0 { return false; }
+        // Compare the actual reading sequence, including appended episodes,
+        // not the sidecar representation (explicit listing vs reset).
+        let mut positions: Vec<_> = (0..keys.len()).collect();
+        previous.reorder(keys, |a, b| positions.swap(a, b));
+        if !self.is_custom() {
+            return !positions.is_sorted();
+        }
+        self.0.iter().zip(positions).any(|(key, i)| key != &keys[i])
+    }
+
     /// Apply one permutation to all aligned metadata. Unknown saved entries
     /// have disappeared; unseen live entries follow in their current TOC order.
     pub(super) fn reorder(&self, keys: &[String], mut swap: impl FnMut(usize, usize)) {
@@ -195,6 +207,7 @@ impl AppServices {
         let toc = self.external_api.toc(scope, id).await?;
         let keys = identities(toc.sections.iter().map(|s| (s.member_id, s.href.as_str(), s.index.as_str())));
         let mut version = revision(id, &keys, raw.as_deref());
+        let previous = raw.as_deref().map(decode).transpose().map_err(ApplicationError::platform)?.unwrap_or_default();
         let saved = if let Some(change) = change {
             if change.revision != version { return Err(stale()); }
             let saved = changed_order(change, &keys)?;
@@ -212,10 +225,23 @@ impl AppServices {
                 ObjectUpdateResult::Committed if !conflict => (),
                 _ => return Err(stale()),
             }
+            if saved.differs_from(&previous, &keys)
+                && let Err(error) = self.library.touch_book(guard.fence(), &record).await
+            {
+                // A retry must still see the original order. Never undo a
+                // concurrent editor's newer sidecar.
+                let rollback = guard.update_small(&key, &mut |current| {
+                    Ok((current == Some(bytes.as_slice())).then_some(Cow::Borrowed(raw.as_deref().unwrap_or(b"[]"))))
+                }).await.map_err(ApplicationError::platform)?;
+                if let ObjectUpdateResult::ProjectionFailed(cause) = rollback {
+                    return Err(ApplicationError::platform(cause));
+                }
+                return Err(error);
+            }
             version = revision(id, &keys, Some(&bytes));
             saved
         } else {
-            raw.as_deref().map(decode).transpose().map_err(ApplicationError::platform)?.unwrap_or_default()
+            previous
         };
         let titles: HashMap<_, _> = toc.virtual_novel.into_iter().flat_map(|v| v.members)
             .map(|m| (m.id, m.title)).collect();

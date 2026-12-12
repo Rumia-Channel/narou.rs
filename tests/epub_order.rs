@@ -381,6 +381,16 @@ fn http_epub_order_get_post_and_stale_conflict() {
     let revision = view["revision"].as_str().unwrap().to_string();
     assert!(!revision.is_empty(), "{view}");
 
+    let dates = || {
+        let response = client.get(format!("{base}/api/read/v1/novels/1"))
+            .header("Cookie", &cookie).send().unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let novel: serde_json::Value = serde_json::from_slice(&response.bytes().unwrap()).unwrap();
+        let date = |key: &str| chrono::DateTime::parse_from_rfc3339(novel[key].as_str().unwrap()).unwrap();
+        (date("general_lastup"), date("last_update"))
+    };
+    let before = dates();
+
     // UI トークン無しの GET は拒否される。
     let denied = client
         .get(format!("{base}/api/novels/1/epub_order"))
@@ -409,6 +419,10 @@ fn http_epub_order_get_post_and_stale_conflict() {
         .map(|episode| episode["position"].as_i64().unwrap())
         .collect();
     assert_eq!(positions, vec![3, 1, 2], "{view}");
+
+    let changed = dates();
+    assert_eq!(changed.0, before.0);
+    assert!(changed.1 > before.1);
 
     // 更新済みのリビジョンはもう使えない (楽観排他 → 409)。
     let stale = client
@@ -444,6 +458,12 @@ fn http_epub_order_get_post_and_stale_conflict() {
         .send()
         .unwrap();
     assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+    let unchanged = client.post(format!("{base}/api/novels/1/epub_order"))
+        .header("Cookie", &cookie).header("Origin", &base).header("Content-Type", "application/json")
+        .body(serde_json::json!({"revision": fresh_revision, "order": [3, 1, 2]}).to_string())
+        .send().unwrap();
+    assert_eq!(unchanged.status(), reqwest::StatusCode::OK);
+    assert_eq!(dates(), changed);
 
     let reset = client
         .post(format!("{base}/api/novels/1/epub_order"))
@@ -457,6 +477,9 @@ fn http_epub_order_get_post_and_stale_conflict() {
         .send()
         .unwrap();
     assert_eq!(reset.status(), reqwest::StatusCode::OK);
+    let restored = dates();
+    assert_eq!(restored.0, before.0);
+    assert!(restored.1 > changed.1);
     let view: serde_json::Value = serde_json::from_slice(&reset.bytes().unwrap()).unwrap();
     assert_eq!(view["custom"], false);
 
