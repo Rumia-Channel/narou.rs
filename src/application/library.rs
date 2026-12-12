@@ -150,6 +150,13 @@ pub struct LibraryService {
 }
 
 impl LibraryService {
+    pub(super) async fn touch_book(
+        &self, fence: &crate::platform::WriteFence, record: &crate::db::NovelRecord,
+    ) -> Result<(), ApplicationError> {
+        let now = self.clock.now_utc();
+        self.novels.touch_book_guarded(fence, record, now).await.map_err(ApplicationError::platform)
+    }
+
     /// Create the service with injected dependencies.
     pub fn new(
         novels: Arc<dyn NovelRepository>,

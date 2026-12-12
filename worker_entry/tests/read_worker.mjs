@@ -992,6 +992,73 @@ try {
     );
   });
 
+  // epub_order の GET は reader がローカル実行し、POST は writer へ転送される。
+  await check('reader serves epub_order reads and forwards writes to the writer', async () => {
+    const anonymous = await fetchOn(reader.base, `/api/novels/${NOVEL.id}/epub_order`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: 'fixture', order: [2, 1] }),
+    });
+    await expectStatus(anonymous, 401, 'POST epub_order without a credential');
+    await anonymous.text();
+
+    const dates = async () => {
+      const response = await admin(reader.base, `/api/read/v1/novels/${NOVEL.id}`);
+      await expectStatus(response, 200, 'browser read API novel dates');
+      const body = await response.json();
+      const novel = body.data ?? body;
+      return { published: novel.general_lastup, updated: Date.parse(novel.last_update) };
+    };
+    const before = await dates();
+    const view = await admin(reader.base, `/api/novels/${NOVEL.id}/epub_order`);
+    await expectStatus(view, 200, 'GET epub_order via the reader');
+    const first = await view.json();
+    assert.equal(first.custom, false, 'a fresh novel must report the source order');
+    assert.deepEqual(first.episodes.map((episode) => episode.position), [1, 2]);
+
+    const posted = await admin(reader.base, `/api/novels/${NOVEL.id}/epub_order`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: first.revision, order: [2, 1] }),
+    });
+    await expectStatus(posted, 200, 'POST epub_order forwarded to the writer');
+    const updated = await posted.json();
+    assert.equal(updated.custom, true);
+    const changed = await dates();
+    assert.equal(changed.published, before.published);
+    assert(changed.updated > before.updated);
+    assert.deepEqual(updated.episodes.map((episode) => episode.position), [2, 1]);
+
+    // Read-after-write は service binding 越しにも成立する: reader の
+    // 次の GET と EPUB 本文が writer が確定した並びを返す。
+    const reread = await admin(reader.base, `/api/novels/${NOVEL.id}/epub_order`);
+    await expectStatus(reread, 200, 'GET epub_order after the forwarded write');
+    assert.deepEqual(
+      (await reread.json()).episodes.map((episode) => episode.position),
+      [2, 1],
+      'the reader must observe the writer-applied order',
+    );
+
+    const epub = await admin(reader.base, `/api/read/v1/novels/${NOVEL.id}/epub`);
+    const bytes = await assertEpubBody(epub, NOVEL.sections.map((section) => section.marker));
+    const orderedText = epubText(bytes);
+    assert(
+      orderedText.indexOf(NOVEL.sections[1].marker) < orderedText.indexOf(NOVEL.sections[0].marker),
+      'the reader EPUB body must follow the stored order',
+    );
+
+    const reset = await admin(reader.base, `/api/novels/${NOVEL.id}/epub_order`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: updated.revision, reset: true }),
+    });
+    await expectStatus(reset, 200, 'POST epub_order reset via the reader');
+    assert.equal((await reset.json()).custom, false, 'reset must restore the source order');
+    const restored = await dates();
+    assert.equal(restored.published, before.published);
+    assert(restored.updated > changed.updated);
+  });
+
   // --- 8. reader は source を書き換えない --------------------------------
   await check('reader performs no D1 write and no S3 source write', async () => {
     const before = await snapshot();

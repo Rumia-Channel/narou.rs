@@ -359,6 +359,21 @@ impl ConvertService {
         self.convert_inner(access, record, false, None).await
     }
 
+    /// Reorder a metadata snapshot, never the stored TOC or cached plain text.
+    pub async fn convert_ordered_epub(
+        &self, access: &mut NovelAccess, record: &NovelRecord, order: &super::epub_order::SavedOrder,
+    ) -> Result<ConvertedNovel> {
+        let keys = NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory)?;
+        let persistence = PersistenceService::new(self.objects.clone());
+        let lease = access.ensure_read().await?;
+        let mut toc = persistence.load_toc(lease, &keys).await?
+            .ok_or_else(|| NarouError::NotFound(keys.toc().to_string()))?;
+        let sections = persistence.stream_reordered_snapshot(lease.clone(), keys, &mut toc, |subtitles| {
+            order.apply(record.id, subtitles, |_, _| {});
+        });
+        self.convert_source(access, record, toc, sections, false).await
+    }
+
     /// Convert an owned, ordered source (including virtual-book members).
     /// The source must report generation/hash changes as errors before EOF.
     pub async fn convert_source(

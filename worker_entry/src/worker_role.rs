@@ -108,7 +108,7 @@ pub(crate) fn owns_request(path: &str, method: Method) -> bool {
     if let Some(rest) = path.strip_prefix("/api/novels/") {
         let (id, tail) = rest.split_once('/').unwrap_or((rest, ""));
         return id.parse::<i64>().is_ok()
-            && (matches!(tail, "" | "download.epub" | "author_comments")
+            && (matches!(tail, "" | "download.epub" | "author_comments" | "epub_order")
                 || tail.starts_with("illustrations/"));
     }
     if let Some(id) = path.strip_prefix("/api/virtual_novels/")

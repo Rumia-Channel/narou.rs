@@ -60,6 +60,9 @@ jobs:
 
   build-helpers:
     name: Build helper binaries (${{ matrix.name }})
+    environment: &cache-environment
+      name: SharedCompilationCache
+      deployment: false
     needs: validate
     runs-on: ${{ matrix.os }}
     strategy:
@@ -80,6 +83,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-updater-${{ matrix.os }}-${{ matrix.target }}
+      - &shared-cache
+        uses: ./.github/actions/setup-sccache
+        with:
+          url: ${{ secrets.WEBDAV_URL }}
+          username: ${{ secrets.WEBDAV_USERNAME }}
+          password: ${{ secrets.WEBDAV_PASSWORD }}
+          key-prefix: ${{ secrets.SCCACHE_WEBDAV_KEY_PREFIX }}
 
       - name: Add Rust target
         shell: pwsh
@@ -136,6 +146,9 @@ jobs:
           name: unsigned-mcp-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/narou_rs_mcp.exe
           if-no-files-found: error
+      - &cache-stats
+        if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
+        uses: ./.github/actions/sccache-stats
 
   sign-helpers:
     name: Sign Windows helper binaries
@@ -223,6 +236,7 @@ jobs:
           if-no-files-found: error
 
   build:
+    environment: *cache-environment
     needs:
       - validate
       - sign-helpers
@@ -383,6 +397,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.variant }}
+      - *shared-cache
 
       - name: Add Rust targets
         shell: pwsh
@@ -404,7 +419,10 @@ jobs:
       - name: Install cross
         if: runner.os == 'Linux' && matrix.builder == 'cross'
         shell: bash
-        run: cargo install cross --locked
+        run: |
+          cargo install cross --locked
+          # The host wrapper is not installed in the cross build container.
+          echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
 
       - name: Build backup binary
         if: matrix.platform != 'win'
@@ -555,6 +573,7 @@ jobs:
           name: ${{ steps.package.outputs.archive_name }}
           path: ${{ steps.package.outputs.archive_path }}
           if-no-files-found: error
+      - *cache-stats
 
   sign-windows:
     name: Sign Windows binaries

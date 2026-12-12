@@ -1,6 +1,6 @@
 # narou.rs コマンド互換性ドキュメント
 
-narou.rb 全24コマンドのオプション・挙動と、Rust 側の実装状況・要件を整理する。Rust 拡張の `db` (SQLite 管理 DB 保守)・`illust` (挿絵メンテナンス)・`login` (ログイン情報管理)・`author` (作者追跡)・`hidden` (非表示設定)・`virtual` (バーチャル小説)・`export`/`import` (小説データ転送) を含む 32 コマンドを網羅する。
+narou.rb 全24コマンドのオプション・挙動と、Rust 側の実装状況・要件を整理する。Rust 拡張の `db` (SQLite 管理 DB 保守)・`illust` (挿絵メンテナンス)・`login` (ログイン情報管理)・`author` (作者追跡)・`hidden` (非表示設定)・`virtual` (バーチャル小説)・`epub-order` (EPUB 話順)・`export`/`import` (小説データ転送) を含む 33 コマンドを網羅する。
 
 ---
 
@@ -119,6 +119,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | `inspect` | ✅ | ✅ 完了 | `調査ログ.txt` 表示、変換時ログ生成、`convert.inspect`、summary/full display、括弧/kana/前後書き系、挿絵保存成功/失敗、textfile の `enable_enchant_midashi` 推奨 INFO まで実装 |
 | `csv` | ✅ | ✅ 完了 | CSV export/import、`-o` / `-i`、`url` ヘッダー必須、download 経由 import を実装 |
 | `trace` | ✅ | ✅ 完了 | `trace_dump.txt` を表示。panic 時に保存されたバックトレースを読む |
+| `epub-order` | — (Rust 拡張) | ✅ 完了 | EPUB の話順を表示・保存・解除する |
 
 ---
 
@@ -517,6 +518,14 @@ Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検
 Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) を優先し、その資格情報が secret に入っていれば narou の Bearer トークンは求めない。Access を設定していない Worker では Bearer トークンを要求する。
 
 ---
+
+### `epub-order` — EPUB の話順（Rust 拡張）
+
+話順が実際に変わると、掲載順に戻した場合も含め、対象作品の更新日 (`last_update`) だけを保存日時に更新する。最新話掲載日 (`general_lastup`) は変更しない。バーチャル小説は親作品だけを更新する。同じ並びの再保存では日時を変更しない。
+
+`narou epub-order 12` で現在の並びと元の目次番号を確認し、`narou epub-order 12 3,1,2` のように元の番号を全話分、重複なく指定する。バーチャル小説も `narou epub-order vs_7 1,3,2,4` のようにメンバーをまたいで指定できる。
+
+変更は次回の EPUB 生成から反映する。既存のファイルは `narou convert 12` などで再生成する。元の目次や更新順は変更しない。新着は末尾に加わる。`narou epub-order 12 --reset` で現在の目次順（バーチャル小説は現在のメンバー順）に戻す。
 
 ### 4. `convert` — 🟡 部分
 

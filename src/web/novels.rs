@@ -466,6 +466,33 @@ pub async fn download_ebook(
         .map(|d| d.ebook_file_ext())
         .unwrap_or(".epub");
 
+    // A novel whose EPUB order was ever saved (custom or reset) may hold a
+    // stored ebook built under a different arrangement; nothing on the stored
+    // file says which order produced it. lite rebuilds on demand like virtual
+    // books do. Non-EPUB device outputs and non-lite builds cannot rebuild,
+    // so they keep serving the last produced file.
+    #[cfg(feature = "lite")]
+    let saved_order_exists = {
+        let prefix = crate::platform::ObjectPrefix::from(keys.prefix().clone());
+        let mut lease = reads
+            .lease_for(&prefix)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
+        crate::application::epub_order::load(&mut lease, &keys)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?
+            .is_some()
+    };
+
+    #[cfg(feature = "lite")]
+    if saved_order_exists && ext == ".epub" {
+        let context = crate::application::messages::MessageContext::new(
+            state.push_server.clone(), crate::compat::load_local_setting_bool("webui.debug-mode"),
+        );
+        let (bytes, filename) = context.scope(generate_epub_on_demand(&mut reads, id, &record, &novel_dir)).await?;
+        return serve_epub_bytes(bytes, &filename);
+    }
+
     let candidates = crate::mail::ebook_file_candidates(&mut reads, &record, ext)
         .await
         .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
@@ -477,16 +504,35 @@ pub async fn download_ebook(
             .map(|(name, _)| novel_dir.join(name))
     };
 
-    let existing = match find_existing(&candidates) {
-        Some(path) => Some(path),
-        None if ext != ".epub" => {
+    // A stored EPUB is never served once an order was saved under lite, so
+    // the fallback listing is skipped there too.
+    #[cfg(feature = "lite")]
+    let want_epub_fallback = !saved_order_exists;
+    #[cfg(not(feature = "lite"))]
+    let want_epub_fallback = true;
+
+    let same_ext = find_existing(&candidates);
+    let epub_fallback = match &same_ext {
+        Some(_) => None,
+        None if ext != ".epub" && want_epub_fallback => {
             let epubs = crate::mail::ebook_file_candidates(&mut reads, &record, ".epub")
                 .await
                 .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
             find_existing(&epubs)
         }
-        None => None,
+        _ => None,
     };
+
+    // With a saved order, a non-EPUB device output (mobi/zip/txt) is the only
+    // file we cannot rebuild, so it still serves; a stored EPUB never does.
+    #[cfg(feature = "lite")]
+    let existing = if saved_order_exists {
+        same_ext.filter(|_| ext != ".epub")
+    } else {
+        same_ext.or(epub_fallback)
+    };
+    #[cfg(not(feature = "lite"))]
+    let existing = same_ext.or(epub_fallback);
 
     #[cfg(feature = "lite")]
     let file_path = match existing {
@@ -646,6 +692,31 @@ pub(crate) async fn serve_epub(
         let generated = generate_virtual_epub(scope, record.clone()).await?;
         return Ok(as_epub_response(serve_epub_file(scope, &keys, &generated).await?));
     }
+    // A novel whose EPUB order was ever saved may hold a stored EPUB built
+    // under a different arrangement; nothing on the file says which order
+    // produced it. lite rebuilds on demand like virtual books do; a non-lite
+    // build has nothing else to serve, so it keeps the last produced file.
+    #[cfg(feature = "lite")]
+    {
+        let prefix = crate::platform::ObjectPrefix::from(keys.prefix().clone());
+        let mut lease = scope
+            .lease_for(&prefix)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
+        let ordered = crate::application::epub_order::load(&mut lease, &keys)
+            .await
+            .map_err(|error| map_application_error(ApplicationError::platform(error)))?
+            .is_some();
+        if ordered {
+            let context = crate::application::messages::MessageContext::new(
+                state.push_server.clone(),
+                crate::compat::load_local_setting_bool("webui.debug-mode"),
+            );
+            let (bytes, filename) =
+                context.scope(generate_epub_on_demand(scope, id, record, novel_dir)).await?;
+            return Ok(as_epub_response(serve_epub_bytes(bytes, &filename)?));
+        }
+    }
     let candidates = crate::mail::ebook_file_candidates(scope, record, ".epub")
         .await
         .map_err(|error| map_application_error(ApplicationError::platform(error)))?;
@@ -704,17 +775,23 @@ async fn generate_epub_on_demand(
                 id, &record.title, &record.author, directory,
             )?;
             let toc: crate::downloader::TocFile = serde_yaml::from_slice(&std::fs::read(directory.join("toc.yaml"))?)?;
-            let toc = crate::downloader::TocObject {
+            let mut toc = crate::downloader::TocObject {
                 title: toc.title, author: toc.author, toc_url: toc.toc_url, story: toc.story,
                 subtitles: toc.subtitles, novel_type: toc.novel_type,
             };
+            // A novel whose EPUB order was ever saved (custom or reset) may
+            // hold stored text built under a different arrangement, and the
+            // stored text never carries a custom order at all — it stays in
+            // source order. Either way it cannot produce this EPUB, so the
+            // text is re-rendered from sections whenever a sidecar exists.
+            let saved_order = crate::application::epub_order::from_snapshot(directory)?;
             let filename = crate::converter::output::epub_output_filename(
                 &settings, &toc, Some(&record), &crate::converter::output::local_output_naming_env(),
             );
             let text_path = crate::converter::output::create_output_text_path(&settings, id, directory, &toc, Some(&record));
             let relative = text_path.strip_prefix(directory).map_err(|_| NarouError::Conversion("ebook text escaped its private workspace".into()))?;
             let mut cached = None;
-            if crate::converter::keep_converted_text_file() {
+            if saved_order.is_none() && crate::converter::keep_converted_text_file() {
                 let relative = relative.to_str().ok_or_else(|| NarouError::Conversion("ebook filename is not UTF-8".into()))?.replace('\\', "/");
                 crate::native::materialization::block_on(crate::native::materialization::copy_asset(&objects, &mut lease, &keys.prefix().join(&relative)?, &text_path, None))?;
                 if !text_path.is_file() && matches!(stores.primary.as_ref(), crate::native::object_store::NativeStore::Sqlite(_)) {
@@ -729,7 +806,10 @@ async fn generate_epub_on_demand(
                 let bytes = match cached.filter(|bytes| !bytes.is_empty()) {
                     Some(bytes) => bytes,
                     None => {
-                        let sections = crate::converter::load_sections_from_dir(directory, &toc.subtitles)?;
+                        let mut sections = crate::converter::load_sections_from_dir(directory, &toc.subtitles)?;
+                        if let Some(order) = saved_order.as_ref().filter(|order| order.is_custom()) {
+                            crate::converter::order_sections_for_epub(order, id, &mut toc, &mut sections);
+                        }
                         let capabilities = crate::native::converter::private_capabilities(directory)?;
                         let mut converter = match crate::converter::user_converter::UserConverter::load_with_title(directory, &settings.title_for_output(&record.title)) {
                             Some(user) => crate::converter::NovelConverter::with_user_converter_and_capabilities(settings.clone(), user, capabilities),

@@ -396,6 +396,17 @@ pub enum NovelMutation {
 /// implementation detail; the D1 backend must paginate/filter at the SQL
 /// level and never `SELECT` the whole table.
 pub trait NovelRepository: PlatformService {
+    /// Mark the book as changed without changing the source publication date.
+    fn touch_book_guarded<'a>(
+        &'a self, fence: &'a super::WriteFence, record: &'a NovelRecord, at: chrono::DateTime<chrono::Utc>,
+    ) -> PlatformFuture<'a, crate::error::Result<()>> {
+        Box::pin(async move {
+            let mut current = self.get_current(NovelId(record.id)).await?
+                .ok_or_else(|| crate::error::NarouError::NotFound(record.id.to_string()))?;
+            current.last_update = at;
+            self.apply_batch_guarded(fence, vec![NovelMutation::Upsert(current)]).await
+        })
+    }
     fn resume_id(&self,id:NovelId,generation:i64)->PlatformFuture<'_,crate::error::Result<NovelIdReservation>>{let _=(id,generation);Box::pin(async{Err(crate::error::NarouError::Platform("exact numeric reservation resume unsupported".into()))})}
     fn allocate_id_for_job<'a>(&'a self,owner:&'a std::sync::Arc<super::JobExecutionOwner>)->PlatformFuture<'a,crate::error::Result<NovelIdReservation>>{let _=owner;Box::pin(async{Err(crate::error::NarouError::Platform("job-owned numeric allocation unsupported".into()))})}
     fn resume_id_for_job<'a>(&'a self,owner:&'a std::sync::Arc<super::JobExecutionOwner>,id:NovelId,generation:i64)->PlatformFuture<'a,crate::error::Result<NovelIdReservation>>{let _=(owner,id,generation);Box::pin(async{Err(crate::error::NarouError::Platform("job-owned numeric resume unsupported".into()))})}

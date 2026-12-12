@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod authors;
+pub mod epub_order;
 pub mod external;
 pub mod read_api;
 pub mod sites;
@@ -730,6 +731,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/notepad/save", post(misc::notepad_save))
         .route("/api/novels/{id}", get(novels::get_novel))
         .route("/api/novels/{id}", delete(novels::remove_novel))
+        .route(
+            "/api/novels/{id}/epub_order",
+            get(epub_order::get_epub_order).post(epub_order::post_epub_order),
+        )
         .route("/api/novels/{id}/freeze", post(novels::freeze_novel))
         .route("/api/novels/{id}/unfreeze", post(novels::unfreeze_novel))
         .route("/api/novels/{id}/tag", post(tags::add_tag))

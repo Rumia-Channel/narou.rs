@@ -642,7 +642,11 @@ pub fn convert_virtual(
         let mut parent_lease = scope.lease_for(&crate::platform::ObjectPrefix::from(keys.prefix().clone())).await?;
         if parent_lease.epoch() != write.epoch() { return Err(NarouError::Platform("novel_busy: virtual origin changed".into())); }
         parent_lease.validate().await?;
-        let mut book = crate::application::virtual_book::load(scope.clone(), record, members, &repository, &persistence).await?;
+        let order = match device {
+            None | Some(Device::Text) => None,
+            _ => crate::application::epub_order::load(&mut parent_lease, &keys).await?,
+        };
+        let mut book = crate::application::virtual_book::load(scope.clone(), record, members, &repository, &persistence, order.as_ref()).await?;
         while let Some(section) = book.sections.next().await {
             let section = section?;
             let filename = format!("{} {}.yaml", section.index, section.file_subtitle);

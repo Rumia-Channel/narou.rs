@@ -488,6 +488,34 @@ pub(crate) fn push_tag_statements(db: &DbHandle, id: i64, tags: &[String], state
 }
 
 impl NovelRepository for D1NovelRepository {
+    fn touch_book_guarded<'a>(
+        &'a self, fence: &'a narou_rs::platform::WriteFence, record: &'a NovelRecord, at: chrono::DateTime<chrono::Utc>,
+    ) -> PlatformFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let primary = self.primary();
+            let storage = crate::d1_object_store::D1ObjectStore::new(primary.db.clone());
+            let token = crate::content_store::nonce()?;
+            let statements = vec![
+                storage.open_guard(fence, &token)?,
+                primary.prepare(
+                    "UPDATE novels SET last_update=?1
+                     WHERE id=?2 AND sitename=?3 AND file_title=?4 AND use_subdirectory=?5
+                     AND NOT EXISTS(SELECT 1 FROM novel_gate_bindings WHERE novel_id=?2 AND prefix<>?6)",
+                    vec![
+                        BindValue::Text(novel_codec::format_time(Some(at)).unwrap()),
+                        BindValue::Int(record.id), BindValue::Text(record.sitename.clone()),
+                        BindValue::Text(record.file_title.clone()), BindValue::Int(i64::from(record.use_subdirectory)),
+                        BindValue::Text(fence.prefix.as_ref().trim_end_matches('/').into()),
+                    ],
+                )?,
+                primary.prepare("SELECT CASE WHEN changes()=1 THEN 1 ELSE abs(-9223372036854775808) END", vec![])?,
+                storage.finish_publication_guard(&token)?,
+            ];
+            let results = primary.db.batch(statements).await.map_err(worker_error)?;
+            ensure_batch_success(&results)
+        })
+    }
+
     fn allocate_id_for_job<'a>(&'a self,owner:&'a Arc<narou_rs::platform::JobExecutionOwner>)->PlatformFuture<'a,Result<narou_rs::platform::NovelIdReservation>>{Box::pin(self.allocate_job_creation(owner))}
     fn resume_id_for_job<'a>(&'a self,owner:&'a Arc<narou_rs::platform::JobExecutionOwner>,id:NovelId,generation:i64)->PlatformFuture<'a,Result<narou_rs::platform::NovelIdReservation>>{Box::pin(self.resume_job_creation(owner,id,generation))}
     fn reserve_create<'a>(&'a self,fence:&'a narou_rs::platform::WriteFence,reservation:&'a narou_rs::platform::NovelIdReservation,toc_url:&'a str)->PlatformFuture<'a,Result<()>>{Box::pin(self.reserve_creation(fence,reservation,toc_url))}

@@ -713,12 +713,13 @@ pub(crate) async fn load_book(
     record: &NovelRecord,
     repository: &dyn NovelRepository,
     persistence: &narou_rs::downloader::persistence::PersistenceService,
+    order: Option<&narou_rs::application::epub_order::SavedOrder>,
 ) -> Result<narou_rs::application::virtual_book::VirtualBook> {
     let members = read(db).await?;
     let ids = members.get(record.id).ok_or_else(|| {
         NarouError::NotFound(format!("バーチャル小説 {} がありません", record.id))
     })?;
-    narou_rs::application::virtual_book::load(scope, record, ids, repository, persistence).await
+    narou_rs::application::virtual_book::load(scope, record, ids, repository, persistence, order).await
 }
 
 #[derive(Deserialize)]

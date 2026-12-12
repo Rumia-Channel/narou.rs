@@ -31,6 +31,7 @@ mod d1_cookie_store;
 mod d1_object_store;
 mod d1_repository;
 mod executor;
+mod epub_order;
 mod epub_stream;
 mod external_jobs;
 pub mod http;
@@ -508,7 +509,7 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
     // 未対応のサブパスは 404。
     let known = matches!(
         tail,
-        "download.epub" | "author_comments" | "freeze" | "unfreeze" | "tag" | "tags"
+        "download.epub" | "author_comments" | "epub_order" | "freeze" | "unfreeze" | "tag" | "tags"
     ) || tail == "tags/remove"
         || tail.starts_with("illustrations/");
     if !known {
@@ -525,6 +526,17 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
     if let Some(name) = tail.strip_prefix("illustrations/") {
         return match method {
             Method::Get | Method::Head => api_novel_illustration(req, env, id, name).await,
+            _ => Response::error("Method Not Allowed", 405),
+        };
+    }
+    // EPUB の話順は GET (ビュー) / POST (更新) を持つ。サービス選択は
+    // メソッドごとに変わる (GET=読み取り面, POST=更新面) ので、ハンドラ側に
+    // 委ねる。
+    if tail == "epub_order" {
+        return match method {
+            Method::Get | Method::Head | Method::Post => {
+                epub_order::handle(req, env, id).await
+            }
             _ => Response::error("Method Not Allowed", 405),
         };
     }

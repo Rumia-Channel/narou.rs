@@ -26,6 +26,7 @@ pub mod authors;
 pub mod attribute_tags;
 pub mod debug;
 pub mod download_targets;
+pub mod epub_order;
 pub mod events;
 pub mod target_lookup;
 pub mod convert;
