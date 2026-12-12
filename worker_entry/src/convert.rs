@@ -238,7 +238,7 @@ async fn convert(
     let converted = if record.ncode.as_deref().is_some_and(narou_rs::virtual_novel::is_virtual_ncode) {
         let persistence = narou_rs::downloader::persistence::PersistenceService::new(runtime.write_objects());
         let scope = NovelReadScope::new(&runtime.write_objects(), "virtual-convert");
-        let book = crate::virtual_novels::load_book(scope, runtime.write_db(), record, runtime.novels.as_ref(), &persistence).await?;
+        let book = crate::virtual_novels::load_book(scope, runtime.write_db(), record, runtime.novels.as_ref(), &persistence, None).await?;
         service.convert_source(access, record, book.toc, book.sections, keep_text).await?
     } else if keep_text {
         service.convert_and_store(access, record).await?

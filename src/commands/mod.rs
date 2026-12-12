@@ -16,6 +16,7 @@ pub mod csv;
 pub mod db;
 pub mod diff;
 pub mod download;
+pub mod epub_order;
 pub mod folder;
 pub mod help;
 pub mod hidden;

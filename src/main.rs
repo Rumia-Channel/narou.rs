@@ -387,6 +387,17 @@ async fn run_command(
                 1
             }
         },
+        Commands::EpubOrder {
+            target,
+            order,
+            reset,
+        } => match commands::epub_order::cmd_epub_order(&target, order.as_deref(), reset).await {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{}", e);
+                1
+            }
+        },
         Commands::Download {
             targets,
             force,
@@ -482,7 +493,7 @@ fn run_sync_command(command: Commands, trace_args: Vec<String>, backtrace: bool)
                 0
             }
         }
-        Commands::Download { .. } | Commands::Update { .. } | Commands::Csv { .. } | Commands::Author { .. } | Commands::Hidden { .. } | Commands::Virtual { .. } | Commands::Illust { .. } => {
+        Commands::Download { .. } | Commands::Update { .. } | Commands::Csv { .. } | Commands::Author { .. } | Commands::Hidden { .. } | Commands::Virtual { .. } | Commands::Illust { .. } | Commands::EpubOrder { .. } => {
             unreachable!()
         }
         Commands::Mail { targets, force } => {

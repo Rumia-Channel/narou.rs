@@ -1029,6 +1029,18 @@ pub enum Commands {
         sub: Option<IllustSubcommand>,
         targets: Vec<String>,
     },
+    /// Save, show, or clear a custom EPUB episode order (source order is kept).
+    #[command(after_help = "Examples:\n  narou epub-order 1\n  narou epub-order 1 3,1,2\n  narou epub-order 1 --reset\n  narou epub-order vs_1 4,1,2,3")]
+    EpubOrder {
+        /// Novel (ID / N-code / URL / title / alias, or a virtual novel like vs_1).
+        target: String,
+        /// New order as comma-separated 1-based source positions (e.g. `3,1,2`).
+        /// Omit with --reset to restore the source order; omit both to display.
+        order: Option<String>,
+        /// Drop the custom order and go back to the source order.
+        #[arg(long = "reset", conflicts_with = "order")]
+        reset: bool,
+    },
 }
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

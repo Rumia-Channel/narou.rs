@@ -135,6 +135,7 @@
                 <li><a href="#" id="action-option-virtual-attribute"><span class="material-symbols-outlined icon-leading" aria-hidden="true">sell</span>バーチャル小説の属性を変更...</a></li>
                 <li><a href="#" id="action-option-virtual-append"><span class="material-symbols-outlined icon-leading" aria-hidden="true">playlist_add</span>選択した作品をバーチャル小説に追加...</a></li>
                 <li><a href="#" id="action-option-virtual-order"><span class="material-symbols-outlined icon-leading" aria-hidden="true">reorder</span>バーチャル小説の順序を変更...</a></li>
+                <li><a href="#" id="action-option-epub-order"><span class="material-symbols-outlined icon-leading" aria-hidden="true">format_list_numbered</span>選択した作品のEPUB話順を変更...</a></li>
                 <li><a href="#" id="action-option-virtual-convert"><span class="material-symbols-outlined icon-leading" aria-hidden="true">menu_book</span>バーチャル小説を変換...</a></li>
                 <li><a href="#" id="action-option-virtual-remove"><span class="material-symbols-outlined icon-leading" aria-hidden="true">delete</span>バーチャル小説を削除...</a></li>
                 <li hidden><input type="file" id="transfer-import-file" accept=".zip,application/zip" aria-label="取り込む小説 ZIP" hidden></li>
@@ -791,6 +792,29 @@
           <div class="modal-footer">
             <button class="btn btn-default" id="virtual-order-cancel" type="button">キャンセル</button>
             <button class="btn btn-primary" id="virtual-order-save" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- EPUB Episode Order Modal -->
+    <div class="modal-overlay hide" id="epub-order-modal">
+      <div class="modal-dialog modal-dialog-lg">
+        <div class="modal-content">
+          <div class="modal-header">
+            <button class="modal-close" id="epub-order-close" type="button">&times;</button>
+            <h4 class="modal-title" data-i18n="epubOrderTitle">EPUB話順の編集</h4>
+          </div>
+          <div class="modal-body">
+            <p class="hidden-help" id="epub-order-summary"></p>
+            <p class="hidden-help" data-i18n="epubOrderHelp">ドラッグ・↑ / ↓・移動先の番号で並べ替えます。# は元の掲載順番号です。</p>
+            <div id="epub-order-list" class="epub-order-list"></div>
+            <p id="epub-order-error" class="epub-order-error hide" role="alert"></p>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-danger" id="epub-order-reset" type="button" data-i18n="epubOrderReset">掲載順に戻す</button>
+            <button class="btn btn-default" id="epub-order-cancel" type="button" data-i18n="cancel">キャンセル</button>
+            <button class="btn btn-primary" id="epub-order-save" type="button" data-i18n="saveButton">保存</button>
           </div>
         </div>
       </div>

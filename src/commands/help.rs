@@ -122,6 +122,10 @@ const COMMANDS: &[CmdInfo] = &[
         name: "api",
         oneline: "外部公開 API の Bearer トークン管理 (create/list/delete/info)",
     },
+    CmdInfo {
+        name: "epub-order",
+        oneline: "EPUB 出力時の話順を保存・表示・解除します",
+    },
 ];
 
 const HEADER: &str = "Narou.rb ― 小説家になろうダウンローダ＆縦書き用整形スクリプト";
@@ -1012,6 +1016,26 @@ const API_HELP: CmdHelp = CmdHelp {
     options: &[],
 };
 
+const EPUB_ORDER_HELP: CmdHelp = CmdHelp {
+    banner: "<target> [<order>] [--reset]",
+    description: "\
+  ・EPUB に変換するときの話の並びだけを変更します。保存済みの目次 (取得順) は変わりません。
+  ・<target> は小説のID、Nコード、URL、タイトル、別名、またはバーチャル小説 (vs_<ID>) です。
+  ・<order> は元の位置 (1 始まり) をカンマ区切りで全件列挙します。
+    新しく取得された話はカスタム順の末尾へ自動で追加されます。
+  ・<order> と --reset の両方を省略すると現在の並びを表示します。
+  ・バーチャル小説では全メンバーの話をまとめて 1 つの並びとして扱います。
+
+  Examples:
+    narou epub-order 1             # 現在の並びを表示
+    narou epub-order 1 3,1,2       # 元の3話→1話→2話の順に並べ替え
+    narou epub-order 1 --reset     # カスタム順を捨てて取得順に戻す
+    narou epub-order vs_1 4,1,2,3  # バーチャル小説を並べ替え",
+    options: &[
+        opt(None, "--reset", None, "カスタム順を捨てて取得順に戻す"),
+    ],
+};
+
 const LOG_HELP: CmdHelp = CmdHelp {
     banner: "[options] [<path>]",
     description: "\
@@ -1157,6 +1181,10 @@ const ALL_COMMAND_HELP: &[CommandHelpEntry] = &[
     CommandHelpEntry {
         name: "api",
         help: &API_HELP,
+    },
+    CommandHelpEntry {
+        name: "epub-order",
+        help: &EPUB_ORDER_HELP,
     },
     CommandHelpEntry {
         name: "log",

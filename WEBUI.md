@@ -101,6 +101,7 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | 5 | `#action-option-virtual-add` | 選択した作品をバーチャル小説にまとめる... | ✅ |
 | 6 | `#action-option-virtual-append` | 選択した作品をバーチャル小説に追加... | ✅ |
 | 7 | `#action-option-virtual-order` | バーチャル小説の順序を変更... | ✅ |
+| 7a | `#action-option-epub-order` | 選択した作品のEPUB話順を変更...（1 作品を選択し、ドラッグ・上下ボタン・移動先番号で並べ替えて保存。メンバーをまたいで移動可。新着は末尾。「掲載順に戻す」で解除。既存の EPUB は再生成が必要） | ✅ |
 | 8 | `#action-option-virtual-convert` | バーチャル小説を変換... | ✅ |
 | 9 | `#action-option-virtual-remove` | バーチャル小説を削除... | ✅ |
 | — | divider | — | ✅ |
