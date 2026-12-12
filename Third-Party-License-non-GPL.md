@@ -102,18 +102,18 @@ the time of this audit.
 | jpeg-encoder | ^0.7.1 | (MIT OR Apache-2.0) AND IJG |
 | lettre | ^0.11 | MIT |
 | libc | ^0.2 | MIT OR Apache-2.0 |
-| mailparse (dev) | ^0.18 | 0BSD |
+| mailparse (dev) | ^0.19 | 0BSD |
 | miniz_oxide | ^0.9 | MIT OR Zlib OR Apache-2.0 |
 | open | ^5 | MIT |
 | parking_lot | ^0.13 | MIT OR Apache-2.0 |
-| pest | ^2.8 | MIT OR Apache-2.0 |
-| pest_derive | ^2.8 | MIT OR Apache-2.0 |
+| pest | ^2.9 | MIT OR Apache-2.0 |
+| pest_derive | ^2.9 | MIT OR Apache-2.0 |
 | png | ^0.18 | MIT OR Apache-2.0 |
 | psl | ^2.1.241 | MIT/Apache-2.0 |
 | regex | ^1 | MIT OR Apache-2.0 |
 | reqwest | ^0.13 | MIT OR Apache-2.0 |
-| rusqlite | ^0.41 | MIT |
-| saphyr-parser | ^0.3.4 | MIT OR Apache-2.0 |
+| rusqlite | ^0.43 | MIT |
+| saphyr-parser | ^0.4 | MIT OR Apache-2.0 |
 | serde | ^1 | MIT OR Apache-2.0 |
 | serde_json | ^1.0.154 | MIT OR Apache-2.0 |
 | serde_json (build) | ^1 | MIT OR Apache-2.0 |
@@ -122,7 +122,7 @@ the time of this audit.
 | sha2 (build) | ^0.11 | MIT OR Apache-2.0 |
 | sha3 (build) | ^0.12 | MIT OR Apache-2.0 |
 | shell-words | ^1.1 | MIT/Apache-2.0 |
-| similar | ^3.1 | Apache-2.0 |
+| similar | ^3.2 | Apache-2.0 |
 | socket2 | ^0.6 | MIT OR Apache-2.0 |
 | subtle | ^2.6 | BSD-3-Clause |
 | tempfile | ^3.27 | MIT OR Apache-2.0 |
@@ -130,14 +130,14 @@ the time of this audit.
 | tokio | ^1 | MIT |
 | tracing | ^0.1 | MIT |
 | tracing-subscriber | ^0.3 | MIT |
-| tray-icon (Windows) | ^0.26 | MIT OR Apache-2.0 |
+| tray-icon (Windows) | ^0.27 | MIT OR Apache-2.0 |
 | tungstenite | ^0.30 | MIT OR Apache-2.0 |
 | ua_generator | ^0.5 | MIT |
 | unicode-normalization | ^0.1 | MIT OR Apache-2.0 |
 | url | ^2 | MIT OR Apache-2.0 |
 | uuid | ^1 | MIT OR Apache-2.0 |
-| windows-sys (Windows) | ^0.61 | MIT OR Apache-2.0 |
-| zip | ^9.1 | MIT |
+| windows-sys (Windows) | ^0.101 | MIT OR Apache-2.0 |
+| zip | ^9.9 | MIT |
 
 
 ## 4. Cargo dependency license overview
@@ -150,9 +150,9 @@ dependency).
 
 | License | Used by |
 | --- | ---: |
-| MIT License | 338 |
+| MIT License | 341 |
 | Unicode License v3 | 20 |
-| Apache License 2.0 | 8 |
+| Apache License 2.0 | 9 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 7 |
 | zlib License | 2 |
 | BSD Zero Clause License | 1 |
@@ -186,7 +186,7 @@ PERFORMANCE OF THIS SOFTWARE.
 ### Apache License 2.0 (`Apache-2.0`)
 
 Used by:
-- ar_archive_writer 0.5.3
+- ar_archive_writer 0.5.5
 
 ```text
                                  Apache License
@@ -1255,6 +1255,7 @@ Apache License
 ### Apache License 2.0 (`Apache-2.0`)
 
 Used by:
+- constant_time_eq 0.6.2
 - ryu 1.0.23
 - sync_wrapper 1.0.2
 
@@ -1338,7 +1339,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.6.15
+- narou_rs 0.7.1
 
 ```text
 BSD 2-Clause License
@@ -1473,7 +1474,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 Used by:
 - alloc-no-stdlib 3.0.0
-- brotli 9.1.1
+- brotli 9.1.3
 
 ```text
 Copyright (c) 2016 Dropbox, Inc.
@@ -1713,7 +1714,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- brotli 9.1.1
+- brotli 9.1.3
 
 ```text
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
@@ -1806,7 +1807,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- form_urlencoded 1.2.2
+- form_urlencoded 1.2.3
 
 ```text
 Copyright (c) 2013-2016 The rust-url developers
@@ -1842,7 +1843,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 - idna 1.1.0
 - percent-encoding 2.3.2
-- url 2.5.8
+- url 2.5.9
 
 ```text
 Copyright (c) 2013-2025 The rust-url developers
@@ -1876,9 +1877,9 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- cc 1.11.0
+- cc 1.12.0
 - cfg-if 1.0.5
-- find-msvc-tools 0.1.15
+- find-msvc-tools 0.1.16
 - js-sys 0.3.107
 - openssl-probe 0.1.6
 - openssl-probe 0.2.2
@@ -1925,7 +1926,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- libz-sys 1.1.31
+- libz-sys 1.1.33
 
 ```text
 Copyright (c) 2014 Alex Crichton
@@ -1989,7 +1990,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- mio 1.2.4
+- mio 1.2.5
 
 ```text
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -2017,7 +2018,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- errno 0.3.14
+- errno 0.3.15
 
 ```text
 Copyright (c) 2014 Chris Wong
@@ -2051,7 +2052,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- mime 0.3.17
+- mime 0.3.18
 
 ```text
 Copyright (c) 2014 Sean McArthur
@@ -2118,9 +2119,9 @@ Used by:
 - bitflags 2.13.2
 - log 0.4.35
 - num-traits 0.2.19
-- regex-automata 0.4.18
-- regex-syntax 0.8.11
-- regex 1.13.1
+- regex-automata 0.4.19
+- regex-syntax 0.8.12
+- regex 1.13.2
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -2154,7 +2155,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- uuid 1.29.2
+- uuid 1.29.3
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -2189,8 +2190,8 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- libsqlite3-sys 0.39.1
-- rusqlite 0.41.1
+- libsqlite3-sys 0.40.0
+- rusqlite 0.43.0
 
 ```text
 Copyright (c) 2014 The rusqlite developers
@@ -2247,7 +2248,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- lettre 0.11.23
+- lettre 0.11.24
 
 ```text
 Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
@@ -2283,7 +2284,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- flate2 1.1.10
+- flate2 1.1.11
 
 ```text
 Copyright (c) 2014-2026 Alex Crichton
@@ -2317,7 +2318,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- hyper 1.12.0
+- hyper 1.13.0
 
 ```text
 Copyright (c) 2014-2026 Sean McArthur
@@ -2697,7 +2698,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - hashbrown 0.14.5
-- hashbrown 0.17.1
+- hashbrown 0.17.2
 
 ```text
 Copyright (c) 2016 Amanieu d'Antras
@@ -3123,7 +3124,7 @@ THE SOFTWARE.
 
 Used by:
 - sha1 0.11.0
-- sha2 0.11.1
+- sha2 0.11.3
 
 ```text
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -3412,7 +3413,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- cookie 0.18.2
+- cookie 0.18.3
 
 ```text
 Copyright (c) 2017 Sergio Benitez
@@ -3476,7 +3477,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- h2 0.4.20
+- h2 0.4.21
 
 ```text
 Copyright (c) 2017 h2 authors
@@ -3717,7 +3718,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- bytes 1.12.1
+- bytes 1.12.2
 
 ```text
 Copyright (c) 2018 Carl Lerche
@@ -3785,7 +3786,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- smallvec 1.16.4
+- smallvec 1.16.6
 
 ```text
 Copyright (c) 2018 The Servo Project Developers
@@ -4016,7 +4017,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - keccak 0.2.2
-- zeroize 1.9.1
+- zeroize 1.9.2
 
 ```text
 Copyright (c) 2018-2026 The RustCrypto Project Developers
@@ -4147,7 +4148,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- bumpalo 3.20.3
+- bumpalo 3.20.4
 
 ```text
 Copyright (c) 2019 Nick Fitzgerald
@@ -4429,6 +4430,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 - chacha20 0.10.2
 - chacha20poly1305 0.11.0
+- zeroize_derive 1.5.0
 
 ```text
 Copyright (c) 2019-2026 The RustCrypto Project Developers
@@ -4559,7 +4561,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- litrs 1.0.1
+- litrs 1.1.0
 
 ```text
 Copyright (c) 2020 Project Developers
@@ -4661,7 +4663,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- const-oid 0.10.2
+- const-oid 0.10.3
 - cpufeatures 0.3.1
 
 ```text
@@ -4865,7 +4867,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- inout 0.2.5
+- inout 0.2.6
 
 ```text
 Copyright (c) 2022-2025 The RustCrypto Project Developers
@@ -4935,7 +4937,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- rustls-pki-types 1.15.1
+- rustls-pki-types 1.16.0
 
 ```text
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
@@ -5196,10 +5198,10 @@ Used by:
 - anstyle-query 1.1.5
 - anstyle-wincon 3.0.11
 - anstyle 1.0.14
-- clap 4.6.7
-- clap_builder 4.6.7
-- clap_derive 4.6.7
-- clap_lex 1.1.1
+- clap 4.6.10
+- clap_builder 4.6.10
+- clap_derive 4.6.9
+- clap_lex 1.1.2
 - colorchoice 1.0.5
 - is_terminal_polyfill 1.70.2
 - once_cell_polyfill 1.70.2
@@ -5372,7 +5374,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- ipnet 2.12.2
+- ipnet 2.12.3
 
 ```text
 Copyright 2017 Juniper Networks, Inc.
@@ -5388,7 +5390,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- rand 0.10.3
+- rand 0.10.4
 - rand 0.9.5
 - rand_chacha 0.9.0
 - rand_core 0.9.5
@@ -5442,7 +5444,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- zerocopy 0.8.63
+- zerocopy 0.8.66
 
 ```text
 Copyright 2023 The Fuchsia Authors
@@ -5471,6 +5473,34 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
+
+```
+
+### MIT License (`MIT`)
+
+Used by:
+- email_address 0.2.10
+
+```text
+Copyright 2025 Simon Johnston <johnstonskj@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ```
 
@@ -5539,7 +5569,7 @@ OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWA
 ### MIT License (`MIT`)
 
 Used by:
-- psl 2.1.246
+- psl 2.1.268
 - publicsuffix 2.3.0
 
 ```text
@@ -5600,7 +5630,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- crc32fast 1.5.4
+- crc32fast 1.5.6
 
 ```text
 MIT License
@@ -5678,36 +5708,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- email_address 0.2.9
-
-```text
-MIT License
-
-Copyright (c) 2019 Simon Johnston
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License (`MIT`)
-
-Used by:
 - tokio-macros 2.7.2
 
 ```text
@@ -5774,7 +5774,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- owo-colors 4.4.0
+- owo-colors 4.4.2
 
 ```text
 MIT License
@@ -5883,12 +5883,12 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- email-encoding 0.4.2
+- email-encoding 0.4.3
 
 ```text
 MIT License
 
-Copyright (c) 2021-2024 Paolo Barbolini <paolo@paolo565.org>
+Copyright (c) 2021-2026 Paolo Barbolini <paolo@paolobarbolini.it>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -5943,8 +5943,8 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- muda 0.21.2
-- tray-icon 0.26.1
+- muda 0.22.0
+- tray-icon 0.27.0
 
 ```text
 MIT License
@@ -6035,11 +6035,11 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- ua_generator 0.5.88
+- ua_generator 0.5.92
 - binrw 0.15.2
 - binrw_derive 0.15.2
 - block2 0.6.2
-- brotli-decompressor 6.2.0
+- brotli-decompressor 6.4.1
 - chrono-tz-build 0.5.0
 - chrono-tz 0.10.4
 - dispatch2 0.3.1
@@ -6051,14 +6051,16 @@ Used by:
 - objc2-foundation 0.3.2
 - objc2 0.6.5
 - parse-zoneinfo 0.4.1
-- saphyr-parser 0.3.4
+- saphyr-parser 0.4.1
 - windows-core 0.62.2
 - windows-implement 0.60.2
 - windows-interface 0.59.3
+- windows-link 0.101.0
 - windows-link 0.2.1
 - windows-registry 0.6.1
 - windows-result 0.4.1
 - windows-strings 0.5.1
+- windows-sys 0.101.0
 - windows-sys 0.61.2
 
 ```text
@@ -6147,7 +6149,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- zune-core 0.5.3
+- zune-core 0.5.4
 - zune-jpeg 0.5.15
 
 ```text
@@ -6311,23 +6313,23 @@ SOFTWARE.
 Used by:
 - adler2 2.0.1
 - atomic-waker 1.1.2
-- ctrlc 3.5.2
+- ctrlc 3.5.3
 - displaydoc 0.2.7
 - fastrand 2.5.0
 - futures-lite 2.6.1
-- itoa 1.0.18
+- itoa 1.0.19
 - lazy_static 1.5.1
 - linux-raw-sys 0.12.1
 - once_cell 1.21.4
 - parking 2.2.1
-- pest 2.9.5
-- pest_derive 2.9.5
-- pest_generator 2.9.5
-- pest_meta 2.9.5
+- pest 2.9.7
+- pest_derive 2.9.7
+- pest_generator 2.9.7
+- pest_meta 2.9.7
 - pest_stack_guard 1.0.1
-- pin-project-internal 1.1.13
-- pin-project-lite 0.2.17
-- pin-project 1.1.13
+- pin-project-internal 1.2.0
+- pin-project-lite 0.2.18
+- pin-project 1.2.0
 - portable-atomic 1.15.0
 - proc-macro2 1.0.107
 - quote 1.0.47
@@ -6340,7 +6342,7 @@ Used by:
 - serde_path_to_error 0.1.20
 - serde_yaml 0.9.34+deprecated
 - syn 2.0.119
-- syn 3.0.9
+- syn 3.0.10
 - thiserror-impl 2.0.21
 - thiserror 2.0.21
 - typed-path 0.13.0
@@ -6444,7 +6446,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- fancy-regex 0.20.0
+- fancy-regex 0.20.2
 
 ```text
 The MIT License
@@ -6475,7 +6477,7 @@ THE SOFTWARE.
 
 Used by:
 - tracing-core 0.1.36
-- zip 9.3.0
+- zip 9.9.0
 
 ```text
 The MIT License (MIT)
@@ -6631,7 +6633,7 @@ Used by:
 - csv-core 0.1.13
 - csv 1.4.0
 - memchr 2.8.3
-- ucd-trie 0.1.7
+- ucd-trie 0.1.8
 
 ```text
 The MIT License (MIT)
@@ -6661,7 +6663,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- nix 0.31.3
+- nix 0.32.0
 
 ```text
 The MIT License (MIT)
@@ -6876,8 +6878,8 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- async-compression 0.4.52
-- compression-codecs 0.4.47
+- async-compression 0.4.54
+- compression-codecs 0.4.49
 - compression-core 0.4.34
 
 ```text
@@ -7280,7 +7282,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 ### zlib License (`Zlib`)
 
 Used by:
-- zlib-rs 0.6.8
+- zlib-rs 0.6.9
 
 ```text
 (C) 2024 Trifecta Tech Foundation 

@@ -813,10 +813,30 @@ fn insert_stored_object(tx: &Connection, object: StoredObject<'_>) -> Result<()>
 }
 
 impl ObjectStore for SqliteObjectStore {
-    fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{af::parse_removal_owner(owner)?;if !prefix.matches(key){return Err(NarouError::Platform("closed deletion outside novel".into()));}run_scoped_blocking(||self.with_publication_transaction(prefix,owner,epoch,|conn|{
-        self.remove_file_copy(key)?;conn.execute("DELETE FROM transfer_object_refs WHERE object_key=?",[key.as_ref()]).map_err(super::sqlite_error)?;conn.execute("DELETE FROM object_chunks WHERE object_key=?",[key.as_ref()]).map_err(super::sqlite_error)?;conn.execute("DELETE FROM objects WHERE object_key=?",[key.as_ref()]).map_err(super::sqlite_error)?;
-        let path=self.mirror.resolve_path(key)?;self.mirror.prune_empty_dirs_in_prefix(prefix,&path)
-    }))})}
+    fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{
+        self.delete_closed_many(prefix,owner,epoch,std::slice::from_ref(key))
+    }
+    fn delete_closed_many<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,keys:&'a [ObjectKey])->PlatformFuture<'a,Result<()>>{Box::pin(async move{
+        if keys.is_empty(){return Ok(());}
+        af::parse_removal_owner(owner)?;
+        if keys.iter().any(|key|!prefix.matches(key)){return Err(NarouError::Platform("closed deletion outside novel".into()));}
+        run_scoped_blocking(||self.with_publication_transaction(prefix,owner,epoch,|conn|{
+            let mut refs=conn.prepare_cached("DELETE FROM transfer_object_refs WHERE object_key=?").map_err(super::sqlite_error)?;
+            let mut chunks=conn.prepare_cached("DELETE FROM object_chunks WHERE object_key=?").map_err(super::sqlite_error)?;
+            let mut objects=conn.prepare_cached("DELETE FROM objects WHERE object_key=?").map_err(super::sqlite_error)?;
+            for key in keys{
+                // Unlink first: a failure must not expose a stale mirror via
+                // fallback after its database row has been committed away.
+                self.remove_file_copy(key)?;
+                refs.execute([key.as_ref()]).map_err(super::sqlite_error)?;
+                chunks.execute([key.as_ref()]).map_err(super::sqlite_error)?;
+                objects.execute([key.as_ref()]).map_err(super::sqlite_error)?;
+                let path=self.mirror.resolve_path(key)?;
+                self.mirror.prune_dirs_for_deletion_prefix(prefix,&path)?;
+            }
+            Ok(())
+        }))
+    })}
     fn update_small_guarded<'a,'data:'a>(&'a self,fence:&'a WriteFence,key:&'a ObjectKey,mutate:&'a mut SmallObjectMutator<'data>)->PlatformFuture<'a,Result<ObjectUpdateResult>>{Box::pin(async move{run_scoped_blocking(||self.mirror.with_transfer_lock(fence.prefix.as_ref().trim_end_matches('/'),||{
         if !fence.prefix.matches(key){return Err(NarouError::Platform("atomic update outside fence".into()));}
         let mut conn=self.conn.lock();let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;require_transfer_epoch(&tx,&fence.prefix,None,fence.epoch,false)?;let limit=crate::native::object_store::MAX_SMALL_OBJECT_BYTES;
@@ -2534,6 +2554,37 @@ mod tests {
             SqliteObjectStore::new(Arc::new(Mutex::new(conn)), mirror),
         )
     }
+    /// Batch removal must delete every stored row and mirror file under one
+    /// closed-owner epoch, prune emptied directories once, stay idempotent
+    /// across a resumed call, and refuse a different owner (issue #65).
+    #[test]
+    fn closed_owner_batch_deletes_rows_mirror_and_directories_idempotently() {
+        let (dir, store) = temp_store();
+        let prefix = ObjectPrefix::new("novels/site/title").unwrap();
+        let keys = NovelObjectKeys::new("site", "title", false).unwrap();
+        let keys_v = vec![keys.toc(), keys.section("1", "body"), keys.illustration("0001.jpg").unwrap()];
+        for key in &keys_v { store.write_blocking(key, b"stored").unwrap(); }
+        let other_key = ObjectKey::try_new("novels/site/other/toc.yaml").unwrap();
+        store.write_blocking(&other_key, b"keep").unwrap();
+        futures::executor::block_on(async {
+            let writer = store.capture_writer(&prefix).await.unwrap();
+            let owner = af::new_removal_owner(crate::platform::NovelId(1), true).unwrap();
+            let epoch = store.retire_writer(&writer, &owner).await.unwrap();
+            store.delete_closed_many(&prefix, &owner, epoch, &keys_v[..2]).await.unwrap();
+            assert!(store.read_small(&keys_v[0]).await.unwrap().is_none());
+            assert!(store.read_small(&keys_v[1]).await.unwrap().is_none());
+            assert!(store.read_small(&keys_v[2]).await.unwrap().is_some(), "unlisted key must survive a partial batch");
+            // Resume semantics: already-missing keys are skipped, remaining go.
+            store.delete_closed_many(&prefix, &owner, epoch, &keys_v).await.unwrap();
+            store.delete_closed_many(&prefix, &owner, epoch, &keys_v).await.unwrap();
+            for key in &keys_v { assert!(store.read_small(key).await.unwrap().is_none()); }
+            assert_eq!(store.read_small(&other_key).await.unwrap().unwrap(), b"keep");
+            assert!(!dir.path().join("site/title").exists(), "emptied novel directory must be pruned");
+            let stale = af::new_removal_owner(crate::platform::NovelId(1), true).unwrap();
+            assert!(store.delete_closed_many(&prefix, &stale, epoch, &keys_v).await.is_err());
+        });
+    }
+
 
     /// ミラー無効なら実ファイルを書かず、要求されたときだけ取り出すこと。
     #[test]

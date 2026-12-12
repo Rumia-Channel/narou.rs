@@ -150,6 +150,12 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
     let running_child_pids = Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let cancelled_job_ids = Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
     let auto_update_scheduler = Arc::new(parking_lot::Mutex::new(None));
+    // 外部 API (`/api/v2/jobs`) が参照するジョブの進捗・完了情報のメモリ捕捉。
+    // キュー worker (子プロセスの stdout 解析) と HTTP 層で共有する。
+    let job_outcomes: web::worker::JobOutcomeCapture =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
+    let job_progress: web::worker::JobProgressCapture =
+        Arc::new(parking_lot::Mutex::new(HashMap::new()));
     let app_state = web::AppState {
         port: address.port,
         // 併設リスナーを切っているときは本体ポートで受ける (`/ws` は本体のルータにもある)。
@@ -170,6 +176,8 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
         cancelled_job_ids: cancelled_job_ids.clone(),
         auto_update_scheduler: auto_update_scheduler.clone(),
         library_backup: Arc::new(web::library_backup::LibraryBackupState::new()),
+        job_outcomes: job_outcomes.clone(),
+        job_progress: job_progress.clone(),
     };
     let app = web::create_router(app_state.clone());
     let local_auth_required = app_state.local_ui_auth_required();
@@ -241,6 +249,8 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
             running_jobs: running_jobs.clone(),
             running_child_pids,
             cancelled_job_ids,
+            job_outcomes,
+            job_progress,
         },
         narou_rs::compat::load_local_setting_bool("concurrency"),
     );
@@ -327,7 +337,7 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
     }
     site_definitions_poll.abort();
     settings_watch.abort();
-    remove_pid_file();
+    narou_rs::web::pid_file::remove_server_pid_file();
 }
 
 fn fill_general_all_no_in_database() -> Result<(), String> {
@@ -471,17 +481,6 @@ fn create_reusable_listener(addr: SocketAddr) -> io::Result<tokio::net::TcpListe
 
 // --- PID file management ---
 
-/// PID ファイルのパス。
-///
-/// サーバと CLI が同じファイルを見る必要があるため、カレントディレクトリ
-/// ではなく「narou ルート」(`.narou` のある最上位ディレクトリ) 基準で決める。
-/// ライブラリ直下以外の場所から起動しても同じファイルを指す。
-fn pid_file_path() -> Option<std::path::PathBuf> {
-    let root = narou_rs::logger::find_narou_root()
-        .or_else(|| std::env::current_dir().ok())?;
-    Some(root.join(".narou").join("server.pid"))
-}
-
 /// PID ファイルに書く内容。
 ///
 /// 形式は `<pid> <control_token> <port> <host>`。
@@ -490,7 +489,7 @@ fn pid_file_path() -> Option<std::path::PathBuf> {
 /// CLI 側は `server-port` 設定に依存せず稼働中のサーバへ到達できる
 /// (`--port` で起動したときの取りこぼしを防ぐ)。
 fn write_pid_file(control_token: &str, port: u16, host: &str) {
-    if let Some(path) = pid_file_path() {
+    if let Some(path) = narou_rs::web::pid_file::server_pid_file_path() {
         let _ = write_private_file(
             &path,
             &format!(
@@ -580,14 +579,8 @@ fn load_or_create_ui_token(root: &std::path::Path) -> std::io::Result<String> {
     }
 }
 
-fn remove_pid_file() {
-    if let Some(path) = pid_file_path() {
-        let _ = std::fs::remove_file(&path);
-    }
-}
-
 fn read_pid_file() -> Option<(u32, Option<String>)> {
-    let path = pid_file_path()?;
+    let path = narou_rs::web::pid_file::server_pid_file_path()?;
     let content = std::fs::read_to_string(&path).ok()?;
     let mut parts = content.split_whitespace();
     let pid = parts.next()?.trim().parse().ok()?;
@@ -599,7 +592,7 @@ fn read_pid_file() -> Option<(u32, Option<String>)> {
 ///
 /// 旧形式 (`<pid> <token>` だけ) なら `None` を返す。
 fn read_pid_file_endpoint() -> Option<(u16, String)> {
-    let path = pid_file_path()?;
+    let path = narou_rs::web::pid_file::server_pid_file_path()?;
     let content = std::fs::read_to_string(&path).ok()?;
     let mut parts = content.split_whitespace();
     let _pid = parts.next()?;

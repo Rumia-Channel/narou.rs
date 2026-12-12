@@ -32,6 +32,7 @@ mod d1_object_store;
 mod d1_repository;
 mod executor;
 mod epub_stream;
+mod external_jobs;
 pub mod http;
 mod isolate_cache;
 mod memory_budget;
@@ -121,8 +122,8 @@ fn request_as_get(req: &Request) -> Result<Request> {
 
 /// EPUB を返す経路かどうか (HEAD をメタデータ応答に分ける)。
 fn is_epub_head_path(path: &str) -> bool {
-    // 外部公開 API: /api/v1/novels/{id}/epub
-    if path.starts_with("/api/v1/") {
+    // 外部公開 API: /api/v{1,2}/novels/{id}/epub
+    if webui::external::api_prefix(path).is_some() {
         let mut segments = webui::external::path_segments(path);
         return matches!(
             (segments.next(), segments.next(), segments.next(), segments.next()),
@@ -177,8 +178,8 @@ async fn route(req: Request, env: Env, path: String) -> Result<Response> {
     if path == "/api/transfer/v2" || path.starts_with("/api/transfer/v2/") {
         return transfer::handle(req, env).await;
     }
-    // 外部公開 API (`/api/v1`)。認証は Cloudflare Access / Bearer トークン。
-    if path == "/api/v1" || path.starts_with("/api/v1/") {
+    // 外部公開 API (`/api/v1`, `/api/v2`)。認証は Cloudflare Access / Bearer。
+    if webui::external::api_prefix(&path).is_some() {
         return webui::external::handle(req, env).await;
     }
     if narou_rs::application::read_api::is_read_path(&path) {
@@ -290,6 +291,7 @@ async fn route(req: Request, env: Env, path: String) -> Result<Response> {
         "/api/update_by_tag" => webui::job_actions::handle(req, env).await,
         "/api/update_general_lastup" => webui::job_actions::handle(req, env).await,
         "/api/login/import" => webui::login_actions::handle(req, env).await,
+        "/api/login/cookie" => webui::login_actions::handle(req, env).await,
         "/api/login/rename" => webui::login_actions::handle(req, env).await,
         "/api/login/order" => webui::login_actions::handle(req, env).await,
         "/api/queue/clear" => webui::queue_actions::handle(req, env).await,
@@ -365,44 +367,39 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
     if let Some(response) = auth_failure(&req, &env).await {
         return response;
     }
-    let services = match composition::build_services(&env).await {
-        Ok(services) => services,
-        Err(_) => return Response::error("Service unavailable", 503),
-    };
     let url = req.url().map_err(|error| Error::RustError(error.to_string()))?;
     let search = query_param(&url, "q");
     let start = query_param(&url, "start").and_then(|value| value.parse().ok()).unwrap_or(0);
     let length = query_param(&url, "limit").and_then(|value| value.parse().ok()).or(Some(100));
-    let attributes_enabled=narou_rs::application::attribute_tags::enabled(&services.settings).await;
-    let mut scope=services.content.read_scope("worker-api-novels");
-    let result=async {
-    let page = services
-        .library
-        .list(&mut scope, &narou_rs::application::LibraryListRequest {
-            search,
-            start,
-            length,
-            sort_column: narou_rs::application::LibrarySortColumn::Id,
-            sort_order: narou_rs::application::LibrarySortOrder::Ascending,
-            hidden: None,
-            include_hidden: true,
-            exclude_ids: Vec::new(),
-            attribute_tags_enabled: attributes_enabled,
-        })
-        .await;
+    webui::metadata::initialize_attributes(&env).await?;
+    let db = webui::metadata::primary_database(&env)?;
+    let settings = webui::metadata::settings_for_writes(&env)?;
+    let attributes_enabled = narou_rs::application::attribute_tags::enabled(&settings).await;
+    let objects: std::sync::Arc<dyn narou_rs::platform::ObjectStore> =
+        std::sync::Arc::new(d1_object_store::D1ObjectStore::new(db.clone()));
+    let sites = bundled_sites::load_site_settings(&objects).await
+        .map_err(|error| Error::RustError(error.to_string()))?;
+    let repository = std::sync::Arc::new(d1_repository::D1NovelRepository::new(db.clone()));
+    let library = narou_rs::application::LibraryService::new(
+        repository.clone(), std::sync::Arc::new(narou_rs::platform::SystemClock),
+        std::sync::Arc::new(d1_repository::D1FreezeStore::new(db)),
+        std::sync::Arc::new(narou_rs::application::site_definitions::SiteSettingsSnapshot::new(sites)),
+    );
+    let page = library.list_metadata_snapshot(&narou_rs::application::LibraryListRequest {
+        search,
+        start,
+        length,
+        sort_column: narou_rs::application::LibrarySortColumn::Id,
+        sort_order: narou_rs::application::LibrarySortOrder::Ascending,
+        hidden: None,
+        include_hidden: true,
+        exclude_ids: Vec::new(),
+        attribute_tags_enabled: attributes_enabled,
+    }, |query| async {
+        repository.raw_list_snapshot(query).await
+            .map_err(narou_rs::application::ApplicationError::platform)
+    }).await;
     let page=match page{Ok(page)=>page,Err(error)=>return webui::application_error_response(&error)};
-    for row in &page.data{
-        let live=match services.content.read_record(&mut scope,narou_rs::platform::NovelId(row.id)).await{
-            Ok(Some(record))=>record,
-            Ok(None)=>return webui::json_error(409,"metadata_changed",Some("novel list changed while admitting its read scope")),
-            Err(error)=>return webui::application_error_response(&error),
-        };
-        let mut tags=live.tags.iter().filter(|tag|!narou_rs::virtual_novel::is_internal_tag(tag)).cloned().collect::<Vec<_>>();
-        if attributes_enabled{if let Some(attribute)=live.attribute_tag(){tags.push(attribute.to_string());}}
-        if row.title!=live.title||row.author!=live.author||row.sitename!=live.sitename||row.novel_type!=live.novel_type||row.end!=live.end||row.last_update!=live.last_update||row.general_lastup!=live.general_lastup||row.last_check_date!=live.last_check_date||row.new_arrivals_date!=live.new_arrivals_date||row.tags!=tags||row.suspend!=live.suspend||row.length!=live.length||row.toc_url!=live.toc_url||row.general_all_no!=live.general_all_no{
-            return webui::json_error(409,"metadata_changed",Some("novel list metadata changed during read admission"));
-        }
-    }
     let data = page
         .data
         .into_iter()
@@ -433,8 +430,6 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
         "records_filtered": page.records_filtered,
         "data": data,
     }))
-    }.await;
-    webui::leased_response(result,scope).await
 }
 
 /// GET /api/novels/count — native `src/web/novels.rs::novels_count`。
@@ -445,11 +440,7 @@ async fn api_novels_count(req: Request, env: Env) -> Result<Response> {
     if let Some(response) = auth_failure(&req, &env).await {
         return response;
     }
-    let services = match composition::build_services(&env).await {
-        Ok(services) => services,
-        Err(_) => return Response::error("Service unavailable", 503),
-    };
-    webui::novels::count(&services).await
+    webui::novels::count(&webui::metadata::primary_novels(&env)?).await
 }
 
 /// GET /api/novels/all_ids — native `src/web/misc.rs::all_novel_ids`。
@@ -460,11 +451,7 @@ async fn api_novels_all_ids(req: Request, env: Env) -> Result<Response> {
     if let Some(response) = auth_failure(&req, &env).await {
         return response;
     }
-    let services = match composition::build_services(&env).await {
-        Ok(services) => services,
-        Err(_) => return Response::error("Service unavailable", 503),
-    };
-    webui::novels::all_ids(&services).await
+    webui::novels::all_ids(&webui::metadata::primary_novels(&env)?).await
 }
 
 async fn api_novel(req: Request, env: Env) -> Result<Response> {
@@ -527,9 +514,21 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
     if !known {
         return Response::error("Not Found", 404);
     }
-    // 更新系サブパス (freeze/unfreeze/tag/tags) は書き込み判断の読み取りも
-    // primary 直行にする。download.epub / illustrations は `services` を
-    // 使わないので read 系ビルドで揃えておく (実際には呼ばれない)。
+    // Each content handler builds its own read services. Dispatch before
+    // constructing the services used by the novel action handlers below.
+    if tail == "download.epub" {
+        return match method {
+            Method::Get | Method::Head => api_novel_download_epub(req, env, id).await,
+            _ => Response::error("Method Not Allowed", 405),
+        };
+    }
+    if let Some(name) = tail.strip_prefix("illustrations/") {
+        return match method {
+            Method::Get | Method::Head => api_novel_illustration(req, env, id, name).await,
+            _ => Response::error("Method Not Allowed", 405),
+        };
+    }
+    // 更新系サブパスは書き込み判断の読み取りも primary 直行にする。
     let mutation_tail =
         matches!(tail, "freeze" | "unfreeze" | "tag" | "tags") || tail == "tags/remove";
     let services = match if mutation_tail {
@@ -541,10 +540,6 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
         Err(_) => return Response::error("Service unavailable", 503),
     };
     match tail {
-        "download.epub" => match method {
-            Method::Get | Method::Head => api_novel_download_epub(req, env, id).await,
-            _ => Response::error("Method Not Allowed", 405),
-        },
         "author_comments" => match method {
             Method::Get | Method::Head => {
                 webui::novels::author_comments(&services, id.into()).await
@@ -579,35 +574,18 @@ async fn api_novel(req: Request, env: Env) -> Result<Response> {
             }
             _ => Response::error("Method Not Allowed", 405),
         },
-        _ => {
-            // illustrations/{name}
-            let name = tail.strip_prefix("illustrations/").unwrap_or_default();
-            match method {
-                Method::Get | Method::Head => {
-                    api_novel_illustration(req, env, id, name).await
-                }
-                _ => Response::error("Method Not Allowed", 405),
-            }
-        }
+        _ => unreachable!("known action route selected above"),
     }
 }
 
 /// GET /api/novels/:id — 1 件取得 (native `get_novel`)。
 async fn api_novel_get(_req: Request, env: Env, id: i64) -> Result<Response> {
-    let services = match composition::build_services(&env).await {
-        Ok(services) => services,
-        Err(_) => return Response::error("Service unavailable", 503),
-    };
-    let mut scope=services.content.read_scope("worker-api-novel");
-    let result=async{
-        let record=match services.content.read_record(&mut scope,narou_rs::platform::NovelId(id)).await{
-            Ok(Some(record))=>record,
-            Ok(None)=>return Response::error("Not Found",404),
-            Err(error)=>return webui::application_error_response(&error),
-        };
-        Response::from_json(&record)
-    }.await;
-    webui::leased_response(result,scope).await
+    let repository = webui::metadata::primary_novels(&env)?;
+    match repository.metadata_record(narou_rs::platform::NovelId(id)).await {
+        Ok(Some(record)) => Response::from_json(&record),
+        Ok(None) => Response::error("Not Found", 404),
+        Err(error) => webui::application_error_response(&narou_rs::application::ApplicationError::platform(error)),
+    }
 }
 
 /// GET /api/novels/:id/download.epub — prepare immutable text/image snapshots,

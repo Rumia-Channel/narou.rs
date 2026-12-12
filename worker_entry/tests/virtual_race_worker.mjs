@@ -57,8 +57,11 @@ async function relayFixture(input) {
 const realFetch = globalThis.fetch;
 const interceptedFetch = async (input, init) => {
   let host = '';
+  let path = '';
   try {
-    host = new URL(typeof input === 'string' ? input : (input?.url ?? '')).hostname;
+    const url = new URL(typeof input === 'string' ? input : (input?.url ?? ''));
+    host = url.hostname;
+    path = url.pathname;
   } catch {
     host = '';
   }
@@ -66,7 +69,7 @@ const interceptedFetch = async (input, init) => {
     // 202 + ブラウザ確認 (本文は空)。認証が必要な回答。
     return fixtureResponse(202, { 'x-amzn-waf-action': 'challenge' }, '');
   }
-  if (host === 'localhost') {
+  if (host === 'localhost' && path.startsWith('/novel/')) {
     // 403 (ブラウザ確認のヘッダ無し)。接続を試す段は接続拒否で失敗する。
     return fixtureResponse(403, {}, '');
   }

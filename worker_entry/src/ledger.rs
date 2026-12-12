@@ -22,6 +22,10 @@ use narou_rs::application::{
     CheckpointClaim, JobClaim, JobId, JobKind, JobLedgerStatus, JobPlan, JobQueue, JobTarget,
     QueuedJob, QueuedJobView, SchedulerCheckpoint, WorkerExecutionCheckpoint,
 };
+use narou_rs::application::job_status::{
+    JobNewSection, JobOutcomeReport, JobProgressView, JobStatusResponse,
+    UnifiedJobStatus, unified_from_ledger_status, update_status_str,
+};
 use narou_rs::error::{NarouError, Result};
 use narou_rs::platform::{Clock, PlatformFuture};
 use narou_rs::application::acquisition_lanes::{self, AcquisitionEnvelope, LaneAssignment};
@@ -91,6 +95,8 @@ WHERE job_id = ? AND status IN ('pending', 'retryable')
 pub struct EnqueuedJob {
     pub queued: QueuedJob,
     pub status: JobLedgerStatus,
+    /// True only for the INSERT that created this row, never a dedupe hit.
+    pub created: bool,
 }
 
 /// D1-backed [`JobQueue`] adapter.
@@ -266,6 +272,7 @@ impl D1JobLedger {
                                 job: jobs[index].clone(),
                             },
                             status: JobLedgerStatus::parse(&row.status)?,
+                            created: false,
                         });
                     }
                     None => pending.push(index),
@@ -300,6 +307,7 @@ impl D1JobLedger {
                                 job: jobs[*index].clone(),
                             },
                             status: JobLedgerStatus::Pending,
+                            created: true,
                         });
                     } else {
                         ignored.push(*index);
@@ -325,6 +333,7 @@ impl D1JobLedger {
                                     job: jobs[index].clone(),
                                 },
                                 status: JobLedgerStatus::parse(&row.status)?,
+                                created: false,
                             });
                         }
                         None => retry.push(index),
@@ -366,6 +375,7 @@ impl D1JobLedger {
             }
             Ok(EnqueuedJob {
                 status: JobLedgerStatus::parse(&row.status)?,
+                created: false,
                 queued: QueuedJob { job_id: JobId(row.job_id), job: job.clone() },
             })
         };
@@ -383,7 +393,7 @@ impl D1JobLedger {
                 vec![BindValue::Text(job_id.as_str().into()), BindValue::Text(job.kind.as_str().into()), BindValue::Text(job.target.as_str()), BindValue::Text(options.clone()), BindValue::Text(dedupe.clone()), BindValue::Text(now.clone()), BindValue::Text(now), BindValue::Text(checkpoint)],
             )?;
             if changed_rows(&statement.run().await.map_err(worker_error)?)? > 0 {
-                return Ok(EnqueuedJob { queued: QueuedJob { job_id, job: job.clone() }, status: JobLedgerStatus::Pending });
+                return Ok(EnqueuedJob { queued: QueuedJob { job_id, job: job.clone() }, status: JobLedgerStatus::Pending, created: true });
             }
             if let Some(row) = self.select_active_by_dedupe_keys(std::slice::from_ref(&dedupe)).await?.remove(&dedupe) {
                 return from_existing(row);
@@ -423,8 +433,21 @@ impl D1JobLedger {
 
     pub(crate) async fn restart_checkpoint(&self, job_id: &JobId, execution_token: &str, checkpoint: &WorkerExecutionCheckpoint) -> Result<()> {
         let value = serde_json::to_string(checkpoint).map_err(worker_error)?;
-        let statement = self.prepare_core(narou_rs::application::worker_ledger::restart_checkpoint(&self.now_rfc3339(), job_id.as_str(), execution_token, &value))?;
-        if changed_rows(&statement.run().await.map_err(worker_error)?)? == 0 {
+        let now = self.now_rfc3339();
+        let results = self.db.batch(vec![
+            self.prepare_core(narou_rs::application::worker_ledger::restart_checkpoint(&now, job_id.as_str(), execution_token, &value))?,
+            self.prepare(
+                "UPDATE worker_jobs SET progress_done = ?, progress_total = NULL
+                 WHERE job_id = ? AND status = 'running' AND execution_token = ?",
+                vec![
+                    BindValue::Int(i64::try_from(checkpoint.next_section_index.unwrap_or(0)).map_err(worker_error)?),
+                    BindValue::Text(job_id.as_str().into()),
+                    BindValue::Text(execution_token.into()),
+                ],
+            )?,
+        ]).await.map_err(worker_error)?;
+        ensure_batch_success(&results)?;
+        if changed_rows(results.first().ok_or_else(|| worker_error("missing checkpoint restart result"))?)? == 0 {
             return Err(NarouError::Platform(format!("execution checkpoint restart ownership for job {job_id} is no longer valid")));
         }
         Ok(())
@@ -809,6 +832,305 @@ impl D1JobLedger {
     }
 }
 
+const EXTERNAL_JOB_STATUS_SQL: &str = r#"
+SELECT job_id,kind,target,status,attempts+attempt_started AS attempts,last_error,created_at,updated_at,
+       progress_done,progress_total,no_acquisition_reason,
+       CASE WHEN json_valid(checkpoint_json)
+         THEN CASE WHEN json_type(checkpoint_json,'$.next_section_index')='integer'
+           AND json_extract(checkpoint_json,'$.next_section_index')>=0
+         THEN json_extract(checkpoint_json,'$.next_section_index') END
+       END AS checkpoint_done
+FROM worker_jobs WHERE job_id=?
+"#;
+
+const EXTERNAL_OUTCOMES_SQL: &str = r#"
+SELECT novel_id,title,status,total_sections,
+       MAX(updated_count,COALESCE((
+         SELECT SUM(save_count) FROM worker_job_section_outcomes AS section
+         WHERE section.job_id=outcome.job_id AND section.novel_id=outcome.novel_id
+       ),0)) AS updated_count
+FROM worker_job_outcomes AS outcome WHERE job_id=? ORDER BY novel_id
+"#;
+
+const EXTERNAL_SECTIONS_SQL: &str = r#"
+SELECT novel_id,section_index,subtitle FROM worker_job_section_outcomes
+WHERE job_id=? AND new_arrival=1 ORDER BY novel_id,section_position,rowid
+"#;
+
+const UPSERT_DOWNLOAD_OUTCOME_SQL: &str = r#"
+INSERT INTO worker_job_outcomes(job_id,novel_id,title,status,total_sections,updated_count)
+SELECT job_id,?1,?2,?3,?4,?5 FROM worker_jobs
+WHERE job_id=?6 AND status='running' AND execution_token=?7
+ON CONFLICT(job_id,novel_id) DO UPDATE SET
+  title=CASE WHEN excluded.title='' THEN worker_job_outcomes.title ELSE excluded.title END,
+  status=excluded.status,total_sections=excluded.total_sections,
+  updated_count=MAX(worker_job_outcomes.updated_count,excluded.updated_count)
+"#;
+
+const UPSERT_SECTION_OUTCOME_SQL: &str = r#"
+INSERT INTO worker_job_section_outcomes(
+  job_id,novel_id,section_index,subtitle,section_position,new_arrival,save_count,last_execution_token)
+SELECT job_id,?1,?2,?3,?4,?5,1,?6 FROM worker_jobs
+WHERE job_id=?7 AND status='running' AND execution_token=?6
+ON CONFLICT(job_id,novel_id,section_index) DO UPDATE SET
+  subtitle=excluded.subtitle,
+  new_arrival=MAX(worker_job_section_outcomes.new_arrival,excluded.new_arrival),
+  save_count=worker_job_section_outcomes.save_count+
+    CASE WHEN worker_job_section_outcomes.last_execution_token IS NOT excluded.last_execution_token
+    THEN 1 ELSE 0 END,
+  last_execution_token=excluded.last_execution_token
+"#;
+
+const SAVE_DOWNLOAD_PROGRESS_SQL: &str = r#"
+UPDATE worker_jobs SET progress_done=?1,progress_total=?2
+WHERE job_id=?3 AND status='running' AND execution_token=?4
+"#;
+
+const TOUCH_DOWNLOAD_OUTCOME_SQL: &str = r#"
+UPDATE worker_jobs SET updated_at=?
+WHERE job_id=? AND status='running' AND execution_token=?
+"#;
+
+const RECORD_NO_ACQUISITION_SQL: &str = r#"
+UPDATE worker_jobs SET no_acquisition_reason=?1,updated_at=?2
+WHERE job_id=?3 AND status='running' AND execution_token=?4
+"#;
+
+/// One observed completed section, buffered only until the next bounded batch.
+pub(crate) struct SectionOutcome {
+    pub index: String,
+    pub subtitle: String,
+    pub position: u64,
+    pub new_arrival: bool,
+}
+
+
+pub(crate) struct DownloadProgress {
+    pub report: JobOutcomeReport,
+    pub done: u64,
+}
+
+#[derive(Deserialize)]
+struct ExternalJobRow {
+    job_id: String,
+    kind: String,
+    target: String,
+    status: String,
+    attempts: u32,
+    last_error: Option<String>,
+    created_at: String,
+    updated_at: String,
+    progress_done: Option<u64>,
+    progress_total: Option<u64>,
+    checkpoint_done: Option<u64>,
+    no_acquisition_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ExternalSectionRow {
+    novel_id: i64,
+    section_index: String,
+    subtitle: String,
+}
+
+impl D1JobLedger {
+    /// Read state and outcomes in one primary snapshot, never the UI replica.
+    /// This intentionally does not change the legacy JobQueue / JobView shape.
+    pub async fn external_job_status(&self, id: &JobId) -> Result<Option<JobStatusResponse>> {
+        let db = self.db.primary_view();
+        let bind_id = |sql: &str| bind_statement(
+            db.prepare(sql),
+            vec![BindValue::Text(id.as_str().to_owned())],
+        );
+        let results = db.batch(vec![
+            bind_id(EXTERNAL_JOB_STATUS_SQL)?,
+            bind_id(EXTERNAL_OUTCOMES_SQL)?,
+            bind_id(EXTERNAL_SECTIONS_SQL)?,
+        ]).await.map_err(worker_error)?;
+        ensure_batch_success(&results)?;
+        let mut rows = results.first().ok_or_else(|| worker_error("missing external job row"))?
+            .results::<ExternalJobRow>().map_err(worker_error)?;
+        let Some(row) = rows.pop() else { return Ok(None) };
+        let mut outcomes = results.get(1).ok_or_else(|| worker_error("missing external outcomes"))?
+            .results::<JobOutcomeReport>().map_err(worker_error)?;
+        let sections = results.get(2).ok_or_else(|| worker_error("missing external sections"))?
+            .results::<ExternalSectionRow>().map_err(worker_error)?;
+        let positions: HashMap<i64, usize> = outcomes.iter().enumerate()
+            .map(|(index, outcome)| (outcome.novel_id, index)).collect();
+        for section in sections {
+            let index = positions.get(&section.novel_id)
+                .ok_or_else(|| worker_error("section outcome has no novel outcome"))?;
+            outcomes[*index].new_sections.push(JobNewSection {
+                index: section.section_index,
+                subtitle: section.subtitle,
+            });
+        }
+        narou_rs::application::job_status::normalize_outcomes(&mut outcomes);
+        let progress = match (row.progress_done, row.checkpoint_done) {
+            (Some(done), cursor) => Some(JobProgressView::new(
+                done.max(cursor.unwrap_or(0)), row.progress_total,
+            )),
+            (None, Some(done)) => Some(JobProgressView::new(done, None)),
+            (None, None) => None,
+        };
+        let ledger_status = JobLedgerStatus::parse(&row.status)?;
+        // Legacy virtual updates are successful no-ops, not acquisitions. Keep
+        // the old ledger output while making that limitation explicit in v2.
+        let no_acquisition = ledger_status == JobLedgerStatus::Succeeded
+            && row.kind == "update" && row.no_acquisition_reason.is_some();
+        let status = if no_acquisition {
+            UnifiedJobStatus::Blocked
+        } else {
+            unified_from_ledger_status(ledger_status)
+        };
+        let error = if no_acquisition { row.no_acquisition_reason } else { row.last_error };
+        Ok(Some(JobStatusResponse {
+            job_id: row.job_id,
+            kind: row.kind,
+            target: row.target,
+            status,
+            raw_status: row.status,
+            progress,
+            results: outcomes,
+            error,
+            attempts: row.attempts,
+            created_at: Some(row.created_at),
+            updated_at: Some(row.updated_at),
+        }))
+    }
+
+    pub(crate) async fn record_no_acquisition(
+        &self,
+        job_id: &JobId,
+        execution_token: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let statement = self.prepare(RECORD_NO_ACQUISITION_SQL, vec![
+            BindValue::Text(reason.into()), BindValue::Text(self.now_rfc3339()),
+            BindValue::Text(job_id.as_str().into()), BindValue::Text(execution_token.into()),
+        ])?;
+        if changed_rows(&statement.run().await.map_err(worker_error)?)? == 0 {
+            return Err(worker_error(format!("no-acquisition outcome ownership for job {job_id} is no longer valid")));
+        }
+        Ok(())
+    }
+
+    /// Every statement rechecks the current token. Checkpoints may be cleared
+    /// on terminal exit, but these observations survive retries and restarts.
+    async fn save_download_state(
+        &self,
+        job_id: &JobId,
+        execution_token: &str,
+        report: &JobOutcomeReport,
+        progress: Option<(u64, u64)>,
+        sections: &[SectionOutcome],
+        checkpoint: Option<&WorkerExecutionCheckpoint>,
+    ) -> Result<()> {
+        if sections.len() > ENQUEUE_CHUNK {
+            return Err(worker_error("download outcome batch exceeds its bounded page"));
+        }
+        let mut statements = Vec::with_capacity(sections.len() + 3);
+        statements.push(self.prepare(
+            UPSERT_DOWNLOAD_OUTCOME_SQL,
+            vec![
+                BindValue::Int(report.novel_id),
+                BindValue::Text(report.title.clone()),
+                BindValue::Text(report.status.clone()),
+                BindValue::Int(i64::try_from(report.total_sections).map_err(worker_error)?),
+                BindValue::Int(i64::try_from(report.updated_count).map_err(worker_error)?),
+                BindValue::Text(job_id.as_str().into()),
+                BindValue::Text(execution_token.into()),
+            ],
+        )?);
+        for section in sections {
+            statements.push(self.prepare(
+                UPSERT_SECTION_OUTCOME_SQL,
+                vec![
+                    BindValue::Int(report.novel_id),
+                    BindValue::Text(section.index.to_owned()),
+                    BindValue::Text(section.subtitle.to_owned()),
+                    BindValue::Int(i64::try_from(section.position).map_err(worker_error)?),
+                    BindValue::Int(i64::from(section.new_arrival)),
+                    BindValue::Text(execution_token.into()),
+                    BindValue::Text(job_id.as_str().into()),
+                ],
+            )?);
+        }
+        if let Some((done, total)) = progress {
+            statements.push(self.prepare(
+                SAVE_DOWNLOAD_PROGRESS_SQL,
+                vec![
+                    BindValue::Int(i64::try_from(done).map_err(worker_error)?),
+                    BindValue::Int(i64::try_from(total).map_err(worker_error)?),
+                    BindValue::Text(job_id.as_str().into()),
+                    BindValue::Text(execution_token.into()),
+                ],
+            )?);
+        }
+        let now = self.now_rfc3339();
+        statements.push(match checkpoint {
+            Some(checkpoint) => {
+                let value = serde_json::to_string(checkpoint).map_err(worker_error)?;
+                self.prepare_core(narou_rs::application::worker_ledger::save_checkpoint(
+                    &now, job_id.as_str(), execution_token, &value,
+                ))?
+            }
+            None => self.prepare(
+                TOUCH_DOWNLOAD_OUTCOME_SQL,
+                vec![
+                    BindValue::Text(now),
+                    BindValue::Text(job_id.as_str().into()),
+                    BindValue::Text(execution_token.into()),
+                ],
+            )?,
+        });
+        let results = self.db.batch(statements).await.map_err(worker_error)?;
+        ensure_batch_success(&results)?;
+        if changed_rows(results.last().ok_or_else(|| worker_error("missing outcome ownership result"))?)? == 0 {
+            return Err(worker_error(format!("download outcome ownership for job {job_id} is no longer valid")));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn save_download_progress(
+        &self,
+        job_id: &JobId,
+        execution_token: &str,
+        progress: &DownloadProgress,
+        sections: &[SectionOutcome],
+        checkpoint: &WorkerExecutionCheckpoint,
+    ) -> Result<()> {
+        self.save_download_state(
+            job_id, execution_token, &progress.report,
+            Some((progress.done, progress.report.total_sections)),
+            sections, Some(checkpoint),
+        ).await
+    }
+
+    /// Capture the actual scalar result before follow-up bookkeeping can fail.
+    /// Completed-section receipts already contain the exact new-section list,
+    /// including every earlier continuation; never replay that unbounded list.
+    pub(crate) async fn record_download_result(
+        &self,
+        job_id: &JobId,
+        execution_token: &str,
+        result: &narou_rs::downloader::DownloadResult,
+    ) -> Result<()> {
+        let report = JobOutcomeReport {
+            novel_id: result.id,
+            title: result.title.clone(),
+            status: update_status_str(&result.status).into(),
+            new_sections: Vec::new(),
+            total_sections: result.total_count as u64,
+            updated_count: result.updated_count as u64,
+        };
+        let progress = matches!(result.status,
+            narou_rs::downloader::UpdateStatus::Ok | narou_rs::downloader::UpdateStatus::None,
+        ).then_some((report.total_sections, report.total_sections));
+        self.save_download_state(job_id, execution_token, &report, progress, &[], None).await
+    }
+}
+
 impl D1JobLedger {
     pub async fn set_acquisition_identity(&self, job_id: &JobId, normalized_target: &str, site_key: &str) -> Result<()> {
         if normalized_target.is_empty() || site_key.is_empty() {
@@ -1099,7 +1421,7 @@ impl JobQueue for D1JobLedger {
             let update = self.prepare(
                 "UPDATE worker_jobs
                  SET attempts = attempts + 1, status = 'retryable', last_error = ?,
-                     updated_at = ?, lease_until = ?
+                     attempt_started = 0, updated_at = ?, lease_until = ?
                  WHERE job_id = ? AND status = 'running' AND execution_token = ?",
                 vec![
                     BindValue::Text(error.to_string()),

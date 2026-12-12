@@ -332,7 +332,7 @@ export async function startFamilySource({ family }) {
         const novel = path.split('/')[2];
         res.end(
           `<h1>${family} ${novel} Story</h1><span class="author">Source Author</span>` +
-          `<a href="/${family}/${novel}/1/">第1話</a>`,
+          `<a href="/${family}/${novel}/1/">第1話</a><time class="episode-date">2000-01-01</time>`,
         );
         return;
       }
@@ -418,7 +418,7 @@ export function familySiteDefinition({ family, novel, port }) {
     `toc_url: '\\k<top_url>/${family}/\\k<ncode>/'`,
     `title: '<h1>(?<title>.+?)</h1>'`,
     `author: '<span class="author">(?<author>.+?)</span>'`,
-    `subtitles: '<a href="(?<href>/${family}/${family}-${novel}/(?<index>\\d+)/)">(?<subtitle>.+?)</a>'`,
+    `subtitles: '<a href="(?<href>/${family}/${family}-${novel}/(?<index>\\d+)/)">(?<subtitle>.+?)</a><time class="episode-date">(?<subdate>[^<]+)</time>'`,
     `body_pattern: '<div class="body">(?<body>.+?)</div>'`,
     'min_interval: 0.01',
     '',

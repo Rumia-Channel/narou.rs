@@ -27,7 +27,7 @@ env:
   # curl 8.x の HTTP/2 多重化で "transfer too slow" の偽発生が多発するため無効化。
   CARGO_HTTP_MULTIPLEXING: "false"
   # worker-build のピン。キャッシュのキーにも使う。
-  WORKER_BUILD_VERSION: 0.8.5
+  WORKER_BUILD_VERSION: 0.9.0
 
 jobs:
   native:
@@ -82,6 +82,11 @@ jobs:
       # 1 つのテストバイナリが失敗しても残りを走らせる。どのバイナリで
       # 止まったかをログから追えるようにするため。
       - run: cargo test --workspace --all-targets --no-fail-fast
+        env:
+          # glibc のヒープ検査を有効化し、破壊が起きた場合に確実な abort と
+          # なってテスト結果に現れるようにする (issue #64)。
+          MALLOC_CHECK_: "3"
+          MALLOC_PERTURB_: "165"
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Documentation warnings
         run: cargo doc --workspace --all-features --no-deps
@@ -131,6 +136,9 @@ jobs:
         run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
       - run: cargo check -p narou_rs --all-targets --features lite
       - run: cargo test -p narou_rs --lib --test virtual_novel --features lite
+      # `digest_cancellation` の自動変換テストは `lite` feature 専用
+      # (組み込みエンジンで EPUB 生成まで見る) なので、ここで実行する。
+      - run: cargo test -p narou_rs --test digest_cancellation --features lite -- --test-threads=1
       # Verify the GPL (embedded AozoraEpub3_Lite) binary links.
       - run: cargo build -p narou_rs --bin narou_rs --features lite
 
@@ -449,7 +457,7 @@ jobs:
     env:
       # Pinned: the committed notices were generated with this version and the
       # job fails on any output difference, so the generator must match.
-      CARGO_ABOUT_VERSION: "0.9.2"
+      CARGO_ABOUT_VERSION: "0.9.3"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable

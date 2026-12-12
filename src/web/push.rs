@@ -789,6 +789,8 @@ mod tests {
             running_child_pids: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Default::default(),
+            job_progress: Default::default(),
         };
 
         let mut headers = HeaderMap::new();
@@ -859,6 +861,8 @@ mod tests {
             running_child_pids: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Default::default(),
+            job_progress: Default::default(),
         };
 
         let mut headers = HeaderMap::new();
@@ -988,6 +992,8 @@ mod tests {
             running_child_pids: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Default::default(),
+            job_progress: Default::default(),
         };
 
         let mut headers = HeaderMap::new();

@@ -441,7 +441,7 @@ export function assertEpubShape(bytes) {
 /**
  * reader / writer の wrangler 設定を描画する。
  *
- * reader は 読み取り専用: queue producer/consumer・cron・RATE_LIMITER を持ち、
+ * reader は 読み取り専用: queue producer/consumer・cron・RATE_LIMITER を持たず、
  * 共有 DB と S3、既存 writer への service binding だけを持つ。
  */
 export function renderConfigs({

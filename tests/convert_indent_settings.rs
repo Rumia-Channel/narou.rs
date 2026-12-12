@@ -135,6 +135,86 @@ fn local_lite_engine_wins_over_global_aozora_install() {
     );
 }
 
+/// 対象がテキストファイル扱いに落ちず、小説として分類・解決されて変換まで
+/// 完了したことを確認する。issue #66 の失敗はこの手前 (分類の `metadata`) で
+/// 起きていた: os error 123 がそのままエラー表示され、変換処理に入らずに
+/// 終わっていた。
+fn assert_converted_as_novel(output: &Output, target: &str, novel: &Path, output_name: &str) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("os error") && !stderr.contains("os error"),
+        "対象の分類で IO エラーが表示された:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains(&format!("{target} は存在しません")),
+        "対象が小説として解決されていない:\nstdout: {stdout}"
+    );
+    assert_success(output, &format!("convert {target}"));
+    let text = std::fs::read_to_string(novel.join(output_name))
+        .unwrap_or_else(|error| panic!("{target} が小説として変換されていない: {error}\nstdout: {stdout}"));
+    assert!(text.contains("普通の行です"), "{text}");
+}
+
+/// 実在するサイト定義 (`ncode.syosetu.com`) の URL で登録された作品を作る。
+/// URL は `ncode.syosetu.com.yaml` の `url:` で `toc_url` に解決される。
+fn write_syosetu_novel(root: &Path) -> std::path::PathBuf {
+    let toc_url = "https://ncode.syosetu.com/n1234ab/";
+    std::fs::write(
+        root.join(".narou/database.yaml"),
+        DATABASE_YAML.replace("https://mock.test/novel/n1234ab/", toc_url)
+            .replace("sitename: mock.test", "sitename: ncode.syosetu.com"),
+    )
+    .unwrap();
+    let novel = root.join("小説データ/ncode.syosetu.com/[テスト作者] テスト作品");
+    std::fs::create_dir_all(novel.join("本文")).unwrap();
+    std::fs::write(novel.join("toc.yaml"), TOC_YAML.replace("mock.test", "ncode.syosetu.com")).unwrap();
+    std::fs::write(novel.join("本文/1 第一話.yaml"), SECTION_YAML).unwrap();
+    novel
+}
+
+/// issue #66: 実在するサイト定義 (`ncode.syosetu.com`) の URL を対象にした
+/// `narou convert` が、ファイルシステムへの問い合わせで失敗せず小説として
+/// 変換できること。以前は `std::fs::metadata("https://...")` が Windows で
+/// os error 123 (`ERROR_INVALID_NAME`) を返し、変換前にエラー表示されていた。
+#[test]
+fn url_target_is_converted_as_a_novel_not_a_file() {
+    let temp = library();
+    let root = temp.path();
+    let novel = write_syosetu_novel(root);
+
+    let target = "https://ncode.syosetu.com/n1234ab/";
+    let output = run(root, &["convert", target, "--no-epub", "--no-open", "-o", "url.txt"]);
+    assert_converted_as_novel(&output, target, &novel, "url.txt");
+}
+
+/// issue #66: Windows のファイル名として不正な文字 (`?`, `:`) を含む作品名を
+/// 対象にしても、os error 123 で打ち切られず、作品名として解決されて変換できること。
+/// `narou.rb` も `narou convert` で作品名 (database の `title`) を解決する。
+/// Windows 以外ではこのエラー自体が起きないため skip。
+#[cfg(windows)]
+#[test]
+fn windows_invalid_filename_target_is_converted_as_a_novel() {
+    assert_eq!(
+        std::fs::metadata("テスト?副題").unwrap_err().raw_os_error(),
+        Some(123),
+        "前提: Windows では `?` を含む名前で os error 123 が返る"
+    );
+    for (title, output_name) in [("テスト?副題", "title-q.txt"), ("テスト: 副題", "title-colon.txt")] {
+        let temp = library();
+        let root = temp.path();
+        let novel = write_managed_novel(root);
+        std::fs::write(
+            root.join(".narou/database.yaml"),
+            DATABASE_YAML.replace("title: テスト作品", &format!("title: '{title}'")),
+        )
+        .unwrap();
+
+        let output = run(root, &["convert", title, "--no-epub", "--no-open", "-o", output_name]);
+        assert_converted_as_novel(&output, title, &novel, output_name);
+    }
+}
+
 /// 小説の `setting.ini` にオリジナル設定と同じ値 (`true`) を書いた場合も、
 /// `default.enable_half_indent_bracket: false` より優先されること。
 #[test]

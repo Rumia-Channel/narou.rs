@@ -503,7 +503,16 @@ impl LibraryService {
         search: Option<&str>,
         frozen_ids: &HashSet<i64>,
     ) -> NovelFilter {
-        let terms = collect_search_tokens(search)
+        let terms = Self::search_terms(search);
+        NovelFilter {
+            terms,
+            frozen_ids: Some(frozen_ids.clone()),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn search_terms(search: Option<&str>) -> Vec<SearchTerm> {
+        collect_search_tokens(search)
             .into_iter()
             .map(|token| {
                 let field = match token.field.as_deref() {
@@ -516,12 +525,7 @@ impl LibraryService {
                 };
                 SearchTerm::new(field, token.negated, token.values)
             })
-            .collect::<Vec<_>>();
-        NovelFilter {
-            terms,
-            frozen_ids: Some(frozen_ids.clone()),
-            ..Default::default()
-        }
+            .collect()
     }
 
     async fn domain_timezone(

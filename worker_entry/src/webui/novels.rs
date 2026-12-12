@@ -33,7 +33,7 @@ use narou_rs::application::webui::{
 use narou_rs::application::{
     AppServices, FileDeletionStatus, RemoveRequest, TagAction, TagChangeRequest,
 };
-use narou_rs::platform::NovelId;
+use narou_rs::platform::{NovelFilter, NovelId, NovelRepository};
 use serde::Deserialize;
 use serde_json::json;
 use worker::{Request, Response};
@@ -47,8 +47,8 @@ use super::{api_response, application_error_response, json_error};
 
 /// native `novels_count`: `{"count": N}`。native と同じく読めないときは
 /// エラーにせず 0 件として返す (一覧ヘッダの表示用)。
-pub async fn count(services: &AppServices) -> worker::Result<Response> {
-    let count = services.library.count().await.unwrap_or(0);
+pub(crate) async fn count(repository: &dyn NovelRepository) -> worker::Result<Response> {
+    let count = repository.count(&NovelFilter::all()).await.unwrap_or(0);
     Response::from_json(&json!({ "count": count }))
 }
 
@@ -57,10 +57,9 @@ pub async fn count(services: &AppServices) -> worker::Result<Response> {
 /// ID だけが必要なので `records()` (全レコード復号) ではなく
 /// `NovelRepository::scan_ids` の ID 投影を使う。順序は native と同じ
 /// id 昇順。
-pub async fn all_ids(services: &AppServices) -> worker::Result<Response> {
-    let ids = services
-        .library
-        .all_ids(&narou_rs::platform::NovelFilter::all())
+pub(crate) async fn all_ids(repository: &dyn NovelRepository) -> worker::Result<Response> {
+    let ids = repository
+        .scan_ids(&NovelFilter::all(), None, usize::MAX)
         .await
         .unwrap_or_default()
         .into_iter()

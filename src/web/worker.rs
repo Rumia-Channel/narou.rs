@@ -74,9 +74,10 @@ enum WorkerLane {
     Secondary,
 }
 
-/// Shared handles every queue lane needs: the queue itself, the push server,
-/// library access, site-update capability, and the registries that track
-/// running jobs, child processes, and cancellations.
+// 型は application 層が所有する (native の外部ジョブ API アダプタも参照する
+// ため)。ここでは既存の参照パス (`web::worker::JobOutcomeCapture`) を保つ。
+pub use crate::application::job_status::{JobOutcomeCapture, JobProgressCapture};
+
 #[derive(Clone)]
 pub struct QueueWorkerContext {
     pub root_dir: PathBuf,
@@ -87,6 +88,8 @@ pub struct QueueWorkerContext {
     pub running_jobs: Arc<parking_lot::Mutex<Vec<QueueJob>>>,
     pub running_child_pids: Arc<parking_lot::Mutex<HashMap<String, u32>>>,
     pub cancelled_job_ids: Arc<parking_lot::Mutex<HashSet<String>>>,
+    pub job_outcomes: JobOutcomeCapture,
+    pub job_progress: JobProgressCapture,
 }
 
 pub fn start_queue_workers(
@@ -155,7 +158,7 @@ fn start_queue_worker_for_lane(
             workers.push_server.broadcast_raw(narou_rs::application::push_events::queue_start(&job.id));
             let workers_for_run = workers.clone();
             let job_for_run = job.clone();
-            let result =
+            let mut result =
                 tokio::task::spawn_blocking(move || execute_job(&workers_for_run, &job_for_run))
                     .await
                     .unwrap_or_default();
@@ -165,6 +168,21 @@ fn start_queue_worker_for_lane(
                 workers
                     .push_server
                     .broadcast_error(&format!("DB更新エラー: {}", e));
+            }
+
+            // Save acquisition observations before exposing completion. A retry
+            // keeps the same job id and must retain earlier fetched episodes.
+            let reports = workers.job_outcomes.lock().remove(&job.id).unwrap_or_default();
+            workers.job_progress.lock().remove(&job.id);
+            let detail = match result.outcome {
+                JobOutcome::Completed => None,
+                JobOutcome::Cancelled => Some("cancelled".to_string()),
+                _ => Some(result.detail.clone().unwrap_or_else(|| failure_reason(&result))),
+            };
+            if let Err(error) = workers.queue.record_execution_details(&job.id, reports, detail.as_deref()) {
+                workers.push_server.broadcast_error(&format!("ジョブ結果の保存に失敗しました: {error}"));
+                result.outcome = JobOutcome::Failed;
+                result.detail = Some(format!("ジョブ結果の保存に失敗しました: {error}"));
             }
 
             let (queue_result, retry_scheduled) = {
@@ -206,6 +224,7 @@ fn start_queue_worker_for_lane(
                 unregister_running_job(&workers.running_jobs, &job.id);
                 (result, retry_scheduled)
             };
+
             match result.outcome {
                 JobOutcome::Completed => {
                     let _ = queue_result;
@@ -946,6 +965,9 @@ fn spawn_and_stream_command(
     let ps_out = Arc::clone(push_server);
     let stdout_target_console = target_console.to_string();
     let stdout_recent = Arc::clone(&recent_output);
+    let stdout_outcomes = workers.job_outcomes.clone();
+    let stdout_progress = workers.job_progress.clone();
+    let stdout_job_id = job_id.to_string();
     let stdout_thread = std::thread::spawn(move || {
         if let Some(out) = stdout {
             let reader = std::io::BufReader::new(out);
@@ -956,6 +978,12 @@ fn spawn_and_stream_command(
                             if let Ok(msg) = serde_json::from_str::<serde_json::Value>(json_str) {
                                 if is_novel_refresh_event(&msg) {
                                     refresh_db_and_broadcast_table_reload(ps_out.as_ref());
+                                    continue;
+                                }
+                                // `job.outcome` はブラウザへ流さず、外部 API
+                                // の `results` 元データとしてだけ集約する。
+                                capture_job_progress_event(&stdout_progress, &stdout_job_id, &msg);
+                                if capture_job_outcome_event(&stdout_outcomes, &stdout_job_id, &msg) {
                                     continue;
                                 }
                                 let routed =
@@ -1008,7 +1036,7 @@ fn spawn_and_stream_command(
         Ok(status) => {
             let outcome = classify_job_outcome(&status);
             let exit_code = status.code();
-            let detail = matches!(outcome, JobOutcome::Failed)
+            let detail = matches!(outcome, JobOutcome::Failed | JobOutcome::Partial)
                 .then(|| summarize_failure_output(recent_output.as_ref()))
                 .flatten();
             JobRunResult {
@@ -1161,6 +1189,56 @@ pub(crate) fn is_novel_refresh_event(message: &serde_json::Value) -> bool {
         .is_some_and(|t| t == "novel.refresh")
 }
 
+
+/// Consume one `job.outcome` structured event into the per-job in-memory
+/// capture. Returns `true` when the message was an outcome event (so the
+/// caller skips broadcasting it to browsers — it is internal detail for the
+/// external API job status endpoint). Duplicate reports for the same novel
+/// (retries, `--force` re-downloads in one job) replace the older entry.
+fn capture_job_outcome_event(
+    outcomes: &JobOutcomeCapture,
+    job_id: &str,
+    message: &serde_json::Value,
+) -> bool {
+    let kind = message.get("type").and_then(|value| value.as_str());
+    let final_report = kind == Some(crate::application::job_status::JOB_OUTCOME_EVENT);
+    if !final_report && kind != Some("job.section") {
+        return false;
+    }
+    let Some(report_value) = message.get("data").and_then(|data| data.get("report")) else {
+        return true;
+    };
+    let Ok(mut report) = serde_json::from_value::<crate::application::job_status::JobOutcomeReport>(
+        report_value.clone(),
+    ) else {
+        return true;
+    };
+    let mut guard = outcomes.lock();
+    let reports = guard.entry(job_id.to_string()).or_default();
+    if final_report
+        && let Some(observed) = reports.iter().find(|entry| entry.novel_id == report.novel_id)
+    {
+        // The terminal summary includes sections already observed in this
+        // attempt; do not count those saves a second time.
+        report.updated_count = report.updated_count.saturating_sub(observed.updated_count);
+    }
+    crate::application::job_status::merge_outcome(reports, report);
+    true
+}
+
+/// Acquisition counts are independent of UI bars (which may switch to
+/// conversion or use only the subset of episodes requiring a network fetch).
+fn capture_job_progress_event(progress: &JobProgressCapture, job_id: &str, message: &serde_json::Value) {
+    if message.get("type").and_then(|value| value.as_str()) != Some("job.section") {
+        return;
+    }
+    let Some(data) = message.get("data") else { return; };
+    let done = data.get("current").and_then(|value| value.as_u64()).unwrap_or(0);
+    let total = data.get("total").and_then(|value| value.as_u64()).filter(|total| *total > 0);
+    progress.lock().insert(job_id.to_string(), crate::application::job_status::JobProgressView::new(done, total));
+}
+
+
 pub(crate) fn refresh_db_and_broadcast_table_reload(push_server: &PushServer) {
     let _ = with_database_mut(|db| db.refresh());
     push_server.broadcast_event("table.reload", "");
@@ -1194,6 +1272,46 @@ mod tests {
     use crate::application::retry_policy::{parse_backoff_spec, parse_backoff_value};
     use crate::queue::{JobType, PersistentQueue, QueueJob};
     use std::collections::HashSet;
+
+    #[test]
+    fn v2_capture_keeps_new_sections_without_double_counting_terminal_summary() {
+        let outcomes = super::JobOutcomeCapture::default();
+        let report = serde_json::json!({
+            "novel_id": 7, "title": "題名", "status": "partial",
+            "new_sections": [{"index":"2","subtitle":"第二話"}],
+            "total_sections": 2, "updated_count": 1,
+        });
+        assert!(super::capture_job_outcome_event(&outcomes, "job", &serde_json::json!({
+            "type":"job.section", "data":{"report":report},
+        })));
+        let mut finished = report;
+        finished["status"] = serde_json::json!("ok");
+        assert!(super::capture_job_outcome_event(&outcomes, "job", &serde_json::json!({
+            "type":"job.outcome", "data":{"report":finished},
+        })));
+        let guard = outcomes.lock();
+        let report = &guard["job"][0];
+        assert_eq!(report.updated_count, 1);
+        assert_eq!(report.status, "ok");
+        assert_eq!(report.new_sections[0].index, "2");
+    }
+
+    #[test]
+    fn v2_progress_keeps_episode_counts_when_conversion_starts_or_bar_clears() {
+        let progress = super::JobProgressCapture::default();
+        for (kind, topic, current, total) in [
+            ("job.section", "update", 3, 5),
+            ("progressbar.clear", "update", 0, 0),
+            ("progressbar.step", "convert", 1, 100),
+        ] {
+            super::capture_job_progress_event(&progress, "job", &serde_json::json!({
+                "type":kind, "data":{"topic":topic,"scope":"job:novel","current":current,"total":total},
+            }));
+        }
+        let guard = progress.lock();
+        assert_eq!(guard["job"].done, 3);
+        assert_eq!(guard["job"].total, Some(5));
+    }
 
     #[test]
     fn parse_convert_job_target_splits_device_override() {

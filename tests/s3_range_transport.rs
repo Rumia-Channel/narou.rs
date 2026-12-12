@@ -282,12 +282,15 @@ fn illustration_migration_cli_preserves_bytes_and_dry_run_boundaries() {
             .env_clear()
             .envs(std::env::vars().filter(|(name, _)| [
                 "PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "PATHEXT", "SYSTEMDRIVE",
+                // glibc のヒープ検査は子プロセスの検出手段なので落とさない (issue #64)
+                "MALLOC_CHECK_", "MALLOC_PERTURB_",
             ].iter().any(|allowed| name.eq_ignore_ascii_case(allowed))))
             .env("HOME", root)
             .env("USERPROFILE", root)
             .env("NAROU_RS_LEGACY_YAML", "1")
             .arg("illust").args(arguments).output().unwrap();
         assert!(output.status.success(), "{arguments:?}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
     };
     run(&["s3-push"]);
     assert!(stored.lock().unwrap().is_empty(), "dry run must not publish an object");
@@ -310,7 +313,12 @@ fn illustration_migration_cli_preserves_bytes_and_dry_run_boundaries() {
     // legacy HTTP path. Read the logical asset through the real native adapter.
     let read_image = || runtime.block_on(canonical.read_small(&image_key)).unwrap().unwrap();
     assert_eq!(read_image().as_slice(), expected);
-    run(&["s3-verify"]);
+    // 突き合わせは内部メタデータ (`.narou-transfer/.refs/` の refs JSON など)
+    // を対象にしてはならない。混入すると S3 に無いことを偽の失敗として報告
+    // する (issue #64)。`s3-push` 直後は挿絵キーが参照化されて対象外になる
+    // ため、失敗レポートは 0 件でなければならない。
+    let verify_output = run(&["s3-verify"]);
+    assert!(!verify_output.contains("失敗"), "verify must not report failures: {verify_output}");
     run(&["s3-dedup"]);
     run(&["s3-dedup", "-f"]);
     assert_eq!(read_image().as_slice(), expected, "non-hash images must remain readable after dedup");

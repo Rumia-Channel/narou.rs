@@ -133,17 +133,8 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
             });
 
             let target_path = Path::new(target);
-            let text_target = match std::fs::metadata(target_path) {
-                Ok(metadata) => metadata.is_file(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if !target.contains("://") && target_path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("txt")) {
-                        match narou_rs::application::novel_access::is_private_path(target_path) {
-                            Ok(private) => !private,
-                            Err(error) => { sink.emit(Stream::Stdout, &messages::indented_error(error)); continue; }
-                        }
-                    } else { false }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => false,
+            let text_target = match classify_convert_target(target) {
+                Ok(text_target) => text_target,
                 Err(error) => { sink.emit(Stream::Stdout, &messages::indented_error(error)); continue; }
             };
             if text_target {
@@ -592,6 +583,48 @@ impl TextFileWorkspace {
         narou_rs::application::novel_access::require_private_path(source).map_err(|error| error.to_string())?;
         Ok(source.to_path_buf())
     }
+}
+
+/// 変換対象が「テキストファイル」として扱うべきかを判定する。
+///
+/// URL (`://` を含む) はファイルシステムへ問い合わせず、そのまま小説の
+/// 対象として扱う。Windows では `https://...` を `metadata` に渡すと
+/// 予約名や不正文字の判定で `ERROR_INVALID_NAME` (os error 123 →
+/// `ErrorKind::InvalidFilename`) が返り、利用者には変換前にエラーとして
+/// 表示されてしまうため。`InvalidInput` も同じ理由 (Unix の NUL 等) で
+/// 非テキスト扱いにする。存在しない `.txt` はアーカイブ配下 (`is_private_path`
+/// が `false`) であればテキスト変換経路へ渡し、アーカイブ外のパスは小説の
+/// 対象として解決させる。それ以外の IO エラーは `Err` で利用者へ表面化させる。
+fn classify_convert_target(target: &str) -> std::io::Result<bool> {
+    let target_path = Path::new(target);
+    if target.contains("://") {
+        return Ok(false);
+    }
+    match std::fs::metadata(target_path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if target_path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("txt")) {
+                match narou_rs::application::novel_access::is_private_path(target_path) {
+                    Ok(private) => Ok(!private),
+                    Err(error) => Err(std::io::Error::other(error.to_string())),
+                }
+            } else { Ok(false) }
+        }
+        Err(error) if is_non_text_metadata_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// 対象名がその OS のファイル名として不正なときのエラーか。
+///
+/// `InvalidInput` は Unix での NUL 等、`InvalidFilename` は Windows の
+/// os error 123 (`ERROR_INVALID_NAME`) に対応する。`NotFound` はここに
+/// 含めない (存在しない `.txt` はテキストとして変換する)。
+fn is_non_text_metadata_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidFilename
+    )
 }
 
 fn convert_text_target(ctx: TextConvertContext<'_>) -> bool {
@@ -1282,9 +1315,10 @@ fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply_device_related_settings, build_output_filename, decode_text_file_as_utf8,
-        decode_text_file_with_encoding, normalize_text_file_encoding_name, parse_device_name,
-        parse_web_worker_device_name, print_copy_to_result, split_output_name,
+        apply_device_related_settings, build_output_filename, classify_convert_target,
+        decode_text_file_as_utf8, decode_text_file_with_encoding,
+        normalize_text_file_encoding_name, parse_device_name, parse_web_worker_device_name,
+        print_copy_to_result, split_output_name,
     };
 
     /// 出力を捨てるだけの sink (コピー処理の副作用だけを検証するテスト用)。
@@ -1404,6 +1438,114 @@ mod tests {
         let path = std::path::Path::new(r"C:\tmp\sample.txt");
         let decoded = decode_text_file_with_encoding(encoded.as_ref(), "sjis", path).unwrap();
         assert_eq!(decoded, "タイトル\r\n作者\r\n本文");
+    }
+
+    /// issue #66: URL はファイルシステムへ問い合わせない。Windows では
+    /// `metadata("https://...")` が os error 123 (InvalidFilename) を返すため、
+    /// ここで先に外さないと変換前に失敗する。
+    #[test]
+    fn classify_convert_target_treats_urls_as_novel_targets() {
+        assert!(!classify_convert_target("https://ncode.syosetu.com/n1234ab/").unwrap());
+        assert!(!classify_convert_target("http://example.test/novel.txt").unwrap());
+        // Windows の予約名・不正文字を含む URL でも metadata を呼ばない。
+        assert!(!classify_convert_target("https://example.test/a<b>c|d/").unwrap());
+        let long_url = format!("https://example.test/{}", "a/".repeat(300));
+        assert!(!classify_convert_target(&long_url).unwrap());
+    }
+
+    /// 存在する通常ファイルだけをテキスト扱いにし、ディレクトリは対象外。
+    #[test]
+    fn classify_convert_target_detects_files_and_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("sample.txt");
+        std::fs::write(&file, "text").unwrap();
+        assert!(classify_convert_target(file.to_str().unwrap()).unwrap());
+        // ディレクトリ (拡張子が `.txt` でも実体がディレクトリ) はテキスト扱い
+        // せず、小説の解決へ回す。
+        let directory = temp.path().join("sample-dir.txt");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(!classify_convert_target(directory.to_str().unwrap()).unwrap());
+    }
+
+    /// 存在しない `.txt` はアーカイブ内 (`is_private_path` が `false`) なら
+    /// テキスト扱い、アーカイブ外なら小説ターゲット扱いになることを固定する。
+    #[test]
+    fn classify_convert_target_matches_private_path_for_missing_txt() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("missing.txt");
+        let private = match narou_rs::application::novel_access::is_private_path(&target) {
+            Ok(private) => private,
+            Err(error) => panic!("private path classification failed: {error}"),
+        };
+        assert_eq!(
+            classify_convert_target(target.to_str().unwrap()).unwrap(),
+            !private,
+        );
+    }
+
+    /// 存在するテキストファイルは、拡張子にかかわらずテキストとして変換する。
+    #[test]
+    fn classify_convert_target_treats_existing_file_as_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("existing.md");
+        std::fs::write(&file, "text").unwrap();
+        assert!(classify_convert_target(file.to_str().unwrap()).unwrap());
+    }
+
+    /// Windows のファイル名として不正な対象は、IO エラーを表示せず非テキスト
+    /// 扱いにする (os error 123 は `InvalidFilename`)。ただし `NotFound` は
+    /// テキスト判定へ回すので、この分類に含めてはいけない。本物の IO エラーは
+    /// 表面化させる。
+    #[test]
+    fn classify_convert_target_metadata_error_kinds() {
+        let invalid = std::io::Error::from(std::io::ErrorKind::InvalidFilename);
+        let invalid_input = std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(invalid.kind(), std::io::ErrorKind::InvalidFilename);
+        for error in [invalid, invalid_input] {
+            assert!(super::is_non_text_metadata_error(&error));
+        }
+        assert!(!super::is_non_text_metadata_error(&denied), "本物の IO エラーは表面化させる");
+    }
+
+    /// Windows の実際の os error 123 を分類器に通す (他 OS では InvalidInput
+    /// の相当ケースがないため skip)。
+    ///
+    /// Windows でも `:` だけの名前は `ERROR_FILE_NOT_FOUND`/`PATH_NOT_FOUND`
+    /// (2/3) になり、os error 123 になるのは `<` `>` `|` `"` `?` `*` を含む
+    /// 名前である。issue #66 で報告されたのは URL (`https://...`) であり、
+    /// こちらは `://` の判定でファイルシステムに問い合わせない。
+    #[cfg(windows)]
+    #[test]
+    fn classify_convert_target_accepts_windows_invalid_filename_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir_all(temp.path().join(".narou")).unwrap();
+        for title in ["テスト|副題<1>", "テスト<副題>", "テスト?副題"] {
+            let target = temp.path().join(title);
+            let error = std::fs::metadata(&target).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(123), "{title}");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidFilename, "{title}");
+            assert!(super::is_non_text_metadata_error(&error), "{title}");
+            assert!(
+                !classify_convert_target(target.to_str().unwrap()).unwrap(),
+                "{title}: os error 123 がエラーとして表面化している"
+            );
+        }
+    }
+
+    /// `:` を含む名前は Windows でも NotFound 側に倒れるため、末尾が `.txt`
+    /// でなければテキスト扱いせず、小説 (作品名など) の解決へ回す。
+    #[cfg(windows)]
+    #[test]
+    fn classify_convert_target_routes_colon_titles_to_novel_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let title = temp.path().join("テスト: 副題");
+        assert_eq!(std::fs::metadata(&title).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(
+            !classify_convert_target(title.to_str().unwrap()).unwrap(),
+            "`:` を含む作品名がテキスト扱いに落ちている"
+        );
     }
 
     #[test]

@@ -10,8 +10,11 @@
 //! the token), so it is never logged and never appears in an error message —
 //! only the site request that follows proves whether the token was accepted.
 //!
-//! The capability is opt-in: without `NAROU_RS_BROWSER_TOKEN` the store
-//! answers `None` without starting a process or touching the disk.
+//! The capability is opt-in: without `NAROU_RS_BROWSER_TOKEN` or
+//! `download.browser-token=true`, the store answers `None` without starting a
+//! process or touching the disk. On headless Linux/Unix (`DISPLAY` and
+//! `WAYLAND_DISPLAY` both unset), the helper is launched through `xvfb-run -a`
+//! when available.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -33,8 +36,11 @@ use crate::platform::cookie_store::{
     parse_cookie_header,
 };
 
-/// Environment variable that turns the renewal on.
+/// Environment variable that turns the renewal on (or off when set to `0`/`false`).
 pub(crate) const BROWSER_TOKEN_ENV: &str = "NAROU_RS_BROWSER_TOKEN";
+
+/// Persistent setting key (local/global) that turns the renewal on.
+pub const BROWSER_TOKEN_SETTING: &str = "download.browser-token";
 
 /// Name of the sibling helper (the executable suffix is platform specific).
 const HELPER_NAME: &str = "narou_rs_login";
@@ -52,6 +58,9 @@ const MAX_HOST_LEN: usize = 253;
 /// The helper executable is not next to this program.
 const ERROR_HELPER_MISSING: &str =
     "ブラウザトークンを更新できませんでした (ヘルパーが見つかりません)";
+/// A headless Linux/Unix host has no display and no `xvfb-run` installed.
+const ERROR_VIRTUAL_DISPLAY_MISSING: &str =
+    "ブラウザトークンを更新できませんでした (画面のない環境のため xvfb-run が必要です)";
 /// The helper did not finish successfully.
 const ERROR_HELPER_FAILED: &str =
     "ブラウザトークンを更新できませんでした (ブラウザの検証が完了しませんでした)";
@@ -75,20 +84,58 @@ const ERROR_ROTATED: &str = "別の操作でブラウザトークンが更新さ
 const ERROR_PROFILE: &str =
     "ブラウザトークンを更新できませんでした (一時フォルダを作成できません)";
 
-/// Whether the environment opted into the renewal.
+/// Whether the environment or library setting opted into the renewal.
+///
+/// An explicit `NAROU_RS_BROWSER_TOKEN` value takes precedence (`1`/`true`/`yes`/`on`
+/// enables, `0`/`false`/`no`/`off` disables). When the variable is unset, the
+/// local `download.browser-token` setting is checked, then the global setting.
 pub(crate) fn opted_in() -> bool {
-    opted_in_value(std::env::var(BROWSER_TOKEN_ENV).ok().as_deref())
+    use crate::setting_core::SettingScope;
+    resolve_opted_in(
+        std::env::var(BROWSER_TOKEN_ENV).ok().as_deref(),
+        crate::db::settings::bool_value(SettingScope::Local, BROWSER_TOKEN_SETTING),
+        crate::db::settings::bool_value(SettingScope::Global, BROWSER_TOKEN_SETTING),
+    )
+}
+
+/// Resolve opt-in precedence: explicit environment variable > local setting >
+/// global setting > `false`.
+fn resolve_opted_in(env: Option<&str>, local: Option<bool>, global: Option<bool>) -> bool {
+    env_opt_in_override(env)
+        .or(local)
+        .or(global)
+        .unwrap_or(false)
+}
+
+/// Explicit boolean override from `NAROU_RS_BROWSER_TOKEN`, or `None` when
+/// unset/empty so persistent settings may decide.
+fn env_opt_in_override(value: Option<&str>) -> Option<bool> {
+    let trimmed = value?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if ["1", "true", "yes", "on"]
+        .iter()
+        .any(|expected| trimmed.eq_ignore_ascii_case(expected))
+    {
+        return Some(true);
+    }
+    if ["0", "false", "no", "off"]
+        .iter()
+        .any(|expected| trimmed.eq_ignore_ascii_case(expected))
+    {
+        return Some(false);
+    }
+    None
 }
 
 /// The opt-in rule: `1`, `true`, `yes` or `on` in any case.
 ///
 /// The value is read once, so a test never has to change the environment of
 /// the whole process.
+#[cfg_attr(not(test), allow(dead_code))]
 fn opted_in_value(value: Option<&str>) -> bool {
-    let Some(value) = value else {
-        return false;
-    };
-    ["1", "true", "yes", "on"].iter().any(|expected| value.trim().eq_ignore_ascii_case(expected))
+    env_opt_in_override(value) == Some(true)
 }
 
 /// Renew the browser token of a login and return the persisted login.
@@ -169,19 +216,57 @@ fn helper_program() -> Option<PathBuf> {
     program.is_file().then_some(program)
 }
 
-/// Run the helper in its machine mode and return its reply.
+/// How the helper process should be launched on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HelperLaunch {
+    /// Launch `narou_rs_login` directly (desktop session, Windows, macOS, or
+    /// already wrapped under `xvfb-run`).
+    Direct,
+    /// Wrap `narou_rs_login` with `xvfb-run -a --` on a headless Linux/Unix host.
+    VirtualDisplay(PathBuf),
+}
+
+/// Decide whether `narou_rs_login` needs a virtual display wrapper.
 ///
-/// The helper is called as
-/// `narou_rs_login --browser-token --token-json <target-url> --profile <dir>`:
-/// the target is the URL that was refused, and the profile is a directory of
-/// ours, so a helper that is stopped leaves nothing behind.
-///
-/// The helper is started in its own process group, so a timeout takes the
-/// browser it launched down with it. stdout is bounded (a larger reply is
-/// refused) and stderr is drained but never kept beyond its bound. Neither
-/// stream reaches an error message.
-fn run_helper(program: &Path, target_url: &str, profile: &Path) -> Result<Vec<u8>> {
-    let mut command = Command::new(program);
+/// Wrapping is only used on non-macOS Unix hosts when neither `DISPLAY` nor
+/// `WAYLAND_DISPLAY` is set. If the caller already runs under a desktop or
+/// `xvfb-run`, the helper is launched directly without nesting displays.
+fn plan_helper_launch(
+    headless_unix: bool,
+    display: Option<&str>,
+    wayland: Option<&str>,
+    find_xvfb: impl FnOnce() -> Option<PathBuf>,
+) -> Result<HelperLaunch> {
+    if !headless_unix {
+        return Ok(HelperLaunch::Direct);
+    }
+    let has_display = display.is_some_and(|value| !value.trim().is_empty())
+        || wayland.is_some_and(|value| !value.trim().is_empty());
+    if has_display {
+        return Ok(HelperLaunch::Direct);
+    }
+    match find_xvfb() {
+        Some(xvfb) => Ok(HelperLaunch::VirtualDisplay(xvfb)),
+        None => Err(login_error(ERROR_VIRTUAL_DISPLAY_MISSING)),
+    }
+}
+
+/// Build the command line for launching `narou_rs_login` (directly or under
+/// `xvfb-run -a --`).
+fn build_helper_command(
+    launch: &HelperLaunch,
+    program: &Path,
+    target_url: &str,
+    profile: &Path,
+) -> Command {
+    let mut command = match launch {
+        HelperLaunch::Direct => Command::new(program),
+        HelperLaunch::VirtualDisplay(xvfb) => {
+            let mut command = Command::new(xvfb);
+            command.arg("-a").arg("--").arg(program);
+            command
+        }
+    };
     command
         .arg("--browser-token")
         .arg("--token-json")
@@ -191,6 +276,62 @@ fn run_helper(program: &Path, target_url: &str, profile: &Path) -> Result<Vec<u8
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
+
+/// Locate `xvfb-run` in `PATH` or standard system directories on headless Unix.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn find_xvfb_run() -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let is_executable = |path: &Path| {
+        std::fs::metadata(path)
+            .map(|metadata| metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&paths) {
+            let candidate = directory.join("xvfb-run");
+            if is_executable(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    for fallback in ["/usr/bin/xvfb-run", "/usr/local/bin/xvfb-run"] {
+        let candidate = Path::new(fallback);
+        if is_executable(candidate) {
+            return Some(candidate.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn find_xvfb_run() -> Option<PathBuf> {
+    None
+}
+
+/// Run the helper in its machine mode and return its reply.
+///
+/// The helper is called as
+/// `narou_rs_login --browser-token --token-json <target-url> --profile <dir>`:
+/// the target is the URL that was refused, and the profile is a directory of
+/// ours, so a helper that is stopped leaves nothing behind. On headless
+/// Linux/Unix hosts without `DISPLAY`/`WAYLAND_DISPLAY`, it is wrapped with
+/// `xvfb-run -a --`.
+///
+/// The helper is started in its own process group, so a timeout takes the
+/// virtual display and browser it launched down with it. stdout is bounded
+/// (a larger reply is refused) and stderr is drained but never kept beyond its
+/// bound. Neither stream reaches an error message.
+fn run_helper(program: &Path, target_url: &str, profile: &Path) -> Result<Vec<u8>> {
+    let launch = plan_helper_launch(
+        cfg!(all(unix, not(target_os = "macos"))),
+        std::env::var("DISPLAY").ok().as_deref(),
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        find_xvfb_run,
+    )?;
+    let mut command = build_helper_command(&launch, program, target_url, profile);
     crate::compat::configure_hidden_console_command(&mut command);
     crate::compat::configure_process_group_command(&mut command);
     let mut child = command
@@ -643,6 +784,85 @@ mod tests {
     }
 
     #[test]
+    fn setting_and_env_opt_in_precedence() {
+        // Default off when neither env nor settings are configured.
+        assert!(!resolve_opted_in(None, None, None));
+        // Local and global settings enable renewal when env is unset or empty.
+        assert!(resolve_opted_in(None, Some(true), None));
+        assert!(resolve_opted_in(Some("  "), Some(true), None));
+        assert!(resolve_opted_in(None, None, Some(true)));
+        // Local setting overrides global setting.
+        assert!(!resolve_opted_in(None, Some(false), Some(true)));
+        // Explicit environment variable overrides settings in both directions.
+        assert!(!resolve_opted_in(Some("0"), Some(true), Some(true)));
+        assert!(!resolve_opted_in(Some("false"), Some(true), None));
+        assert!(resolve_opted_in(Some("1"), Some(false), Some(false)));
+    }
+
+    #[test]
+    fn virtual_display_wraps_only_headless_unix_hosts() {
+        let xvfb = PathBuf::from("/usr/bin/xvfb-run");
+        // Windows / macOS never wrap.
+        assert_eq!(
+            plan_helper_launch(false, None, None, || Some(xvfb.clone())).unwrap(),
+            HelperLaunch::Direct
+        );
+        // Existing X11 or Wayland display launches directly (no nested xvfb-run).
+        assert_eq!(
+            plan_helper_launch(true, Some(":0"), None, || Some(xvfb.clone())).unwrap(),
+            HelperLaunch::Direct
+        );
+        assert_eq!(
+            plan_helper_launch(true, None, Some("wayland-0"), || Some(xvfb.clone())).unwrap(),
+            HelperLaunch::Direct
+        );
+        // Headless Unix wraps with xvfb-run when available.
+        assert_eq!(
+            plan_helper_launch(true, None, Some("  "), || Some(xvfb.clone())).unwrap(),
+            HelperLaunch::VirtualDisplay(xvfb.clone())
+        );
+        // Headless Unix without xvfb-run fails with an actionable error.
+        let err = plan_helper_launch(true, None, None, || None).unwrap_err();
+        assert!(
+            matches!(err, NarouError::Login(ref message) if message == ERROR_VIRTUAL_DISPLAY_MISSING),
+            "unexpected error: {err:?}"
+        );
+
+        // Command builder puts `xvfb-run -a -- <helper> --browser-token ...` in order.
+        let helper = Path::new("/opt/narou/narou_rs_login");
+        let profile = Path::new("/tmp/profile");
+        let direct = build_helper_command(&HelperLaunch::Direct, helper, "https://example.test/1", profile);
+        assert_eq!(direct.get_program(), helper);
+        let direct_args: Vec<_> = direct.get_args().collect();
+        assert_eq!(
+            direct_args,
+            vec!["--browser-token", "--token-json", "https://example.test/1", "--profile", "/tmp/profile"]
+        );
+
+        let wrapped = build_helper_command(
+            &HelperLaunch::VirtualDisplay(xvfb.clone()),
+            helper,
+            "https://example.test/1",
+            profile,
+        );
+        assert_eq!(wrapped.get_program(), xvfb.as_os_str());
+        let wrapped_args: Vec<_> = wrapped.get_args().collect();
+        assert_eq!(
+            wrapped_args,
+            vec![
+                "-a",
+                "--",
+                "/opt/narou/narou_rs_login",
+                "--browser-token",
+                "--token-json",
+                "https://example.test/1",
+                "--profile",
+                "/tmp/profile",
+            ]
+        );
+    }
+
+    #[test]
     fn a_reply_for_another_site_or_cookie_is_refused() {
         assert!(parse_token_payload(
             &payload("other.example", COOKIE, &[("novelup.plus", "aws-waf-token=x")]),
@@ -966,5 +1186,30 @@ mod tests {
         ))
         .unwrap();
         assert!(outcome.is_none(), "許可されていない環境では何もしない");
+    }
+
+    #[test]
+    fn local_setting_opts_in_browser_token_refresh() {
+        if std::env::var(BROWSER_TOKEN_ENV).is_ok() {
+            return;
+        }
+        let _legacy = legacy_yaml_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = set_current_dir_for_test(temp.path());
+        std::fs::create_dir_all(temp.path().join(".narou")).unwrap();
+
+        std::fs::write(
+            temp.path().join(".narou/local_setting.yaml"),
+            "download.browser-token: true\n",
+        )
+        .unwrap();
+        assert!(opted_in(), "local setting true should opt in");
+
+        std::fs::write(
+            temp.path().join(".narou/local_setting.yaml"),
+            "download.browser-token: false\n",
+        )
+        .unwrap();
+        assert!(!opted_in(), "local setting false should opt out");
     }
 }

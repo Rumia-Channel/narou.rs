@@ -22,7 +22,17 @@ use crate::composition::WorkerRuntime;
 pub async fn status_payload(runtime: &WorkerRuntime) -> Result<serde_json::Value> {
     let store = runtime.cookie_store();
     let (sites, encrypted) = store.groups_and_encryption().await?;
-    Ok(login_status_json(&sites, &encrypted, store.key_source()))
+    let mut payload = login_status_json(&sites, &encrypted, store.key_source());
+    if let Some(object) = payload.as_object_mut() {
+        let settings = crate::bundled_sites::load_site_settings(&runtime.objects())
+            .await
+            .unwrap_or_default();
+        object.insert(
+            "available_sites".to_string(),
+            serde_json::Value::Array(actions::available_login_sites(&settings)),
+        );
+    }
+    Ok(payload)
 }
 
 /// `GET /api/login` — `{success: true, data: <status_payload>}` (native

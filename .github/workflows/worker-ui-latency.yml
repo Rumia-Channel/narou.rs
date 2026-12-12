@@ -39,11 +39,11 @@ jobs:
         with:
           node-version: '22'
       - run: cargo check --locked -p narou_worker --target wasm32-unknown-unknown
-      - run: cargo install worker-build --version 0.8.5 --locked
+      - run: cargo install worker-build --version 0.9.0 --locked
       - uses: actions/cache@v5
         with:
           path: ~/.cache/worker-build
-          key: worker-build-${{ runner.os }}-0.8.5
+          key: worker-build-${{ runner.os }}-0.9.0
       - run: node tests/run.mjs --release
         working-directory: worker_entry
         env:

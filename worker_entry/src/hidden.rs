@@ -100,12 +100,6 @@ pub async fn load(runtime: &WorkerRuntime) -> Result<HiddenState> {
     read(runtime.write_db()).await
 }
 
-/// リクエストハンドラが `WorkerRuntime` を組み立てずに読むための入口。
-pub async fn load_from_env(env: &Env) -> Result<HiddenState> {
-    let db = DbHandle::primary(std::sync::Arc::new(env.d1("DB").map_err(db_error)?));
-    read(&db).await
-}
-
 fn invalid(message: &str) -> NarouError {
     NarouError::InvalidTarget(message.to_string())
 }

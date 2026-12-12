@@ -15,6 +15,48 @@ const MAX_JOB_TARGET_CHARS: usize = 16 * 1024;
 pub const WEBUI_MESSAGE_TYPE_META_KEY: &str = "webui_message_type";
 pub const WEBUI_MESSAGE_TEXT_META_KEY: &str = "webui_message_text";
 pub const WEBUI_UPDATE_START_MESSAGE_TYPE: &str = "update_start";
+/// Terminal metadata key holding the JSON array of per-novel completion
+/// outcomes (`application::job_status::JobOutcomeReport`). Written by the web
+/// queue worker from the child process's `job.outcome` events.
+pub const JOB_OUTCOME_META_KEY: &str = "job_outcome_v1";
+/// Terminal metadata key holding the failure detail string the queue worker
+/// summarized from the child process output.
+pub const JOB_ERROR_DETAIL_META_KEY: &str = "job_error_detail";
+pub const JOB_UPDATED_AT_META_KEY: &str = "job_updated_at";
+
+/// Status view of one queue entry for the external API job endpoint.
+#[derive(Debug, Clone)]
+pub struct QueueJobView {
+    pub job: QueueJob,
+    /// Which bucket the job currently sits in: `pending` / `running` /
+    /// `completed` / `partial` / `failed` / `cancelled`.
+    pub state: &'static str,
+    pub meta: Mapping,
+    pub started_at: Option<String>,
+}
+
+impl QueueJobView {
+    fn from_stored(stored: &StoredQueueJob, state: &'static str) -> Self {
+        Self {
+            job: stored.job.clone(),
+            state,
+            meta: stored.legacy.meta.clone(),
+            started_at: match stored.legacy.started_at.as_ref() {
+                Some(Value::String(value)) => Some(value.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Outcome of [`PersistentQueue::push_with_legacy_ex`]: the job id and
+/// whether it was freshly enqueued (`true`) or an already-active duplicate
+/// was returned (`false`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushOutcome {
+    pub job_id: String,
+    pub created: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueJob {
@@ -173,6 +215,9 @@ struct PersistentQueueState {
 pub struct PersistentQueue {
     path: PathBuf,
     state: Mutex<PersistentQueueState>,
+    // Serialize snapshot publication; status readers must not observe a
+    // terminal transition before the corresponding durable save finishes.
+    persistence_lock: Mutex<()>,
     change_notify: Notify,
 }
 
@@ -181,6 +226,7 @@ impl PersistentQueue {
         let mut queue = Self {
             path: path.to_path_buf(),
             state: Mutex::new(PersistentQueueState::default()),
+            persistence_lock: Mutex::new(()),
             change_notify: Notify::new(),
         };
         queue.load()?;
@@ -247,7 +293,40 @@ impl PersistentQueue {
         Ok(())
     }
 
+    /// Replace the whole in-memory state with the persisted snapshot.
+    ///
+    /// Observer processes only: a process that merely watches the queue from
+    /// the outside (the stdio MCP server reading another `narou web`
+    /// instance's queue) has no in-flight mutations of its own, so reloading
+    /// is always safe and is the only way to see transitions performed by
+    /// other processes. An owner process (the web server) must never call
+    /// this — it can drop in-memory changes whose save has not completed.
+    pub fn reload_from_disk(&self) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
+        let content = self.read_payload()?;
+        let mut state = self.state.lock();
+        match content {
+            Some(content) => {
+                let loaded = load_queue_state(&content)?;
+                validate_queue_state(&loaded)?;
+                *state = loaded;
+            }
+            None => {
+                // ファイル/行が無ければ空の状態とみなす (外部で queue が
+                // 消えた場合に古い表示を残さない)。
+                *state = PersistentQueueState::default();
+            }
+        }
+        Ok(())
+    }
+
     fn save(&self) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
+        self.save_locked()
+    }
+
+    /// Caller holds `persistence_lock` from mutation through publication.
+    fn save_locked(&self) -> Result<()> {
         let content =
             crate::db::inventory::serialize_yaml_content(&queue_state_to_legacy_file(&self.state.lock()))?;
         if (content.len() as u64) > crate::db::inventory::MAX_YAML_SIZE_BYTES {
@@ -301,7 +380,7 @@ impl PersistentQueue {
     }
 
     pub fn push(&self, job_type: JobType, target: &str) -> Result<String> {
-        self.push_internal(job_type, target, None)
+        self.push_internal(job_type, target, None).map(|outcome| outcome.job_id)
     }
 
     pub fn push_with_legacy(
@@ -316,7 +395,7 @@ impl PersistentQueue {
             job_type,
             target,
             Some((legacy_cmd.to_string(), legacy_args, meta)),
-        )
+        ).map(|outcome| outcome.job_id)
     }
 
     fn push_internal(
@@ -324,7 +403,7 @@ impl PersistentQueue {
         job_type: JobType,
         target: &str,
         legacy_override: Option<(String, Vec<Value>, Mapping)>,
-    ) -> Result<String> {
+    ) -> Result<PushOutcome> {
         validate_job_target(target)?;
         self.merge_external_pending_jobs()?;
         let id = generate_job_id(job_type, target);
@@ -333,7 +412,7 @@ impl PersistentQueue {
             if let Some(existing_id) =
                 find_active_job_id(&state, job_type, target, legacy_override.as_ref())
             {
-                return Ok(existing_id);
+                return Ok(PushOutcome { job_id: existing_id, created: false });
             }
             ensure_queue_capacity(total_pending_len(&state), 1)?;
             let created_at = chrono::Utc::now().timestamp();
@@ -347,7 +426,22 @@ impl PersistentQueue {
         }
         self.clear_backup_completion_sentinel(&id);
         self.save()?;
-        Ok(id)
+        Ok(PushOutcome { job_id: id, created: true })
+    }
+
+    /// `push_with_legacy` plus duplicate detection: reports whether the job
+    /// was freshly enqueued or an identical active job already existed.
+    /// Used by the external API v2 job creation endpoint so clients can tell
+    /// `queued` apart from `already_active` without a second lookup.
+    pub fn push_with_legacy_ex(
+        &self,
+        job_type: JobType,
+        target: &str,
+        legacy_cmd: &str,
+        legacy_args: Vec<Value>,
+        meta: Mapping,
+    ) -> Result<PushOutcome> {
+        self.push_internal(job_type, target, Some((legacy_cmd.to_string(), legacy_args, meta)))
     }
 
     pub fn push_batch(&self, jobs: &[(JobType, String)]) -> Result<Vec<String>> {
@@ -438,6 +532,7 @@ impl PersistentQueue {
     }
 
     pub fn complete(&self, job_id: &str) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
         self.merge_external_pending_jobs()?;
         {
             let mut state = self.state.lock();
@@ -446,10 +541,11 @@ impl PersistentQueue {
                 push_history_entry(&mut state.completed, job);
             }
         }
-        self.save()
+        self.save_locked()
     }
 
     pub fn fail(&self, job_id: &str) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
         self.merge_external_pending_jobs()?;
         {
             let mut state = self.state.lock();
@@ -457,10 +553,11 @@ impl PersistentQueue {
                 push_history_entry(&mut state.failed, job);
             }
         }
-        self.save()
+        self.save_locked()
     }
 
     pub fn partial(&self, job_id: &str) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
         self.merge_external_pending_jobs()?;
         {
             let mut state = self.state.lock();
@@ -468,10 +565,11 @@ impl PersistentQueue {
                 push_history_entry(&mut state.partial, job);
             }
         }
-        self.save()
+        self.save_locked()
     }
 
     pub fn cancel(&self, job_id: &str) -> Result<()> {
+        let _publication = self.persistence_lock.lock();
         self.merge_external_pending_jobs()?;
         {
             let mut state = self.state.lock();
@@ -479,10 +577,11 @@ impl PersistentQueue {
                 push_history_entry(&mut state.cancelled, job);
             }
         }
-        self.save()
+        self.save_locked()
     }
 
     pub fn cancel_pending_in_lane(&self, lane: QueueLane) -> Result<Vec<String>> {
+        let _publication = self.persistence_lock.lock();
         let cancelled = {
             let mut state = self.state.lock();
             let mut cancelled = Vec::new();
@@ -503,7 +602,7 @@ impl PersistentQueue {
             cancelled
         };
         if !cancelled.is_empty() {
-            self.save()?;
+            self.save_locked()?;
         }
         Ok(cancelled)
     }
@@ -648,6 +747,85 @@ impl PersistentQueue {
             .chain(state.active_running.iter())
             .map(|job| job.job.clone())
             .collect()
+    }
+
+    /// The full view of one job for status reporting: its state bucket,
+    /// execution spec (when the entry carries one), metadata, and lifecycle
+    /// timestamps. Returns `None` for unknown ids.
+    ///
+    /// Attempt outcomes live in metadata under [`JOB_OUTCOME_META_KEY`].
+    /// [`Self::record_execution_details`] saves them before terminal transitions
+    /// and retries so API polling never sees completion without its results.
+    pub fn job_view(&self, job_id: &str) -> Option<QueueJobView> {
+        let _publication = self.persistence_lock.lock();
+        let state = self.state.lock();
+        let lookup = |jobs: &VecDeque<StoredQueueJob>, state_name: &'static str| {
+            jobs.iter()
+                .find(|job| job.job.id == job_id)
+                .map(|job| QueueJobView::from_stored(job, state_name))
+        };
+        if let Some(view) = lookup(&state.active_pending, "pending") {
+            return Some(view);
+        }
+        if let Some(view) = lookup(&state.deferred_pending, "pending") {
+            return Some(view);
+        }
+        for (jobs, state_name) in [
+            (&state.active_running, "running"),
+            (&state.deferred_running, "running"),
+            (&state.completed, "completed"),
+            (&state.partial, "partial"),
+            (&state.failed, "failed"),
+            (&state.cancelled, "cancelled"),
+        ] {
+            if let Some(view) = jobs
+                .iter()
+                .find(|job| job.job.id == job_id)
+                .map(|job| QueueJobView::from_stored(job, state_name))
+            {
+                return Some(view);
+            }
+        }
+        None
+    }
+
+    /// Persist attempt details while the job is still running, before exposing
+    /// a terminal state or scheduling a retry. Earlier fetched episodes survive
+    /// retries and process restarts.
+    pub fn record_execution_details(
+        &self,
+        job_id: &str,
+        reports: Vec<crate::application::job_status::JobOutcomeReport>,
+        detail: Option<&str>,
+    ) -> Result<bool> {
+        let _publication = self.persistence_lock.lock();
+        // The download/update child may already have persisted a follow-up
+        // conversion. Merge it before publishing the parent's snapshot, as
+        // in complete/fail, so a later transition can still see it.
+        self.merge_external_pending_jobs()?;
+        {
+            let mut guard = self.state.lock();
+            let state = &mut *guard;
+            let Some(job) = state.active_running.iter_mut().chain(state.deferred_running.iter_mut())
+                .find(|job| job.job.id == job_id) else { return Ok(false); };
+            let key = Value::String(JOB_OUTCOME_META_KEY.to_string());
+            let mut combined = match job.legacy.meta.get(&key).and_then(Value::as_str) {
+                Some(json) => serde_json::from_str(json).map_err(|error| NarouError::Database(format!("invalid job outcome: {error}")))?,
+                None => Vec::new(),
+            };
+            for report in reports { crate::application::job_status::merge_outcome(&mut combined, report); }
+            let json = serde_json::to_string(&combined).map_err(|error| NarouError::Database(error.to_string()))?;
+            job.legacy.meta.insert(key, Value::String(json));
+            let error_key = Value::String(JOB_ERROR_DETAIL_META_KEY.to_string());
+            if let Some(detail) = detail {
+                job.legacy.meta.insert(error_key, Value::String(detail.to_string()));
+            } else {
+                job.legacy.meta.remove(&error_key);
+            }
+            job.legacy.meta.insert(Value::String(JOB_UPDATED_AT_META_KEY.to_string()), Value::String(now_rfc3339()));
+        }
+        self.save_locked()?;
+        Ok(true)
     }
 
     /// Collect the set of novel IDs currently held by running jobs across both
@@ -1459,6 +1637,48 @@ mod tests {
 
     use super::{JobType, PersistentQueue, QueueJob, QueueLane, stored_job_from_queue_job};
     use crate::db::inventory::MAX_YAML_SIZE_BYTES;
+
+    #[test]
+    fn recording_acquisition_details_keeps_subprocess_auto_convert_jobs() {
+        use crate::application::job_status::JobOutcomeReport;
+
+        for acquisition in [JobType::Download, JobType::Update] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("queue.yaml");
+            let web = PersistentQueue::new(&path).unwrap();
+            let acquisition_id = web.push(acquisition, "7").unwrap();
+            assert_eq!(web.pop().unwrap().id, acquisition_id);
+
+            // The child opens its own queue instance, just as web-mode
+            // download/update do when concurrency is enabled.
+            let subprocess = PersistentQueue::new(&path).unwrap();
+            let mut meta = Mapping::new();
+            meta.insert(Value::String("write_origin".into()), Value::String("fixture".into()));
+            let convert_id = subprocess.push_with_legacy(
+                JobType::Convert, "7", "convert", vec![Value::String("7".into())], meta,
+            ).unwrap();
+            assert!(web.job_view(&convert_id).is_none());
+
+            let report = JobOutcomeReport {
+                novel_id: 7, title: "fixture".into(), status: "ok".into(),
+                new_sections: Vec::new(), total_sections: 2, updated_count: 1,
+            };
+            assert!(web.record_execution_details(&acquisition_id, vec![report], None).unwrap());
+            // Both writes must survive a new process reading the snapshot.
+            let saved = PersistentQueue::new(&path).unwrap();
+            assert_eq!(saved.job_view(&convert_id).unwrap().state, "pending");
+            assert!(saved.job_view(&acquisition_id).unwrap().meta
+                .contains_key(Value::String(super::JOB_OUTCOME_META_KEY.into())));
+
+            web.complete(&acquisition_id).unwrap();
+            let convert = web.pop_for_lane(QueueLane::Secondary).unwrap();
+            assert_eq!(convert.id, convert_id);
+            assert_eq!(web.execution_spec(&convert_id).unwrap().meta
+                .get(Value::String("write_origin".into())), Some(&Value::String("fixture".into())));
+            web.complete(&convert_id).unwrap();
+            assert!(web.pop_for_lane(QueueLane::Secondary).is_none());
+        }
+    }
 
     #[test]
     fn clear_saves_without_relocking_deadlock() {

@@ -82,7 +82,19 @@ fn run(args: Args) -> Result<(), String> {
     narou_rs::native::application::recover_removals().map_err(|error| error.to_string())?;
     let services = NativeAppServices::new(std::sync::Arc::new(inventory))
         .map_err(|error| error.to_string())?;
-    let server = McpServer::new(&services.services.external_api);
+    // キューは別プロセス (`narou web`) が消費する。このプロセスは観察者
+    // なので、読み出しのたびに永続化された状態を読み直すアダプタを使う
+    // (そうしないと起動時点の状態のままに見える)。`narou web` が動いて
+    // いなければ投入したジョブは待機のまま残る — HTTP の v2 API と同じ
+    // 投入→状態確認のモデルで、実行はキューの消費側の役目。
+    let queue = narou_rs::queue::PersistentQueue::with_default()
+        .map_err(|error| error.to_string())?;
+    let external_jobs = narou_rs::native::external_jobs::NativeExternalJobService::observer(
+        std::sync::Arc::new(queue),
+        services.services.library.clone(),
+    );
+    let server = McpServer::new(&services.services.external_api)
+        .with_jobs(std::sync::Arc::new(external_jobs));
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

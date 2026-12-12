@@ -144,6 +144,7 @@ pub fn tab_for_setting(name: &str) -> Option<&'static str> {
         | "download.narou-api.user-agent"
         | "download.use-subdirectory"
         | "download.relay-sites"
+        | "download.browser-token"
         | "download.choices-of-digest-options"
         | "send.backup-bookmark"
         | "multiple-delimiter"
@@ -937,6 +938,18 @@ pub fn setting_variables() -> SettingVariables {
                     "none: リレーを使わない\n",
                     "ホスト名をカンマ区切り: そのサイト (サブドメイン含む) だけ失敗時にリレーを試す\n",
                     "force:<ホスト名>: 直接取得せず最初からリレー経由にする (検証用の一時切替)"
+                ),
+            ),
+        ),
+        (
+            "download.browser-token",
+            vis(
+                VarType::Boolean,
+                concat!(
+                    "サイトのブラウザ確認 (AWS WAF 等) でトークンを自動取得して再試行する (Native のみ)。\n",
+                    "同梱の narou_rs_login と Chromium 系ブラウザが必要。Linux の画面なし環境では ",
+                    "xvfb-run があれば仮想ディスプレイ上で自動起動します (CAPTCHA は自動処理しません)。\n",
+                    "環境変数 NAROU_RS_BROWSER_TOKEN が設定されている場合は環境変数が優先されます。"
                 ),
             ),
         ),

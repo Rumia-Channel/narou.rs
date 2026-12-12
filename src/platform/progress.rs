@@ -15,6 +15,19 @@ pub trait ProgressReporter: Send + Sync {
     fn inc(&self, delta: u64);
     fn set_message(&self, msg: &str);
     fn finish_with_message(&self, msg: &str);
+    /// Acquisition metadata for transports that expose machine-readable job
+    /// results. Terminal-only reporters do not allocate or retain anything.
+    #[allow(clippy::too_many_arguments)]
+    fn section_completed(
+        &self,
+        _novel_id: i64,
+        _title: &str,
+        _total: usize,
+        _next_section_index: usize,
+        _subtitle: &crate::downloader::SubtitleInfo,
+        _changed: bool,
+        _new_arrival: bool,
+    ) {}
     #[cfg(feature = "native-runtime")]
     fn println(&self, msg: &str) { eprintln!("{msg}"); }
 

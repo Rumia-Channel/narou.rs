@@ -316,6 +316,8 @@ mod tests {
             cancelled_job_ids: Arc::new(parking_lot::Mutex::new(HashSet::new())),
             library_backup: Arc::new(crate::web::library_backup::LibraryBackupState::new()),
             auto_update_scheduler: Arc::new(parking_lot::Mutex::new(None)),
+            job_outcomes: Default::default(),
+            job_progress: Default::default(),
         }
     }
 

@@ -1,4 +1,4 @@
-//! 外部公開 API (読み取り専用) の Worker 実装。
+//! 外部公開 API の Worker 実装 (v1 読み取り、v2 読み取り・ジョブ操作)。
 //!
 //! native `src/web/external.rs` と同じ契約:
 //!
@@ -9,14 +9,19 @@
 //! - `GET /api/v1/novels/{id}/epub` EPUB
 //! - `GET /api/v1/tags` タグ一覧
 //! - `POST /api/v1/mcp` MCP (JSON-RPC 2.0)
+//! - v2 は同じ読み取り経路に加え `POST /api/v2/jobs` と
+//!   `GET /api/v2/jobs/{id}` を公開する。
 //!
 //! 認証は Cloudflare Zero Trust (Access) の Service Token
 //! (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) を使う。Access を
 //! 設定していない Worker では narou の Bearer トークンを要求する。
 
 use narou_rs::application::external_api::{
-    parse_format, render, ExternalListRequest, OutputFormat, RenderOptions,
+    ExternalApiService, ExternalListRequest, ExternalMetadataSource, OutputFormat, RenderOptions,
+    parse_format, render,
 };
+use narou_rs::application::job_status::JobsCreateRequest;
+use narou_rs::application::job_status::ExternalJobService as _;
 use narou_rs::application::mcp::McpServer;
 use serde_json::{json, Value};
 use worker::{Env, Method, Request, Response};
@@ -104,19 +109,52 @@ pub async fn handle_settings(req: Request, env: Env) -> worker::Result<Response>
     Response::error("Not Found", 404)
 }
 
+/// 外部 API のバージョン前缀。似た名前の内部経路は含めない。
+pub(crate) fn api_prefix(path: &str) -> Option<&'static str> {
+    if path == "/api/v1" || path.starts_with("/api/v1/") {
+        Some("/api/v1")
+    } else if path == "/api/v2" || path.starts_with("/api/v2/") {
+        Some("/api/v2")
+    } else {
+        None
+    }
+}
+
 /// 外部 API は空のパス要素を無視する。HEAD の振り分けも同じ規則を使う。
 pub(crate) fn path_segments(path: &str) -> impl Iterator<Item = &str> {
-    path.strip_prefix("/api/v1").unwrap_or_default()
-        .split('/').filter(|part| !part.is_empty())
+    api_prefix(path)
+        .and_then(|prefix| path.strip_prefix(prefix))
+        .unwrap_or_default()
+        .split('/')
+        .filter(|part| !part.is_empty())
 }
 
 /// 外部公開 API の入口。
 pub async fn handle(req: Request, env: Env) -> worker::Result<Response> {
     let path = req.path();
-    if !(path == "/api/v1" || path.starts_with("/api/v1/")) {
+    let Some(prefix) = api_prefix(&path) else {
         return Response::error("Not Found", 404);
-    }
+    };
     let segments: Vec<&str> = path_segments(&path).collect();
+
+    if let Some(response) = authorize(&req, &env).await {
+        return response;
+    }
+    match segments.as_slice() {
+        [] => return api_index(&req).await,
+        ["jobs"] if prefix == "/api/v2" => return api_create_jobs(req, &env).await,
+        ["jobs", id] if prefix == "/api/v2" => return api_job_status(&req, &env, id).await,
+        ["novels"] => return api_novels(&req, &env).await,
+        ["tags"] => return api_tags(&req, &env).await,
+        ["novels", id] => return api_novel(&req, &env, id).await,
+        ["novels", _, "epub"] if prefix == "/api/v2"
+            && !matches!(req.method(), Method::Get | Method::Head) =>
+        {
+            return Response::error("Method Not Allowed", 405);
+        }
+        ["mcp"] | ["novels", _, "toc" | "epub" | "sections"] | ["novels", _, "sections", _] => {}
+        _ => return Response::error("Not Found", 404),
+    }
 
     let services = match crate::composition::build_read_services(&env).await {
         Ok(services) => services,
@@ -125,23 +163,56 @@ pub async fn handle(req: Request, env: Env) -> worker::Result<Response> {
             return json_error(503, "service_unavailable", None);
         }
     };
-    if let Some(response) = authorize(&req, &env, &services.app).await {
-        return response;
-    }
-
     match segments.as_slice() {
-        [] => api_index(&req).await,
-        ["novels"] => api_novels(&req, &env, &services.app).await,
-        ["tags"] => api_tags(&req, &env, &services.app).await,
         ["mcp"] => api_mcp(req, &env, &services.app).await,
-        ["novels", id] => api_novel(&req, &env, &services.app, id).await,
         ["novels", id, "toc"] => api_novel_toc(&req, &env, &services.app, id).await,
         ["novels", id, "epub"] => api_novel_epub(&req, &env, &services, id).await,
         ["novels", id, "sections"] => api_novel_sections(&req, &env, &services.app, id).await,
         ["novels", id, "sections", key] => {
             api_novel_section(&req, &env, &services.app, id, key).await
         }
-        _ => Response::error("Not Found", 404),
+        _ => unreachable!("content route selected above"),
+    }
+}
+
+/// 認証済みの外部ジョブ投入。計画・制限は native と、実行可否・凍結・
+/// 重複排除は既存の Worker runtime と共有する。
+async fn api_create_jobs(mut req: Request, env: &Env) -> worker::Result<Response> {
+    if req.method() != Method::Post {
+        return Response::error("Method Not Allowed", 405);
+    }
+    let body = req.bytes().await?;
+    let request: JobsCreateRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => {
+            return json_error(
+                400,
+                "bad_request",
+                Some(&format!("JSON を解釈できません: {error}")),
+            );
+        }
+    };
+    match crate::external_jobs::WorkerExternalJobService::new(env.clone())
+        .create_jobs(request).await
+    {
+        Ok(created) => Response::from_json(&created),
+        Err(error) => application_error(error),
+    }
+}
+
+/// 台帳の状態は primary から読む。reader でもこの経路は writer に転送する。
+async fn api_job_status(req: &Request, env: &Env, id: &str) -> worker::Result<Response> {
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return Response::error("Method Not Allowed", 405);
+    }
+    // パスに `%xx` が含まれる場合だけここで復号する (アダプタは復号済みの
+    // ID を受け取る)。
+    let decoded = percent_decode(id);
+    match crate::external_jobs::WorkerExternalJobService::new(env.clone())
+        .job_status(&decoded).await
+    {
+        Ok(status) => Response::from_json(&status),
+        Err(error) => application_error(error),
     }
 }
 
@@ -160,7 +231,6 @@ fn parse_id(value: &str) -> worker::Result<i64> {
 async fn authorize(
     req: &Request,
     env: &Env,
-    services: &narou_rs::application::AppServices,
 ) -> Option<worker::Result<Response>> {
     let client_id = crate::secrets::value(env, ACCESS_CLIENT_ID_SECRET).await;
     let client_secret = crate::secrets::value(env, ACCESS_CLIENT_SECRET_SECRET).await;
@@ -197,7 +267,14 @@ async fn authorize(
         }
     }
 
-    if !services.external_api.require_token().await {
+    let db = match super::metadata::primary_database(env) {
+        Ok(db) => db,
+        Err(_) => return Some(json_error(503, "service_unavailable", None)),
+    };
+    let settings = narou_rs::application::SettingsService::new(std::sync::Arc::new(
+        crate::d1_repository::D1SettingsStore::new(db.clone()),
+    ));
+    if !ExternalApiService::require_token(&settings).await {
         return None;
     }
     let Some(token) = bearer_token(req) else {
@@ -207,7 +284,10 @@ async fn authorize(
             Some("Bearer トークンが必要です (Authorization: Bearer <token>)"),
         ));
     };
-    match services.api_tokens.verify(&token).await {
+    let tokens = narou_rs::application::ApiTokenService::new(std::sync::Arc::new(
+        crate::api_tokens::D1ApiTokenStore::new(db),
+    ));
+    match tokens.verify(&token).await {
         Ok(true) => None,
         _ => Some(json_error(
             401,
@@ -344,21 +424,30 @@ fn respond(
 
 /// API の案内。
 async fn api_index(req: &Request) -> worker::Result<Response> {
-    let _ = req;
+    let is_v2 = api_prefix(&req.path()) == Some("/api/v2");
+    if is_v2 && !matches!(req.method(), Method::Get | Method::Head) {
+        return Response::error("Method Not Allowed", 405);
+    }
+    let prefix = if is_v2 { "/api/v2" } else { "/api/v1" };
+    let mut endpoints = vec![
+        json!({ "path": format!("{prefix}/novels"), "description": "一覧 (条件・並び替え・出力形式を選べる)" }),
+        json!({ "path": format!("{prefix}/novels/{{id}}"), "description": "作品 1 件の情報" }),
+        json!({ "path": format!("{prefix}/novels/{{id}}/toc"), "description": "作品 1 件の目次 (バーチャル小説は連結)" }),
+        json!({ "path": format!("{prefix}/novels/{{id}}/sections"), "description": "作品 1 件の全話の本文" }),
+        json!({ "path": format!("{prefix}/novels/{{id}}/sections/{{key}}"), "description": "作品 1 件の 1 話の本文" }),
+        json!({ "path": format!("{prefix}/novels/{{id}}/epub"), "description": "作品 1 件の EPUB" }),
+        json!({ "path": format!("{prefix}/tags"), "description": "タグの一覧" }),
+        json!({ "path": format!("{prefix}/mcp"), "description": "MCP (JSON-RPC 2.0) の窓口" }),
+    ];
+    if is_v2 {
+        endpoints.push(json!({ "path": "/api/v2/jobs", "description": "取得・更新ジョブの投入 (POST)" }));
+        endpoints.push(json!({ "path": "/api/v2/jobs/{id}", "description": "ジョブの状態・進捗・結果" }));
+    }
     Response::from_json(&json!({
         "name": "narou.rs external API",
         "version": env!("CARGO_PKG_VERSION"),
         "authentication": "Bearer",
-        "endpoints": [
-            { "path": "/api/v1/novels", "description": "一覧 (条件・並び替え・出力形式を選べる)" },
-            { "path": "/api/v1/novels/{id}", "description": "作品 1 件の情報" },
-            { "path": "/api/v1/novels/{id}/toc", "description": "作品 1 件の目次 (バーチャル小説は連結)" },
-            { "path": "/api/v1/novels/{id}/sections", "description": "作品 1 件の全話の本文" },
-            { "path": "/api/v1/novels/{id}/sections/{key}", "description": "作品 1 件の 1 話の本文" },
-            { "path": "/api/v1/novels/{id}/epub", "description": "作品 1 件の EPUB" },
-            { "path": "/api/v1/tags", "description": "タグの一覧" },
-            { "path": "/api/v1/mcp", "description": "MCP (JSON-RPC 2.0) の窓口" }
-        ],
+        "endpoints": endpoints,
         "formats": ["json", "jsonl", "xml"]
     }))
 }
@@ -367,7 +456,6 @@ async fn api_index(req: &Request) -> worker::Result<Response> {
 async fn api_novels(
     req: &Request,
     env: &Env,
-    services: &narou_rs::application::AppServices,
 ) -> worker::Result<Response> {
     if !matches!(req.method(), Method::Get | Method::Head) {
         return Response::error("Method Not Allowed", 405);
@@ -376,13 +464,9 @@ async fn api_novels(
         Ok(request) => request,
         Err(error) => return json_error(400, "bad_request", Some(error.message())),
     };
-    let hidden = if request.include_hidden {
-        None
-    } else {
-        crate::hidden::load_from_env(env).await.ok()
-    };
-    let mut scope = services.external_api.read_scope("external-list");
-    let result = match services.external_api.list(&mut scope, &request, hidden).await {
+    super::metadata::initialize_attributes(env).await?;
+    let repository = super::metadata::primary_novels(env)?;
+    match repository.list(&request).await {
         Ok(list) => {
             let document = list.to_json();
             respond(
@@ -395,18 +479,15 @@ async fn api_novels(
             )
         }
         Err(error) => application_error(error),
-    };
-    super::leased_response(result, scope).await
+    }
 }
 
 /// 作品 1 件。
 async fn api_novel(
     req: &Request,
     env: &Env,
-    services: &narou_rs::application::AppServices,
     id: &str,
 ) -> worker::Result<Response> {
-    let _ = env;
     if !matches!(req.method(), Method::Get | Method::Head) {
         return Response::error("Method Not Allowed", 405);
     }
@@ -418,8 +499,9 @@ async fn api_novel(
         Ok(format) => format,
         Err(response) => return response,
     };
-    let mut scope = services.external_api.read_scope("external-novel");
-    let result = match services.external_api.novel(&mut scope, id).await {
+    super::metadata::initialize_attributes(env).await?;
+    let repository = super::metadata::primary_novels(env)?;
+    match repository.novel(id).await {
         Ok(novel) => {
             let document = serde_json::to_value(&novel).unwrap_or(Value::Null);
             respond(
@@ -432,8 +514,7 @@ async fn api_novel(
             )
         }
         Err(error) => application_error(error),
-    };
-    super::leased_response(result, scope).await
+    }
 }
 
 /// 目次。
@@ -569,9 +650,7 @@ async fn api_novel_epub(
 async fn api_tags(
     req: &Request,
     env: &Env,
-    services: &narou_rs::application::AppServices,
 ) -> worker::Result<Response> {
-    let _ = env;
     if !matches!(req.method(), Method::Get | Method::Head) {
         return Response::error("Method Not Allowed", 405);
     }
@@ -579,16 +658,18 @@ async fn api_tags(
         Ok(format) => format,
         Err(response) => return response,
     };
-    let mut scope = services.external_api.read_scope("external-tags");
-    let result = match services.external_api.tags(&mut scope).await {
+    // 一覧・作品情報と同じく、タグ集計の前にも旧データの属性分類を
+    // 初期化する (読み取り専用 reader では no-op)。
+    super::metadata::initialize_attributes(env).await?;
+    let repository = super::metadata::primary_novels(env)?;
+    match repository.tags().await {
         Ok(tags) => {
             let document = serde_json::to_value(&tags).unwrap_or(Value::Null);
             // タグ一覧は 1 件ずつ並べる (JSON Lines も XML も 1 タグ = 1 要素)。
             respond(format, &document, "tags", &[], "tag", document.as_array().map(Vec::as_slice))
         }
         Err(error) => application_error(error),
-    };
-    super::leased_response(result, scope).await
+    }
 }
 
 /// MCP の窓口。
@@ -616,10 +697,13 @@ async fn api_mcp(
             .with_status(400));
         }
     };
-    let hidden = crate::hidden::load_from_env(env).await.ok();
-    let server = McpServer::new(&services.external_api);
+    // MCP の一覧・タグ集計も HTTP の /api/v1/novels と同じく、旧データの
+    // 属性分類を初期化してから応答する (読み取り専用 reader では no-op)。
+    super::metadata::initialize_attributes(env).await?;
+    let server = McpServer::new(&services.external_api)
+        .with_jobs(std::sync::Arc::new(crate::external_jobs::WorkerExternalJobService::new(env.clone())));
     let mut scope = services.external_api.read_scope("mcp-content");
-    let result = match server.handle(&mut scope, &request, hidden).await {
+    let result = match server.handle(&mut scope, &request, None).await {
         Some(response) => Ok(Response::from_json(&response)?),
         // 通知 (id なし) には応答しない。native と同じく 202 を返す。
         None => Ok(Response::from_bytes(Vec::new())?.with_status(202)),
