@@ -125,7 +125,8 @@ pub(crate) async fn build_epub_with_services(
     let context = narou_rs::application::messages::MessageContext::new(push_sink.clone(), debug);
     push_sink.run(context.scope(async {
         let mut cleanup = StageCleanup { store: services.assets.clone(), keys: Vec::new(), scratch: epub_lite::ImageScratch::default() };
-        let cached = if !is_virtual && crate::convert::keep_converted_text_with(&local_map) {
+        let order = narou_rs::application::epub_order::load(access.read().map_err(stream_error)?, &keys).await.map_err(stream_error)?;
+        let cached = if !is_virtual && order.is_none() && crate::convert::keep_converted_text_with(&local_map) {
             ConvertedText::from_stored(services.assets.clone(), access.read().map_err(stream_error)?, keys.converted_text()).await.map_err(stream_error)?
         } else { None };
         let mut illustration_sources = BTreeMap::new();
@@ -136,9 +137,11 @@ pub(crate) async fn build_epub_with_services(
         } else {
             let converted = if is_virtual {
                 let persistence = narou_rs::downloader::persistence::PersistenceService::new(services.objects.clone());
-                let book = crate::virtual_novels::load_book(scope.clone(), &services.db.primary_view(), &record, services.novels.as_ref(), &persistence).await.map_err(stream_error)?;
+                let book = crate::virtual_novels::load_book(scope.clone(), &services.db.primary_view(), &record, services.novels.as_ref(), &persistence, order.as_ref()).await.map_err(stream_error)?;
                 illustration_sources = book.illustrations;
                 services.conversion.convert_source(&mut access, &record, book.toc, book.sections, false).await
+            } else if let Some(order) = order.filter(|o| o.is_custom()) {
+                services.conversion.convert_ordered_epub(&mut access, &record, &order).await
             } else { services.conversion.convert_only(&mut access, &record).await }.map_err(stream_error)?;
             cleanup.keys.push(converted.source.key.clone());
             (converted.source, converted.settings)

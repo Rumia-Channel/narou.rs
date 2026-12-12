@@ -30,6 +30,12 @@ impl NovelContentService {
         self.objects.as_ref()
     }
 
+    /// Guarded writes (fence capture, guarded small updates) need the shared
+    /// `Arc` — `object_store` only lends the trait object.
+    pub(super) fn objects(&self) -> &Arc<dyn ObjectStore> {
+        &self.objects
+    }
+
     /// The first lookup discovers only the namespace. Ordinary metadata is
     /// re-read under the original admission and validated again after await.
     pub async fn read_record(

@@ -14,7 +14,7 @@ const MENU_STYLE_KEY = 'menu_style';
 const DEFAULT_COMMANDS = [
   'setting', 'diff', 'edit_tag', 'hidden_toggle', 'divider',
   'freeze_toggle', 'update', 'update_force', 'send', 'divider',
-  'remove', 'convert', 'inspect', 'divider', 'folder', 'backup', 'download_force',
+  'remove', 'convert', 'epub_order', 'inspect', 'divider', 'folder', 'backup', 'download_force',
   'mail', 'author_comments',
 ];
 const MENU_ITEMS = [
@@ -29,6 +29,7 @@ const MENU_ITEMS = [
   { label: '送信', command: 'send' },
   { label: '削除', command: 'remove' },
   { label: '変換', command: 'convert' },
+  { label: 'EPUB話順を編集', command: 'epub_order' },
   { label: '調査状況ログを表示', command: 'inspect' },
   { label: '保存フォルダを開く', command: 'folder' },
   { label: 'バックアップを作成', command: 'backup' },
@@ -47,6 +48,7 @@ const MENU_COMMAND_HANDLERS = {
   send: () => actionHandlers.sendSingle?.(contextTarget),
   remove: () => actionHandlers.removeSingle?.(contextTarget),
   convert: () => actionHandlers.convertSingle?.(contextTarget),
+  epub_order: () => actionHandlers.epubOrder?.(contextTarget),
   inspect: () => actionHandlers.inspectSingle?.(contextTarget),
   folder: () => actionHandlers.folderSingle?.(contextTarget),
   backup: () => actionHandlers.backupSingle?.(contextTarget),

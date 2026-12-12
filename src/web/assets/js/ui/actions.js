@@ -664,6 +664,28 @@ export function bindActions() {
       showNotification(error.message || '並べ替えに失敗しました', 'error');
     }
   });
+  on('action-option-epub-order', async () => {
+    const ids = getSelectedIdsInDisplayOrder();
+    if (ids.length === 1) {
+      await openEpubOrderModal(ids[0]);
+      return;
+    }
+    if (!ids.length) {
+      showNotification(t('epubOrderPickOne'), 'error');
+      return;
+    }
+    const chosen = await selectDialog({
+      title: t('epubOrderTitle'),
+      message: t('epubOrderPickOne'),
+      value: String(ids[0]),
+      options: ids.map((id) => {
+        const novel = (State.novels || []).find((n) => String(n.id) === String(id));
+        return { value: String(id), label: `${id} ${novel?.title || ''}` };
+      }),
+    });
+    if (chosen === null || chosen === undefined || chosen === '') return;
+    await openEpubOrderModal(chosen);
+  });
   on('action-option-virtual-convert', async () => {
     try {
       const virtuals = await fetchVirtualNovels();
@@ -719,6 +741,10 @@ export function bindActions() {
   on('virtual-order-close', () => closeModal(document.getElementById('virtual-order-modal')));
   on('virtual-order-cancel', () => closeModal(document.getElementById('virtual-order-modal')));
   on('virtual-order-save', saveVirtualOrder);
+  on('epub-order-close', () => closeEpubOrderModal());
+  on('epub-order-cancel', () => closeEpubOrderModal());
+  on('epub-order-save', saveEpubOrder);
+  on('epub-order-reset', resetEpubOrder);
   on('hidden-cancel', () => closeModal(document.getElementById('hidden-modal')));
   on('hidden-novel-add', () => addHiddenValue('novels', 'hidden-novel-input'));
   on('hidden-tag-add', () => addHiddenValue('tags', 'hidden-tag-input'));
@@ -1390,6 +1416,7 @@ export function bindActions() {
       );
       if (!popup) window.location.href = '/novels/' + id + '/author_comments';
     },
+    epubOrder: (id) => openEpubOrderModal(id),
     refreshTags: () => refreshTags(),
     tagColorChanged: () => refreshOpenTagEditor(),
     refreshList: () => refreshList(),
@@ -2521,6 +2548,322 @@ async function saveVirtualOrder() {
     await refreshList();
   } catch (error) {
     showNotification(error.message || '並べ替えに失敗しました', 'error');
+  }
+}
+
+/* ===== EPUB episode order modal =====
+ *
+ * GET  /api/novels/{id}/epub_order            -> EpubOrderView
+ *   { id, title, custom, revision, episodes: [ { position, member_id,
+ *     member_title, index, subtitle, chapter } ] }  (episodes は現在の表示順、
+ *     position は元の掲載順の 1 始まり番号)
+ * POST /api/novels/{id}/epub_order
+ *   { revision, order: [positions...] }  -> 更新後の EpubOrderView
+ *   { revision, reset: true }            -> 同上 (掲載順へ戻す)
+ * revision が古い (他で順序が変わった) ときは 409。
+ */
+
+let epubOrderState = null;
+let epubOrderDragIndex = null;
+
+function epubOrderModalEl() {
+  return document.getElementById('epub-order-modal');
+}
+
+function closeEpubOrderModal() {
+  epubOrderState = null;
+  epubOrderDragIndex = null;
+  closeModal(epubOrderModalEl());
+}
+
+function setEpubOrderError(message) {
+  const el = document.getElementById('epub-order-error');
+  if (!el) return;
+  el.textContent = message || '';
+  el.classList.toggle('hide', !message);
+}
+
+function applyEpubOrderView(view) {
+  epubOrderState = {
+    id: view.id,
+    title: view.title || `ID:${view.id}`,
+    revision: typeof view.revision === 'string' ? view.revision : '',
+    custom: view.custom === true,
+    episodes: Array.isArray(view.episodes) ? view.episodes.slice() : [],
+    dirty: false,
+    busy: false,
+  };
+  setEpubOrderError('');
+  renderEpubOrderList();
+}
+
+async function reloadEpubOrder() {
+  const state = epubOrderState;
+  if (!state) return;
+  const view = await fetchJson(`/api/novels/${state.id}/epub_order`);
+  applyEpubOrderView(view);
+}
+
+async function openEpubOrderModal(novelId) {
+  const modal = epubOrderModalEl();
+  if (!modal) return;
+  epubOrderState = null;
+  epubOrderDragIndex = null;
+  modal.classList.remove('hide');
+  setEpubOrderError('');
+  const summary = document.getElementById('epub-order-summary');
+  if (summary) summary.textContent = t('epubOrderLoading');
+  const list = document.getElementById('epub-order-list');
+  if (list) list.replaceChildren();
+  try {
+    const view = await fetchJson(`/api/novels/${novelId}/epub_order`);
+    if (modal.classList.contains('hide')) return;
+    applyEpubOrderView(view);
+  } catch (error) {
+    if (modal.classList.contains('hide')) return;
+    if (summary) summary.textContent = '';
+    setEpubOrderError(error.message || t('epubOrderLoadFailed'));
+  }
+}
+
+function renderEpubOrderList() {
+  const state = epubOrderState;
+  const list = document.getElementById('epub-order-list');
+  const summary = document.getElementById('epub-order-summary');
+  if (!state || !list) return;
+
+  const distinctMembers = new Set(state.episodes.map((ep) => ep.member_title || ep.member_id));
+  const showMember = distinctMembers.size > 1
+    || state.episodes.some((ep) => ep.member_title && ep.member_title !== state.title);
+  const orderLabel = state.custom ? t('epubOrderCustom') : t('epubOrderSourceOrder');
+  const dirtyLabel = state.dirty ? ` — ${t('epubOrderDirty')}` : '';
+  if (summary) {
+    summary.textContent = `${state.title} — ${state.episodes.length}${t('epubOrderCount')} / ${orderLabel}${dirtyLabel}`;
+  }
+
+  list.replaceChildren();
+  if (!state.episodes.length) {
+    const empty = document.createElement('p');
+    empty.className = 'hidden-empty';
+    empty.textContent = t('epubOrderEmpty');
+    list.appendChild(empty);
+    return;
+  }
+
+  state.episodes.forEach((ep, index) => {
+    const row = document.createElement('div');
+    row.className = 'hidden-item epub-order-row';
+    row.draggable = true;
+
+    const handle = document.createElement('span');
+    handle.className = 'material-symbols-outlined epub-order-handle';
+    handle.textContent = 'drag_indicator';
+    handle.title = t('epubOrderDrag');
+    row.appendChild(handle);
+
+    const num = document.createElement('span');
+    num.className = 'epub-order-num';
+    num.textContent = `#${ep.position}`;
+    num.title = t('epubOrderSourceNum');
+    row.appendChild(num);
+
+    if (showMember && ep.member_title) {
+      const member = document.createElement('span');
+      member.className = 'epub-order-member';
+      member.textContent = ep.member_title;
+      member.title = ep.member_title;
+      row.appendChild(member);
+    }
+
+    const title = document.createElement('span');
+    title.className = 'epub-order-title';
+    const head = [ep.index, ep.subtitle].filter(Boolean).join(' ');
+    title.textContent = ep.chapter ? `${head} (${ep.chapter})` : head;
+    title.title = title.textContent;
+    row.appendChild(title);
+
+    // 遠距離移動: 移動先の表示番号 (1..N) を入れて → または Enter で移動
+    const jumpWrap = document.createElement('span');
+    jumpWrap.className = 'epub-order-jump-row';
+    const jump = document.createElement('input');
+    jump.className = 'epub-order-jump';
+    jump.type = 'text';
+    jump.inputMode = 'numeric';
+    jump.setAttribute('aria-label', t('epubOrderMoveTo'));
+    const jumpBtn = document.createElement('button');
+    jumpBtn.type = 'button';
+    jumpBtn.className = 'btn btn-default btn-sm';
+    jumpBtn.textContent = '→';
+    jumpBtn.title = t('epubOrderMoveTo');
+    const doJump = () => {
+      const target = Number.parseInt(jump.value, 10);
+      if (!Number.isInteger(target) || target < 1 || target > state.episodes.length) return;
+      jump.value = '';
+      moveEpubOrderEpisodeTo(index, target - 1);
+    };
+    jumpBtn.addEventListener('click', doJump);
+    jump.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        doJump();
+      }
+    });
+    jumpWrap.appendChild(jump);
+    jumpWrap.appendChild(jumpBtn);
+    row.appendChild(jumpWrap);
+
+    const up = document.createElement('button');
+    up.type = 'button';
+    up.className = 'btn btn-default btn-sm';
+    up.textContent = '↑';
+    up.title = t('epubOrderUp');
+    up.disabled = index === 0;
+    up.addEventListener('click', () => {
+      if (index === 0) return;
+      [state.episodes[index - 1], state.episodes[index]] = [state.episodes[index], state.episodes[index - 1]];
+      state.dirty = true;
+      renderEpubOrderList();
+    });
+    row.appendChild(up);
+
+    const down = document.createElement('button');
+    down.type = 'button';
+    down.className = 'btn btn-default btn-sm';
+    down.textContent = '↓';
+    down.title = t('epubOrderDown');
+    down.disabled = index === state.episodes.length - 1;
+    down.addEventListener('click', () => {
+      if (index === state.episodes.length - 1) return;
+      [state.episodes[index + 1], state.episodes[index]] = [state.episodes[index], state.episodes[index + 1]];
+      state.dirty = true;
+      renderEpubOrderList();
+    });
+    row.appendChild(down);
+
+    row.addEventListener('dragstart', (e) => {
+      epubOrderDragIndex = index;
+      row.classList.add('epub-order-dragging');
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(index));
+    });
+    row.addEventListener('dragend', () => {
+      epubOrderDragIndex = null;
+      row.classList.remove('epub-order-dragging');
+      clearEpubOrderDropMarks();
+    });
+    row.addEventListener('dragover', (e) => {
+      if (epubOrderDragIndex === null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'move';
+      clearEpubOrderDropMarks();
+      const rect = row.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      row.classList.add(after ? 'epub-order-drop-after' : 'epub-order-drop-before');
+    });
+    row.addEventListener('dragleave', () => {
+      row.classList.remove('epub-order-drop-before', 'epub-order-drop-after');
+    });
+    row.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const from = epubOrderDragIndex;
+      clearEpubOrderDropMarks();
+      if (from === null) return;
+      const rect = row.getBoundingClientRect();
+      const after = e.clientY > rect.top + rect.height / 2;
+      moveEpubOrderEpisodeBefore(from, after ? index + 1 : index);
+    });
+
+    list.appendChild(row);
+  });
+}
+
+// 最終表示位置 (0 始まり) へ移動。「N 番目へ移動」の操作。
+function moveEpubOrderEpisodeTo(from, targetIndex) {
+  const eps = epubOrderState?.episodes;
+  if (!eps || from === targetIndex) return;
+  const [item] = eps.splice(from, 1);
+  eps.splice(Math.min(Math.max(targetIndex, 0), eps.length), 0, item);
+  epubOrderState.dirty = true;
+  renderEpubOrderList();
+}
+
+// 元の配列の insertBefore 番目の「前」に挿入 (DnD の中点ルール)。
+function moveEpubOrderEpisodeBefore(from, insertBefore) {
+  const eps = epubOrderState?.episodes;
+  if (!eps) return;
+  const [item] = eps.splice(from, 1);
+  let target = insertBefore;
+  if (target > from) target -= 1;
+  eps.splice(Math.min(Math.max(target, 0), eps.length), 0, item);
+  epubOrderState.dirty = true;
+  renderEpubOrderList();
+}
+
+function clearEpubOrderDropMarks() {
+  document
+    .querySelectorAll('#epub-order-list .epub-order-drop-before, #epub-order-list .epub-order-drop-after')
+    .forEach((el) => el.classList.remove('epub-order-drop-before', 'epub-order-drop-after'));
+}
+
+// revision が古い (他で順序が変わった) ときは 409。最新を読み込み直してから知らせる
+// (reload 内部の applyEpubOrderView がエラー行を消すため、表示は reload の後)。
+async function handleEpubOrderError(error) {
+  if (error && error.status === 409) {
+    try {
+      await reloadEpubOrder();
+      setEpubOrderError(t('epubOrderStale'));
+    } catch (reloadError) {
+      setEpubOrderError(`${t('epubOrderStale')} ${reloadError.message || t('epubOrderLoadFailed')}`);
+    }
+    return;
+  }
+  setEpubOrderError((error && error.message) || t('epubOrderSaveFailed'));
+}
+
+async function saveEpubOrder() {
+  const state = epubOrderState;
+  if (!state || state.busy) return;
+  if (!state.dirty) {
+    closeEpubOrderModal();
+    showNotification(t('epubOrderNoChange'), 'info');
+    return;
+  }
+  state.busy = true;
+  try {
+    const view = await postJson(`/api/novels/${state.id}/epub_order`, {
+      revision: state.revision,
+      order: state.episodes.map((ep) => ep.position),
+    });
+    applyEpubOrderView(view);
+    closeEpubOrderModal();
+    showNotification(t('epubOrderSaved'), 'success');
+  } catch (error) {
+    state.busy = false;
+    await handleEpubOrderError(error);
+  }
+}
+
+async function resetEpubOrder() {
+  const state = epubOrderState;
+  if (!state || state.busy) return;
+  const ok = await confirmDialog({
+    title: t('epubOrderResetTitle'),
+    message: `${state.title} — ${t('epubOrderResetConfirm')}`,
+    okLabel: t('epubOrderReset'),
+    danger: true,
+  });
+  if (!ok || epubOrderState !== state) return;
+  state.busy = true;
+  try {
+    const view = await postJson(`/api/novels/${state.id}/epub_order`, {
+      revision: state.revision,
+      reset: true,
+    });
+    applyEpubOrderView(view);
+    showNotification(t('epubOrderResetDone'), 'success');
+  } catch (error) {
+    state.busy = false;
+    await handleEpubOrderError(error);
   }
 }
 

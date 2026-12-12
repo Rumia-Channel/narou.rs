@@ -187,7 +187,24 @@ impl PersistenceService {
     /// authoritative digests; mutable/legacy stores re-read their bytes. The
     /// consumer must not publish a partial result before successful EOF.
     pub fn stream_sections_snapshot(&self, lease: NovelReadLease, keys: NovelObjectKeys, toc: TocFile) -> SectionStream {
-        let expected_toc = serialize_toc(&toc).map(|text| <[u8; 32]>::from(Sha256::digest(text.as_bytes())));
+        let expected = serialize_toc(&toc).map(|text| Sha256::digest(text.as_bytes()).into());
+        Self::snapshot_stream(lease, keys, toc, expected, false)
+    }
+
+    pub(crate) fn stream_reordered_snapshot(
+        &self, lease: NovelReadLease, keys: NovelObjectKeys, toc: &mut TocFile,
+        reorder: impl FnOnce(&mut [SubtitleInfo]),
+    ) -> SectionStream {
+        // EOF must verify the original TOC, not the presentation order.
+        let expected = serialize_toc(toc).map(|text| Sha256::digest(text.as_bytes()).into());
+        reorder(&mut toc.subtitles);
+        Self::snapshot_stream(lease, keys, toc.clone(), expected, true)
+    }
+
+    fn snapshot_stream(
+        lease: NovelReadLease, keys: NovelObjectKeys, toc: TocFile,
+        expected_toc: Result<[u8; 32]>, reordered: bool,
+    ) -> SectionStream {
         // 先読みバッファ: canonical キーを `SECTION_SNAPSHOT_READ_BATCH` 件 /
         // `SECTION_SNAPSHOT_BUFFER_BYTES` までまとめ読みし、ミス分だけ
         // legacy fallback を逐次プローブする。リース側のまとめ読み
@@ -195,7 +212,7 @@ impl PersistenceService {
         // セクションあたりの制御面往復を消せる。
         Box::pin(futures::stream::try_unfold(
             (lease, keys, toc, expected_toc, 0usize, Vec::<ObjectFingerprint>::new(), std::collections::VecDeque::<(usize, Option<(ObjectKey, Vec<u8>)>)>::new()),
-            |(mut lease, keys, toc, expected_toc, mut position, mut fingerprints, mut buffer)| async move {
+            move |(mut lease, keys, toc, expected_toc, mut position, mut fingerprints, mut buffer)| async move {
                 let result: Result<Option<SectionFile>> = async {
                     let expected = expected_toc.as_ref().map_err(|error| NarouError::Platform(error.to_string()))?;
                     if buffer.is_empty() && position < toc.subtitles.len() {
@@ -233,7 +250,11 @@ impl PersistenceService {
                             NarouError::Io(std::io::Error::new(std::io::ErrorKind::NotFound,
                                 format!("section file not found: expected '{}' in {}/本文", section_filename(subtitle), keys.prefix())))
                         })?;
-                        let section = deserialize_section(&bytes)?;
+                        let mut section = deserialize_section(&bytes)?;
+                        if reordered {
+                            section.chapter.clone_from(&subtitle.chapter);
+                            section.subchapter.clone_from(&subtitle.subchapter);
+                        }
                         if !section_matches_generation(&section, subtitle) {
                             return Err(NarouError::Platform(format!("section generation changed during conversion: {key}")));
                         }

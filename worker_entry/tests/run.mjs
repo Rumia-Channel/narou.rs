@@ -183,8 +183,9 @@ dev = spawn(
     });
     exitCode = tagSequence.status ?? 1;
   }
-  for (const name of ["list_snapshot.mjs", "freeze.mjs", "virtual_attributes.mjs", "virtual_membership.mjs", "virtual_updates.mjs"]) {
-    if (exitCode !== 0 || testPattern) break;
+  for (const name of ["list_snapshot.mjs", "freeze.mjs", "virtual_attributes.mjs", "virtual_membership.mjs", "virtual_updates.mjs", "epub_order.mjs"]) {
+    if (exitCode !== 0) break;
+    if (testPattern && !new RegExp(testPattern).test(name)) continue;
     const virtual = spawnSync(process.execPath, [join(here, name)], {
       cwd: root, stdio: "inherit",
       env: {

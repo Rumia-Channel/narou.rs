@@ -1169,7 +1169,7 @@ impl NovelConverter {
         let toc: crate::downloader::TocFile =
             serde_yaml::from_str(&toc_content).map_err(NarouError::Yaml)?;
 
-        let toc_object = crate::downloader::TocObject {
+        let mut toc_object = crate::downloader::TocObject {
             title: toc.title,
             author: toc.author,
             toc_url: toc.toc_url,
@@ -1178,9 +1178,17 @@ impl NovelConverter {
             novel_type: toc.novel_type,
         };
 
+        // The saved EPUB order applies to ebook outputs only. Text output
+        // (Device::Text and the txt sidecar below) stays in source order.
+        let epub_order = if device == device::Device::Text {
+            None
+        } else {
+            crate::application::epub_order::from_snapshot(novel_dir)?
+        };
+
         self.display_header(_id, &toc_object.title);
 
-        let sections = load_sections_from_dir(novel_dir, &toc_object.subtitles)?;
+        let mut sections = load_sections_from_dir(novel_dir, &toc_object.subtitles)?;
 
         let previous_device = self.target_device;
         self.target_device = Some(device);
@@ -1204,6 +1212,26 @@ impl NovelConverter {
         // under the original operation fence, not from this private renderer.
         self.inspect_converted_text(&aozora_text)?;
 
+        // A saved custom order re-renders the ebook source only: the published
+        // txt and `converted_text` output stay in source order.
+        let original = if let Some(order) = epub_order.as_ref().filter(|order| order.is_custom()) {
+            drop(aozora_text);
+            order_sections_for_epub(order, _id, &mut toc_object, &mut sections);
+            let progress = self.progress.take();
+            self.target_device = Some(device);
+            let ordered = self.convert_novel_inner(Some(_id), &toc_object, &sections, record.as_deref());
+            self.target_device = previous_device;
+            self.progress = progress;
+            // Both engines derive the output name from the input stem.
+            // Keep the usual name during conversion in this private snapshot.
+            let original = txt_path.with_extension("source.txt");
+            std::fs::rename(&txt_path, &original)?;
+            std::fs::write(&txt_path, ordered?)?;
+            Some(original)
+        } else {
+            None
+        };
+
         self.display_footer();
 
         let output_manager = device::OutputManager::new(device)
@@ -1220,14 +1248,19 @@ impl NovelConverter {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("output");
-        let final_path = output_manager.convert_file(
+        let output = output_manager.convert_file(
             &txt_path,
             novel_dir,
             base_name,
             self.settings.enable_illust,
-        )?;
-
-        Ok(final_path)
+        );
+        if let Some(original) = original {
+            if device == device::Device::Ibunko {
+                std::fs::rename(&txt_path, txt_path.with_extension("ordered.txt"))?;
+            }
+            std::fs::rename(original, txt_path)?;
+        }
+        output
     }
 
     #[cfg(feature = "native-runtime")]
@@ -1562,6 +1595,21 @@ pub(crate) fn load_sections_from_dir(
     }
 
     Ok(sections)
+}
+
+/// Keep the loaded bodies aligned with the TOC while moving chapter breaks.
+#[cfg(feature = "native-runtime")]
+pub(crate) fn order_sections_for_epub(
+    order: &crate::application::epub_order::SavedOrder,
+    member_id: i64,
+    toc: &mut crate::downloader::TocObject,
+    sections: &mut [crate::downloader::SectionFile],
+) {
+    order.apply(member_id, &mut toc.subtitles, |a, b| sections.swap(a, b));
+    for (section, subtitle) in sections.iter_mut().zip(&toc.subtitles) {
+        section.chapter.clone_from(&subtitle.chapter);
+        section.subchapter.clone_from(&subtitle.subchapter);
+    }
 }
 
 #[cfg(feature = "native-runtime")]

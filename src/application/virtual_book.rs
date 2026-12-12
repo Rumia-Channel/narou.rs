@@ -183,6 +183,7 @@ pub async fn load(
     members: &[i64],
     repository: &dyn NovelRepository,
     persistence: &PersistenceService,
+    order: Option<&super::epub_order::SavedOrder>,
 ) -> Result<VirtualBook> {
     if members.is_empty() {
         return Err(NarouError::InvalidTarget("バーチャル小説にメンバーがありません".into()));
@@ -192,6 +193,9 @@ pub async fn load(
     let mut subtitles = Vec::new();
     let mut references = Vec::new();
     let mut tocs = Vec::new();
+    let order = order.filter(|o| o.is_custom());
+    let mut episode_keys = Vec::new();
+    let mut owners = Vec::new();
     let mut sources: BTreeMap<ObjectKey, String> = BTreeMap::new();
     for id in members {
         let member = &records[id];
@@ -206,6 +210,10 @@ pub async fn load(
         let image_index = persistence.load_cache(&mut scope.lease_for(&prefix).await?, &keys).await?;
         let mut aliases = BTreeMap::new();
         let member_start = references.len();
+        if order.is_some() {
+            episode_keys.extend(super::epub_order::member_keys(*id, &toc.subtitles));
+            owners.resize(owners.len() + toc.subtitles.len(), *id);
+        }
         for (position, mut subtitle) in toc.subtitles.into_iter().enumerate() {
             let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
             let bytes = scope.read_small(&prefix, &key).await?
@@ -255,6 +263,24 @@ pub async fn load(
         let aliases = Arc::new(aliases);
         for reference in &mut references[member_start..] {
             reference.aliases = aliases.clone();
+        }
+    }
+    if let Some(order) = order {
+        // Move the immutable body reference and its image aliases with each
+        // episode. Only the synthetic book index and chapter breaks change.
+        order.reorder(&episode_keys, |a, b| {
+            subtitles.swap(a, b);
+            references.swap(a, b);
+            owners.swap(a, b);
+        });
+        let mut previous = None;
+        for (i, ((subtitle, reference), owner)) in subtitles.iter_mut().zip(&mut references).zip(owners).enumerate() {
+            subtitle.index = (i + 1).to_string();
+            subtitle.chapter.clear();
+            if previous != Some(owner) { subtitle.chapter.clone_from(&records[&owner].title); }
+            reference.index.clone_from(&subtitle.index);
+            reference.chapter.clone_from(&subtitle.chapter);
+            previous = Some(owner);
         }
     }
     Ok((subtitles, references, tocs, sources))
@@ -423,7 +449,7 @@ mod tests {
             save_member(&store, &two, "second body").await;
             let repository = MemoryNovelRepository::from_records(vec![one, two]);
             let persistence = PersistenceService::new(store);
-            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[2, 1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[2, 1], &repository, &persistence, None).await.unwrap();
             let first = book.sections.next().await.unwrap().unwrap();
             assert_eq!((first.index.as_str(), first.chapter.as_str(), first.element.body.as_str()), ("1", "Book 2", "second body"));
             assert_eq!(first.element.introduction, "member introduction");
@@ -451,14 +477,14 @@ mod tests {
             store.write_small(&key, crate::downloader::persistence::serialize_section(&section).unwrap().into_bytes()).await.unwrap();
             let repository = MemoryNovelRepository::from_records(vec![member]);
             let persistence = PersistenceService::new(store.clone());
-            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             // Even a writer that forgot to bump download_revision cannot cause
             // a mixed response: the prepared reference pins actual content.
             section.element.body = "replacement".into();
             store.write_small(&key, crate::downloader::persistence::serialize_section(&section).unwrap().into_bytes()).await.unwrap();
             assert!(book.sections.next().await.unwrap().is_err());
 
-            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "virtual-test"), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             assert!(book.sections.next().await.unwrap().is_ok());
             let mut changed_toc = toc;
             changed_toc.title = "new generation".into();
@@ -480,7 +506,7 @@ mod tests {
             let repository = MemoryNovelRepository::from_records(vec![member]);
             let persistence = PersistenceService::new(store.clone());
             let mut scope = NovelReadScope::new(persistence.objects(), "virtual-epub");
-            let mut book = load(scope.clone(), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(scope.clone(), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             assert!(book.sections.next().await.unwrap().unwrap().element.body.contains("old body"));
             assert!(book.sections.next().await.is_none());
             assert_eq!(store.gate_info(&prefix).await.unwrap().pending_readers, 1);
@@ -554,7 +580,7 @@ mod tests {
                 inner: MemoryNovelRepository::from_records(vec![member]), objects: objects.clone(), replaced: AtomicBool::new(false),
             };
             let persistence = PersistenceService::new(objects);
-            let mut book = load(NovelReadScope::new(persistence.objects(), "current-member-test"), &record(9, "小説"), &[1], &repository, &persistence).await.unwrap();
+            let mut book = load(NovelReadScope::new(persistence.objects(), "current-member-test"), &record(9, "小説"), &[1], &repository, &persistence, None).await.unwrap();
             assert_eq!(book.toc.subtitles[0].chapter, "Current member title");
             let section = book.sections.next().await.unwrap().unwrap();
             assert_eq!(section.chapter, "Current member title");

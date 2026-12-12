@@ -275,7 +275,7 @@ impl ConversionInputs {
         let revision = fence.gate_info(lease.prefix()).await?.content_revision;
         let directory = tempfile::Builder::new().prefix(".narou-snapshot-").tempdir_in(root)?;
         let prefix = crate::platform::ObjectKey::try_new(lease.prefix().as_ref())?;
-        for name in ["toc.yaml", "setting.ini", "replace.txt", "converter.yaml", ".illustration_cache.yaml"] {
+        for name in ["toc.yaml", "setting.ini", "replace.txt", "converter.yaml", ".illustration_cache.yaml", crate::application::epub_order::FILE_NAME] {
             copy_asset(objects, lease, &prefix.join(name)?, &directory.path().join(name), None).await?;
         }
         lease.validate().await?;
