@@ -66,7 +66,7 @@ async fn check_plan(backend:&WorkerTransferBackend,spec:&PublicationSpec,row:&Ta
             let(rev,content)=backend.revision(live.id).await?;
             if spec.target.record_revision.as_deref()!=Some(&rev)||spec.target.content_revision.as_deref()!=Some(&content){return Err(stale("destination record or content changed after planning"));}
             if virtual_novel::is_virtual_record(&live)!=(spec.kind==NovelKind::VirtualParent){return Err(stale("destination kind changed"));}
-            if let Some(expected)=spec.target.membership_digest.as_deref(){if backend.membership(live.id).await?!=expected{return Err(stale("parent membership changed after planning"));}}
+            if let Some(expected)=spec.target.membership_digest.as_deref() && backend.membership(live.id).await?!=expected{return Err(stale("parent membership changed after planning"));}
         },
         _=>return Err(stale("destination identity changed after planning")),
     }
@@ -107,7 +107,9 @@ async fn build_record(backend:&WorkerTransferBackend,spec:&PublicationSpec,id:i6
     let now=Utc::now();let lastup=metadata.general_lastup.as_deref().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|v|v.with_timezone(&Utc));
     let site=if metadata.sitename.trim().is_empty(){setting.map(|s|s.sitename.clone()).or_else(||host(&spec.toc_url)).unwrap_or_else(||"narou.rs".into())}else{metadata.sitename.clone()};
     let mut new=live.unwrap_or_else(||NovelRecord{id,author:author.clone(),title:title.clone(),file_title,toc_url:spec.toc_url.clone(),sitename:site,novel_type:metadata.novel_type,end:parent,last_update:now,new_arrivals_date:None,use_subdirectory,general_firstup:None,novelupdated_at:None,general_lastup:lastup,last_mail_date:None,tags:vec![],ncode:ncode.clone(),domain:metadata.domain.clone().or_else(||host(&spec.toc_url)),general_all_no:toc.as_ref().map(|t|t.chapter_count as i64).filter(|n|*n>0),length:None,suspend:false,is_narou:setting.is_some_and(|s|s.is_narou),last_check_date:None,convert_failure:false,requires_login:false,login_session:None,extra_fields:Default::default()});
-    new.title=title;new.author=author;if new.ncode.is_none(){new.ncode=ncode;}if new.domain.is_none(){new.domain=metadata.domain.clone();}if new.general_lastup.is_none(){new.general_lastup=lastup;}
+    new.title=title;new.author=author;if new.ncode.is_none(){new.ncode=ncode;}
+    if new.domain.is_none(){new.domain=metadata.domain.clone();}
+    if new.general_lastup.is_none(){new.general_lastup=lastup;}
     new.tags.extend(metadata.tags.iter().filter(|t|!virtual_novel::is_internal_tag(t)).cloned());narou_rs::db::novel_codec::dedup_tags(&mut new.tags);
     if let Some(attribute)=metadata.attribute_tag.as_deref(){new.set_attribute_tag(attribute);}
     narou_rs::application::attribute_tags::initialize_record(&mut new,&backend.sites);
@@ -176,9 +178,9 @@ pub(super) async fn gate_close(backend:&WorkerTransferBackend,spec:&PublicationS
         #[derive(Deserialize)]struct PreviousBinding{prefix:String,epoch:u64,closed:i64}
         let previous=statement(&backend.db,"SELECT b.prefix,COALESCE(g.epoch,0) epoch,COALESCE(g.closed,0) closed FROM novel_gate_bindings b LEFT JOIN novel_access_gates g ON g.prefix=b.prefix WHERE b.novel_id=?",&[(id as f64).into()])?.first::<PreviousBinding>(None).await.map_err(error)?;
         let mut statements=vec![backend.journal.execution_guard(&spec.session_id)?,precommit_guard(backend,spec)?,numeric_guard(backend,&row)?,namespace_guard(backend,&namespace)?];
-        if let Some(previous)=previous{if previous.prefix!=prefix.as_ref(){if previous.closed!=0{return Err(TransferError::Busy{code:"namespace_busy",message:"previous numeric generation namespace is recovering".into()});}
+        if let Some(previous)=previous && previous.prefix!=prefix.as_ref(){if previous.closed!=0{return Err(TransferError::Busy{code:"namespace_busy",message:"previous numeric generation namespace is recovering".into()});}
             statements.push(statement(&backend.db,"UPDATE novel_gate_bindings SET prefix=?1 WHERE novel_id=?2 AND prefix=?3 AND NOT EXISTS(SELECT 1 FROM novels WHERE id=?2) AND NOT EXISTS(SELECT 1 FROM novel_access_gates g WHERE g.prefix=?3 AND (g.epoch!=?4 OR g.closed!=0)) AND EXISTS(SELECT 1 FROM novel_id_reservations i WHERE i.id=?2 AND i.generation=?5 AND i.available=0 AND i.job_id IS NULL)",&[prefix.as_ref().into(),(id as f64).into(),previous.prefix.as_str().into(),(previous.epoch as f64).into(),row.reservation_generation.map(|v|(v as f64).into()).unwrap_or(JsValue::NULL)])?);
-        }}
+        }
         statements.push(statement(&backend.db,"INSERT OR IGNORE INTO novel_gate_bindings(novel_id,prefix) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM novels WHERE id=?)",&[(id as f64).into(),prefix.as_ref().into(),(id as f64).into()])?);
         statements.push(statement(&backend.db,"INSERT INTO transfer_batch_guard(id) SELECT 1 WHERE NOT EXISTS(SELECT 1 FROM novel_gate_bindings WHERE novel_id=? AND prefix=?)",&[(id as f64).into(),prefix.as_ref().into()])?);
         let results=backend.db.batch(statements).await.map_err(error)?;crate::d1_repository::ensure_batch_success(&results).map_err(error)?;
@@ -204,7 +206,7 @@ pub(super) async fn prepare(backend:&WorkerTransferBackend,spec:&PublicationSpec
             let tags:Vec<String>=serde_json::from_str(member.tags_json.as_deref().ok_or_else(||stale("parent member tags are missing"))?).map_err(error)?;summary.tags.extend(tags.into_iter().filter(|t|!virtual_novel::is_internal_tag(t)&&!narou_rs::application::attribute_tags::is_attribute_tag(t)));narou_rs::db::novel_codec::dedup_tags(&mut summary.tags);
             summary.count=summary.count.checked_add(member.general_all_no.unwrap_or(0)).ok_or_else(||invalid("metadata_overflow","member episode count overflow"))?;
             if member.attribute_tag.as_deref()==Some("漫画"){summary.manga=true;}else{summary.novel=true;}
-            if let Some(date)=member.general_lastup.as_deref().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v|v.with_timezone(&Utc)){if summary.latest.is_none_or(|old|date>old){summary.latest=Some(date);}}summary.next+=1;
+            if let Some(date)=member.general_lastup.as_deref().and_then(|v|chrono::DateTime::parse_from_rfc3339(v).ok()).map(|v|v.with_timezone(&Utc)) && summary.latest.is_none_or(|old|date>old){summary.latest=Some(date);}summary.next+=1;
         }
         let encoded=serde_json::to_string(&summary).map_err(error)?;if encoded.len()>1_900_000{return Err(TransferError::ExceedsLimit{code:"backend_metadata_limit",message:"parent metadata exceeds D1 budget".into()});}
         let mut statements=vec![backend.journal.execution_guard(&spec.session_id)?,statement(&backend.db,"UPDATE transfer_targets SET summary_json=? WHERE session_id=? AND publication_id=?",&[encoded.into(),spec.session_id.0.as_str().into(),(spec.publication_id as f64).into()])?];
@@ -258,7 +260,7 @@ pub(super) async fn commit(backend:&WorkerTransferBackend,spec:&PublicationSpec,
         let membership_new=if spec.kind==NovelKind::VirtualParent{
             let mut map:virtual_novel::VirtualNovelMembers=membership_raw.as_deref().map(serde_json::from_str).transpose().map_err(error)?.unwrap_or_default();
             let before=map.get(record.id).unwrap_or_default().iter().map(i64::to_string).collect::<Vec<_>>();
-            if let Some(expected)=spec.target.membership_digest.as_deref(){if narou_rs::platform::membership_digest(before.iter().map(String::as_str))!=expected{return Err(stale("target membership changed"));}}
+            if let Some(expected)=spec.target.membership_digest.as_deref() && narou_rs::platform::membership_digest(before.iter().map(String::as_str))!=expected{return Err(stale("target membership changed"));}
             map.remove(record.id);map.insert(record.id,spec.member_ids.clone()).map_err(stale)?;Some(map)
         }else{None};
         if let Some(map)=membership_new.as_ref(){
@@ -296,7 +298,8 @@ pub(super) async fn finish(backend:&WorkerTransferBackend,spec:&PublicationSpec,
     run(&backend.db,"DELETE FROM transfer_publication_files WHERE session_id=? AND publication_id=? AND file_index IN(SELECT file_index FROM transfer_publication_files WHERE session_id=? AND publication_id=? LIMIT 100)",&[spec.session_id.0.as_str().into(),(spec.publication_id as f64).into(),spec.session_id.0.as_str().into(),(spec.publication_id as f64).into()]).await?;
     let pending=statement(&backend.db,"SELECT 1 pending FROM transfer_publication_files WHERE session_id=? AND publication_id=? LIMIT 1",&binds(spec))?.first::<i64>(Some("pending")).await.map_err(error)?.is_some();Ok(PublicationStep{done:!pending,committed:row.committed!=0,assigned_id:row.assigned_id,receipt:row.receipt.map(String::into_bytes),..Default::default()})}
 
-pub(super) async fn gate_open(backend:&WorkerTransferBackend,spec:&PublicationSpec,_cursor:Option<&str>)->Result<PublicationStep,TransferError>{let Some(row)=optional_target(backend,spec).await?else{return Ok(done(None))};if row.committed==0&&row.rolled_back==0{return Err(TransferError::RecoveryRequired{message:"cannot reopen an unresolved publication".into()});}if row.prefix.is_none(){return Ok(done(row.assigned_id));}let prefix=prefix(&row)?;let gate=backend.d1.gate_info(&prefix).await.map_err(error)?;if gate.owner.as_deref()==Some(owner(spec).as_str()){backend.d1.open_gate(&prefix,&owner(spec),gate.epoch).await.map_err(error)?;}Ok(done(row.assigned_id))}
+pub(super) async fn gate_open(backend:&WorkerTransferBackend,spec:&PublicationSpec,_cursor:Option<&str>)->Result<PublicationStep,TransferError>{let Some(row)=optional_target(backend,spec).await?else{return Ok(done(None))};if row.committed==0&&row.rolled_back==0{return Err(TransferError::RecoveryRequired{message:"cannot reopen an unresolved publication".into()});}
+    if row.prefix.is_none(){return Ok(done(row.assigned_id));}let prefix=prefix(&row)?;let gate=backend.d1.gate_info(&prefix).await.map_err(error)?;if gate.owner.as_deref()==Some(owner(spec).as_str()){backend.d1.open_gate(&prefix,&owner(spec),gate.epoch).await.map_err(error)?;}Ok(done(row.assigned_id))}
 
 #[derive(Serialize,Deserialize)]
 struct CleanupGate{prefix:String,owner:String,epoch:u64}

@@ -98,6 +98,12 @@ pub trait SectionBudget: Send {
 
     fn should_yield(&mut self, next_section_index: usize) -> bool;
 
+    /// A job-scoped store for slow paginated listings. Never contains raw responses.
+    fn toc_checkpoints(&mut self) -> Option<&mut dyn toc::TocCheckpoints> { None }
+
+    /// An incomplete section can still have durable image progress.
+    fn images_saved(&mut self) {}
+
     /// Check execution ownership at a safe boundary. Native budgets do not
     /// need an external cancellation store.
     fn check_active(&mut self) -> crate::platform::PlatformFuture<'_, Result<()>> {
@@ -1871,8 +1877,15 @@ impl Downloader {
         // 目次と各ページの話数一覧を読む。壁や欠けた一覧になったときは、保存済み
         // ログインを順に試して最初の一ページから読み直すので、欠けた一覧を
         // 成功として保存しない。
+        let mut walk = toc::WalkBudget {
+            checkpoints: budget.as_deref_mut().and_then(|b| b.toc_checkpoints()),
+            // A planned creation owns its numeric reservation already, but
+            // must not publish a section cursor until it also owns a prefix.
+            resume: resume_from_section.or(options.creation_reservation.map(|_| 0)),
+            can_yield: options.access.is_some() || creation.as_ref().is_some_and(|c| c.checkpoint_owned),
+        };
         let attempt = match self
-            .recover_toc_listing(&mut setting, &mut auth, &toc_url, &url_captures, toc_source)
+            .recover_toc_listing(&mut setting, &mut auth, &toc_url, &url_captures, toc_source, &mut walk)
             .await
         {
             Ok(attempt) => attempt,
@@ -2245,6 +2258,13 @@ impl Downloader {
             preserved: bool,
         }
 
+        // Old parsers accepted notes without a body. The section digest covers
+        // all three fields, so it cannot identify these rows. Check the stored
+        // bodies once, within the same budget and checkpoint as normal updates.
+        const VERIFIED_BODIES: &str = "required_bodies_verified";
+        let verify_saved_bodies = setting.require_body && existing_record.as_ref().is_some_and(|record| {
+            record.extra_fields.get(VERIFIED_BODIES).and_then(serde_yaml::Value::as_bool) != Some(true)
+        });
         let mut updated_count = 0usize;
         let mut new_arrivals = existing_id.is_none();
         let mut new_arrival_subtitles = Vec::new();
@@ -2390,8 +2410,19 @@ impl Downloader {
                     }
                 }
                 let is_new_arrival = plan.is_new_arrival;
-                let needs_download = plan.needs_download;
                 let resumed_was_tracked = plan.resumed || plan.checkpointed.is_some();
+                if verify_saved_bodies && !resumed_was_tracked && !plan.needs_download
+                    && plan.predownloaded.is_none()
+                    && self.persistence.load_section(access.ensure_read().await?, &object_keys, subtitle)
+                        .await?.is_none_or(|saved| saved.element.body.trim().is_empty())
+                {
+                    plan.needs_download = true;
+                    download_count += 1;
+                    if let Some(progress) = self.progress.as_deref() {
+                        progress.set_length_async(download_count as u64).await;
+                    }
+                }
+                let needs_download = plan.needs_download;
                 // 中断された実行を再開したセクションは、前回の索引保存前に実行が
                 // 終わっている可能性がある (挿絵の実体だけが残り、対応表が無い
                 // 状態)。再開したセクションは取得を省く分だけ挿絵の登録も
@@ -2635,16 +2666,18 @@ impl Downloader {
         } else {
             Ok(())
         };
-        let cache_saved = cache_result.is_ok();
         if let Err(error) = cache_result {
-            if section_result.is_err() {
+            if section_result.is_err() && !matches!(section_result, Err(NarouError::DownloadBudgetExpired { .. })) {
                 self.report_warn(&messages::indented_error(&error)).await;
             } else {
                 return Err(error);
             }
         }
         if let Err(error) = section_result {
-            if cache_saved && matches!(error, NarouError::DownloadBudgetExpired { .. }) {
+            if matches!(error, NarouError::DownloadBudgetExpired { .. }) {
+                if illustration_store.is_dirty() && let Some(budget) = budget.as_deref_mut() {
+                    budget.images_saved();
+                }
                 // The image index is durable before metadata allows a future
                 // invocation to skip completed bodies. The unfinished episode
                 // is deliberately absent, including yields inside its images.
@@ -2793,11 +2826,21 @@ impl Downloader {
             login_session: auth.active().map(|active| active.id.clone()),
             extra_fields: Default::default(),
         };
-        // 取得に使う URL (toc_url) と利用者が指定した URL が違う場合、後者を
-        // 控えておく。Pixiv は toc_url が API なので、Web UI のリンクが
-        // API を開いてしまうのを避ける (通常サイトは両者同じなので記録しない)。
-        if target != record.toc_url {
-            record.set_original_url(target);
+        // Accept a public page from the site definition only if it resolves
+        // back to this exact work. It never changes the fetch/storage identity.
+        let display_url = setting.resolve_info_pattern("display_url", &toc_source).await
+            .filter(|url| setting.toc_url_with_url_captures(url).as_deref() == Some(record.toc_url.as_str()));
+        // Preserve anchors and query options on a matching public link.
+        let page = match display_url.as_deref() {
+            Some(public) => existing_record.as_ref().and_then(NovelRecord::original_url)
+                .into_iter().chain([target])
+                .find(|url| url.strip_prefix(public).is_some_and(|tail|
+                    tail.is_empty() || tail.starts_with(['?', '&', '#'])))
+                .unwrap_or(public),
+            None => target,
+        };
+        if page != record.toc_url {
+            record.set_original_url(page);
         }
         if track_raw_title {
             record.set_raw_title(raw_title);
@@ -2820,10 +2863,16 @@ impl Downloader {
             sections_deleted,
         );
 
+        let bodies_verified = setting.require_body && preserved_indices.is_empty();
         let id = if let Some(eid) = existing_id {
             match self.novels.get_current(eid.into()).await? {
                 Some(existing) => {
                     let mut updated = existing.clone();
+                    if bodies_verified && verify_saved_bodies {
+                        updated.extra_fields.insert(VERIFIED_BODIES.into(), true.into());
+                    } else if !setting.require_body {
+                        updated.extra_fields.remove(VERIFIED_BODIES);
+                    }
                     if !record.author.is_empty() {
                         updated.author = record.author.clone();
                     }
@@ -2858,9 +2907,11 @@ impl Downloader {
                     if login_site_changed || login_session.is_some() {
                         updated.login_session = login_session;
                     }
-                    // 既存の小説をページ URL 指定で取り直したときも控え直す。
-                    if target != updated.toc_url && updated.original_url().is_none() {
-                        updated.set_original_url(target);
+                    if let Some(url) = record.original_url()
+                        && (display_url.is_some() || updated.original_url().is_none())
+                        && updated.original_url() != Some(url)
+                    {
+                        updated.set_original_url(url);
                     }
                     for tag in &auto_tags {
                         if !updated.tags.contains(tag) {
@@ -2897,6 +2948,9 @@ impl Downloader {
             rec.id = new_id;
             rec.tags = auto_tags;
             rec.set_attribute_tag(work_type.tag());
+            if bodies_verified {
+                rec.extra_fields.insert(VERIFIED_BODIES.into(), true.into());
+            }
             let creation = creation.as_deref_mut().ok_or_else(|| NarouError::Platform("new download lost its create claim".into()))?;
             self.novels.apply_create_guarded(write.fence(), &creation.reservation, rec).await?;
             creation.committed = true;
@@ -3165,6 +3219,8 @@ impl Downloader {
         toc_url: &str,
         url_captures: &HashMap<String, String>,
         toc_source: String,
+        walk: &mut toc::WalkBudget<'_>,
+        login_id: Option<&str>,
     ) -> Result<TocAttempt> {
         let info = self
             .load_novel_info(setting, &toc_source, url_captures, toc_url)
@@ -3183,7 +3239,7 @@ impl Downloader {
                 wall: false,
             }
         } else {
-            parse_subtitles_multipage(toc::MultipageTocRequest {
+            toc::resume_multipage(toc::MultipageTocRequest {
                 http: self.http.as_ref(),
                 rate_limiter: self.rate_limiter.as_ref(),
                 setting,
@@ -3192,7 +3248,7 @@ impl Downloader {
                 title: info.title.as_deref().unwrap_or_default(),
                 progress: self.progress.as_deref(),
                 jobs: &mut self.preprocess_jobs,
-            })
+            }, walk, login_id)
             .await?
         };
         Ok(TocAttempt {
@@ -3210,6 +3266,7 @@ impl Downloader {
     ///
     /// `source` is the first page that was already fetched; later rounds
     /// fetch it again, because the credential changed.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_attempt_with_logins(
         &mut self,
         setting: &mut SiteSetting,
@@ -3217,6 +3274,7 @@ impl Downloader {
         toc_url: &str,
         url_captures: &HashMap<String, String>,
         source: Option<String>,
+        walk: &mut toc::WalkBudget<'_>,
     ) -> Result<TocAttempt> {
         let mut source = source;
         loop {
@@ -3253,7 +3311,7 @@ impl Downloader {
                 continue;
             }
             match self
-                .build_toc_attempt(&*setting, toc_url, url_captures, page)
+                .build_toc_attempt(&*setting, toc_url, url_captures, page, walk, auth.active().map(|login| login.id.as_str()))
                 .await
             {
                 Ok(attempt) => return Ok(attempt),
@@ -3279,6 +3337,7 @@ impl Downloader {
     /// truncated listing is never stored. The listing of the credential that
     /// answered completely wins; an incomplete listing is kept only when no
     /// stored login does better.
+    #[allow(clippy::too_many_arguments)]
     async fn recover_toc_listing(
         &mut self,
         setting: &mut SiteSetting,
@@ -3286,6 +3345,7 @@ impl Downloader {
         toc_url: &str,
         url_captures: &HashMap<String, String>,
         first_source: String,
+        walk: &mut toc::WalkBudget<'_>,
     ) -> Result<TocAttempt> {
         // 採用した一覧の資格情報。候補が採用されなかったときは戻す。
         let mut original = auth.active().cloned();
@@ -3293,10 +3353,11 @@ impl Downloader {
         let mut source = Some(first_source);
         loop {
             let attempt = match self
-                .fetch_attempt_with_logins(setting, auth, toc_url, url_captures, source.take())
+                .fetch_attempt_with_logins(setting, auth, toc_url, url_captures, source.take(), walk)
                 .await
             {
                 Ok(attempt) => attempt,
+                Err(error @ NarouError::DownloadBudgetExpired { .. }) => return Err(error),
                 Err(error) => {
                     // An optional login cannot invalidate an earlier usable listing.
                     auth.restore(setting, original.as_ref());
@@ -5597,6 +5658,48 @@ is_narou: false
 
 
     #[tokio::test]
+    async fn required_body_repairs_unchanged_legacy_sections_and_protects_valid_text() {
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd_guard = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir_all(temp.path().join(".narou")).unwrap();
+        let (mut downloader, objects, _, http, keys) = creation_download_fixture();
+        downloader.settings = Arc::new(crate::downloader::settings::SnapshotDownloaderSettings::default());
+        let target = "https://example.com/n1234ab/";
+        let first = "https://example.com/n1234ab/1/";
+        let second = "https://example.com/n1234ab/2/";
+        http.add_text(target, 200, concat!(
+            r#"<h1>Creation Identity</h1><span>Author</span>"#,
+            r#"<a href="/n1234ab/1/" data-date="2000-01-01">第1話</a>"#,
+            r#"<a href="/n1234ab/2/" data-date="2000-01-02">第2話</a>"#,
+        ));
+        http.add_text(second, 200, "<main>本文の抽出に失敗</main>");
+        let initial = downloader.download_novel(target).await.unwrap();
+        let good = keys.section("1", "第1話");
+        let broken = keys.section("2", "第2話");
+        let original = objects.read_small(&good).await.unwrap().unwrap();
+        let saved = objects.read_small(&broken).await.unwrap().unwrap();
+        let section: super::types::SectionFile = serde_yaml::from_slice(&saved).unwrap();
+        assert!(section.element.body.is_empty());
+
+        Arc::make_mut(&mut downloader.site_settings)[0].require_body = true;
+        downloader.section_hash_cache.clear();
+        http.add_text(first, 200, "<main>must not overwrite the good section</main>");
+        http.add_text(second, 200, r#"<div class="body">復旧した本文</div>"#);
+        let repaired = downloader.download_novel(target).await.unwrap();
+        assert_eq!(repaired.id, initial.id);
+        assert_eq!(repaired.updated_count, 1);
+        let restored = objects.read_small(&broken).await.unwrap().unwrap();
+        let section: super::types::SectionFile = serde_yaml::from_slice(&restored).unwrap();
+        assert_eq!(section.element.body, "復旧した本文");
+        assert_eq!(downloader.download_novel(target).await.unwrap().updated_count, 0);
+
+        let err = downloader.download_novel_with_force(target, true).await.unwrap_err();
+        assert!(matches!(err, NarouError::SiteSetting(_)), "{err}");
+        assert_eq!(objects.read_small(&good).await.unwrap().unwrap(), original);
+        assert_eq!(objects.read_small(&broken).await.unwrap().unwrap(), restored);
+    }
+
+    #[tokio::test]
     async fn renamed_subtitle_and_chapter_preserve_history_and_allow_later_updates() {
         let temp = tempfile::tempdir().unwrap();
         let _cwd_guard = crate::test_support::set_current_dir_for_test(temp.path());
@@ -7447,7 +7550,7 @@ is_narou: false
         assert!(html.contains("author_novel::https://www.pixiv.net/novel/series/272850"));
         assert!(html.contains("author_novel::https://www.pixiv.net/novel/series/551006"));
         // 漫画シリーズも作品として並ぶ。
-        assert!(html.contains("author_novel::https://www.pixiv.net/ajax/series/329992"));
+        assert!(html.contains("author_novel::https://www.pixiv.net/user/1/series/329992"));
         assert!(html.contains("author_comic_series::329992"));
         // 単体イラストも作品。古い順に並べる (一覧は新しい順で返る)。
         assert!(html.contains("author_novel::https://www.pixiv.net/artworks/149803200"));
@@ -7463,7 +7566,7 @@ is_narou: false
         let setting = pixiv_setting();
         let urls = setting.author_novel_urls(&html).expect("Pixiv lists works");
         assert_eq!(urls.len(), 7, "got {urls:?}");
-        assert!(urls.iter().any(|url| url.ends_with("/ajax/series/329992")));
+        assert!(urls.iter().any(|url| url.ends_with("/user/1/series/329992")));
         assert_eq!(setting.author_comic_series_ids(&html), vec!["329992"]);
         let mut captures = HashMap::new();
         captures.insert("user_id".to_string(), "6519870".to_string());

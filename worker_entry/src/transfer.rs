@@ -90,57 +90,57 @@ async fn dispatch_routes(req:&mut Request,permit:crate::memory_budget::MemoryPer
     let path=req.path();let rest=path.strip_prefix(PREFIX).ok_or(TransferError::SessionNotFound)?;
     let parts:Vec<&str>=rest.trim_start_matches('/').split('/').collect();
     let url=req.url().map_err(platform)?;let cursor=crate::webui::query_param(&url,"cursor");let method=req.method();
-    if method==Method::Get&&parts==["capabilities"]{return response(&service.capabilities(&scope).await?).map_err(platform);}
-    if method==Method::Get&&parts==["sessions"]{return response(&service.list_sessions(&scope,cursor.as_deref()).await?).map_err(platform);}
+    if method==Method::Get&&parts==["capabilities"]{return response(&service.capabilities(scope).await?).map_err(platform);}
+    if method==Method::Get&&parts==["sessions"]{return response(&service.list_sessions(scope,cursor.as_deref()).await?).map_err(platform);}
     if method==Method::Post&&matches!(parts.as_slice(),["imports"]|["exports"]){
-        let secret=secret(req)?;let result=if parts[0]=="imports"{service.create_import(&scope,&json(req).await?,&secret).await?}
-        else{service.create_export(&scope,&json(req).await?,&secret).await?};
+        let secret=secret(req)?;let result=if parts[0]=="imports"{service.create_import(scope,&json(req).await?,&secret).await?}
+        else{service.create_export(scope,&json(req).await?,&secret).await?};
         return status_response(&result.status).map_err(platform);
     }
     let [direction,id,tail @ ..]=parts.as_slice()else{return Err(invalid("not_found","unknown transfer route"));};
     if !matches!(*direction,"imports"|"exports"|"sessions")||id.is_empty(){return Err(invalid("not_found","unknown transfer route"));}
     let session=SessionId((*id).into());let admin=*direction=="sessions";
     let supplied=if admin{None}else{Some(secret(req)?)};
-    let status=service.session(&scope,&session,supplied.as_deref()).await?;
+    let status=service.session(scope,&session,supplied.as_deref()).await?;
     if !admin&&((*direction=="imports")!=(status.direction==TransferDirection::Import)){return Err(TransferError::SessionNotFound);}
     if method==Method::Delete&&tail.is_empty(){
         let opid=crate::webui::query_param(&url,"operation_id").or(header(req,"x-transfer-operation-id")?).ok_or_else(||invalid("invalid_operation","DELETE requires operation_id"))?;
-        return status_response(&service.delete_session(&scope,&session,supplied.as_deref(),&control(req,opid)?).await?).map_err(platform);
+        return status_response(&service.delete_session(scope,&session,supplied.as_deref(),&control(req,opid)?).await?).map_err(platform);
     }
     if admin{return Err(invalid("not_found","management routes never serve transfer bytes"));}
     let secret=supplied.as_deref().ok_or(TransferError::SecretMismatch)?;
     match(method,tail){
         (Method::Get,[])=>status_response(&status).map_err(platform),
-        (Method::Get,["files"])=>response(&service.files(&scope,&session,secret,cursor.as_deref()).await?).map_err(platform),
-        (Method::Get,["plan"])=>response(&service.plan(&scope,&session,secret,cursor.as_deref()).await?).map_err(platform),
-        (Method::Get,["catalog"])=>response(&service.catalog(&scope,&session,secret,cursor.as_deref()).await?).map_err(platform),
-        (Method::Put,["chunks"])=>upload(req,&service,&scope,&session,secret,None).await,
-        (Method::Put,["manifest","chunks",index])=>upload(req,&service,&scope,&session,secret,Some(index.parse().map_err(|_|invalid("invalid_chunk","invalid manifest chunk index"))?)).await,
+        (Method::Get,["files"])=>response(&service.files(scope,&session,secret,cursor.as_deref()).await?).map_err(platform),
+        (Method::Get,["plan"])=>response(&service.plan(scope,&session,secret,cursor.as_deref()).await?).map_err(platform),
+        (Method::Get,["catalog"])=>response(&service.catalog(scope,&session,secret,cursor.as_deref()).await?).map_err(platform),
+        (Method::Put,["chunks"])=>upload(req,service,scope,&session,secret,None).await,
+        (Method::Put,["manifest","chunks",index])=>upload(req,service,scope,&session,secret,Some(index.parse().map_err(|_|invalid("invalid_chunk","invalid manifest chunk index"))?)).await,
         (Method::Get,["manifest","chunks",index])=>{
-            let chunk=service.export_manifest(&scope,&session,secret,index.parse().map_err(|_|invalid("invalid_chunk","invalid chunk index"))?).await?;
+            let chunk=service.export_manifest(scope,&session,secret,index.parse().map_err(|_|invalid("invalid_chunk","invalid chunk index"))?).await?;
             let mut response=binary(chunk.bytes,permit).map_err(platform)?;
             response.headers_mut().set("ETag",&format!("\"{}\"",chunk.sha256)).map_err(platform)?;
             response.headers_mut().set("x-transfer-manifest-bytes",&chunk.total_bytes.to_string()).map_err(platform)?;
             response.headers_mut().set("x-transfer-last",if chunk.last{"true"}else{"false"}).map_err(platform)?;Ok(response)
         },
         (Method::Get,["batches",index])=>{
-            let batch=service.export_batch(&scope,&session,secret,index.parse().map_err(|_|invalid("invalid_chunk","invalid batch index"))?).await?;
+            let batch=service.export_batch(scope,&session,secret,index.parse().map_err(|_|invalid("invalid_chunk","invalid batch index"))?).await?;
             let mut response=binary(batch.body,permit).map_err(platform)?;
             response.headers_mut().set("x-transfer-record-count",&batch.record_count.to_string()).map_err(platform)?;
             response.headers_mut().set("x-transfer-body-bytes",&batch.body_bytes.to_string()).map_err(platform)?;
             response.headers_mut().set("x-transfer-last",if batch.last{"true"}else{"false"}).map_err(platform)?;Ok(response)
         },
         (Method::Get,["files",file,"chunks",index])=>{
-            let chunk=service.export_file_chunk(&scope,&session,secret,file.parse().map_err(|_|invalid("invalid_file","invalid file id"))?,index.parse().map_err(|_|invalid("invalid_chunk","invalid chunk index"))?).await?;
+            let chunk=service.export_file_chunk(scope,&session,secret,file.parse().map_err(|_|invalid("invalid_file","invalid file id"))?,index.parse().map_err(|_|invalid("invalid_chunk","invalid chunk index"))?).await?;
             binary(chunk.bytes,permit).map_err(platform)
         },
-        (Method::Post,["manifest","seal"])=>{let body:Seal=json(req).await?;status_response(&service.seal_manifest(&scope,&session,secret,&control(req,body.operation_id)?,body.size,&body.sha256).await?).map_err(platform)},
-        (Method::Post,["select"])=>{let body:Select=json(req).await?;status_response(&service.select(&scope,&session,secret,&control(req,body.operation_id)?,&body.selection).await?).map_err(platform)},
-        (Method::Post,["publish"])=>{let body:Publish=json(req).await?;status_response(&service.publish(&scope,&session,secret,&control(req,body.operation_id)?,&body.plan_revision).await?).map_err(platform)},
-        (Method::Post,["advance"])=>{let body:Operation=json(req).await?;status_response(&service.advance(&scope,&session,secret,&OperationId(body.operation_id)).await?.status).map_err(platform)},
+        (Method::Post,["manifest","seal"])=>{let body:Seal=json(req).await?;status_response(&service.seal_manifest(scope,&session,secret,&control(req,body.operation_id)?,body.size,&body.sha256).await?).map_err(platform)},
+        (Method::Post,["select"])=>{let body:Select=json(req).await?;status_response(&service.select(scope,&session,secret,&control(req,body.operation_id)?,&body.selection).await?).map_err(platform)},
+        (Method::Post,["publish"])=>{let body:Publish=json(req).await?;status_response(&service.publish(scope,&session,secret,&control(req,body.operation_id)?,&body.plan_revision).await?).map_err(platform)},
+        (Method::Post,["advance"])=>{let body:Operation=json(req).await?;status_response(&service.advance(scope,&session,secret,&OperationId(body.operation_id)).await?.status).map_err(platform)},
         (Method::Post,[action @ ("ready"|"pause"|"resume"|"complete")])=>{
             let body:Operation=json(req).await?;let op=control(req,body.operation_id)?;
-            let status=match *action{"ready"=>service.ready(&scope,&session,secret,&op).await?,"pause"=>service.pause(&scope,&session,secret,&op).await?,"resume"=>service.resume(&scope,&session,secret,&op).await?,_=>service.complete(&scope,&session,secret,&op).await?};status_response(&status).map_err(platform)
+            let status=match *action{"ready"=>service.ready(scope,&session,secret,&op).await?,"pause"=>service.pause(scope,&session,secret,&op).await?,"resume"=>service.resume(scope,&session,secret,&op).await?,_=>service.complete(scope,&session,secret,&op).await?};status_response(&status).map_err(platform)
         },
         _=>Err(invalid("not_found","unknown transfer route or method")),
     }

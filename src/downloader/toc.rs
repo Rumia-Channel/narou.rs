@@ -176,31 +176,82 @@ pub struct TocListing {
     pub wall: bool,
 }
 
+/// Private to the executing job. A slot identifies a login and page number;
+/// the fingerprint also binds the current definition, first page and URL.
+pub trait TocCheckpoints: Send {
+    fn slow_walk(&self) -> bool;
+    fn exhausted(&self) -> bool;
+    fn load<'a>(&'a mut self, slot: &'a str, fingerprint: &'a str) -> PlatformFuture<'a, Result<Option<String>>>;
+    fn save<'a>(&'a mut self, slot: &'a str, fingerprint: &'a str, page: String) -> PlatformFuture<'a, Result<()>>;
+}
+
+#[derive(Default)]
+pub(super) struct WalkBudget<'a> {
+    pub checkpoints: Option<&'a mut dyn TocCheckpoints>,
+    pub resume: Option<usize>,
+    pub can_yield: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ParsedPage {
+    subtitles: Vec<SubtitleInfo>,
+    partial: bool,
+    tags: Option<String>,
+    next_url: Option<String>,
+}
+
+async fn parse_page(setting: &SiteSetting, source: &str, captures: &HashMap<String, String>) -> Result<ParsedPage> {
+    let next_url = setting.next_toc_pattern().and_then(|pattern| {
+        let template = setting.next_url.as_ref()?;
+        let matches = pattern.captures(source)?;
+        let values = pattern.capture_names().flatten().filter_map(|name| {
+            Some((name.to_owned(), matches.name(name)?.as_str().to_owned()))
+        }).collect();
+        Some(setting.get_next_url_with_captures(template, &values))
+    });
+    Ok(ParsedPage {
+        subtitles: parse_subtitles(setting, source, captures)?,
+        partial: setting.is_partial_login_view(source),
+        tags: setting.resolve_info_pattern("tags", source).await,
+        next_url,
+    })
+}
+
 pub async fn parse_subtitles_multipage(
     request: MultipageTocRequest<'_>,
 ) -> Result<TocListing> {
-    parse_subtitles_multipage_with(request, |http, rate_limiter, setting, url, jobs| {
-        Box::pin(async move { fetch_toc(http, rate_limiter, setting, &url, jobs).await })
-    })
-    .await
+    resume_multipage(request, &mut WalkBudget::default(), None).await
 }
 
+pub(super) async fn resume_multipage(
+    request: MultipageTocRequest<'_>, walk: &mut WalkBudget<'_>, login: Option<&str>,
+) -> Result<TocListing> {
+    walk_pages(request, walk, login, |http, rate_limiter, setting, url, jobs| {
+        Box::pin(async move { fetch_toc(http, rate_limiter, setting, &url, jobs).await })
+    }).await
+}
+
+#[cfg(test)]
 fn parse_subtitles_multipage_with<'a, F>(
     request: MultipageTocRequest<'a>,
-    mut fetch_next_toc: F,
+    fetch_next_toc: F,
 ) -> PlatformFuture<'a, Result<TocListing>>
 where
-    F: for<'b> FnMut(
-            &'b dyn HttpClient,
-            &'b dyn RateLimiter,
-            &'b SiteSetting,
-            String,
-            &'b mut PreprocessJobs,
-        ) -> PlatformFuture<'b, Result<String>>
-        + Send
-        + 'a,
+    F: for<'b> FnMut(&'b dyn HttpClient, &'b dyn RateLimiter, &'b SiteSetting, String,
+        &'b mut PreprocessJobs) -> PlatformFuture<'b, Result<String>> + Send + 'a,
+{
+    Box::pin(async move { walk_pages(request, &mut WalkBudget::default(), None, fetch_next_toc).await })
+}
+
+fn walk_pages<'a, F>(
+    request: MultipageTocRequest<'a>, walk: &'a mut WalkBudget<'_>, login: Option<&'a str>, mut fetch_next_toc: F,
+) -> PlatformFuture<'a, Result<TocListing>>
+where
+    F: for<'b> FnMut(&'b dyn HttpClient, &'b dyn RateLimiter, &'b SiteSetting, String,
+        &'b mut PreprocessJobs) -> PlatformFuture<'b, Result<String>> + Send + 'a,
 {
     Box::pin(async move {
+        use sha2::{Digest, Sha256};
         let MultipageTocRequest {
             http,
             rate_limiter,
@@ -219,12 +270,18 @@ where
         let mut login_wall = false;
         let mut page_tags = Vec::new();
         let mut visited_pages = HashSet::new();
-        visited_pages.insert(setting.get_toc_url_with_captures(url_captures));
-        let mut current_toc_source = toc_source.to_string();
+        let first_url = setting.get_toc_url_with_captures(url_captures);
+        let mut context = None;
+        let reuse = walk.resume.is_some();
+        let first_hash = walk.checkpoints.as_ref().map(|_| Sha256::digest(first_url.as_bytes()));
+        visited_pages.insert(first_url);
+        let mut current = parse_page(setting, toc_source, url_captures).await?;
+        let first_count = current.subtitles.len();
+        let first_partial = current.partial;
         let mut page = 0;
         let (page_limit, total_pages) = if let Some(pattern) = setting.toc_page_max_pattern() {
             let total = pattern
-                .captures(&current_toc_source)
+                .captures(toc_source)
                 .and_then(|caps| caps.get(1))
                 .and_then(|m| m.as_str().parse::<usize>().ok())
                 .filter(|total| *total > 0);
@@ -240,14 +297,9 @@ where
         }
 
         loop {
-            if setting.is_partial_login_view(&current_toc_source) {
-                partial_listing = true;
-            }
-            let page_subs = parse_subtitles(setting, &current_toc_source, url_captures)?;
-            all_subtitles.extend(page_subs);
-            if let Some(tags) = setting.resolve_info_pattern("tags", &current_toc_source).await {
-                page_tags.push(tags);
-            }
+            partial_listing |= current.partial;
+            all_subtitles.extend(current.subtitles);
+            page_tags.extend(current.tags);
 
             page += 1;
             if show_progress && let Some(progress) = progress {
@@ -257,39 +309,55 @@ where
                 break;
             }
 
-            let next_toc_pattern = match setting.next_toc_pattern() {
-                Some(p) => p,
-                None => break,
-            };
-
-            let caps = match next_toc_pattern.captures(&current_toc_source) {
-                Some(c) => c,
-                None => break,
-            };
-
-            let mut next_captures: HashMap<String, String> = HashMap::new();
-            for name in next_toc_pattern.capture_names().flatten() {
-                if let Some(m) = caps.name(name) {
-                    next_captures.insert(name.to_string(), m.as_str().to_string());
-                }
-            }
-
-            let next_url_val = match &setting.next_url {
-                Some(u) => u.clone(),
-                None => break,
-            };
-            let next_url = setting.get_next_url_with_captures(&next_url_val, &next_captures);
+            let Some(next_url) = current.next_url else { break };
             if !visited_pages.insert(next_url.clone()) {
                 break;
             }
 
-            current_toc_source =
-                fetch_next_toc(http, rate_limiter, setting, next_url, &mut *jobs).await?;
-            if setting.is_login_wall(&current_toc_source) {
+            // Never reuse an independent response-cookie jar. Re-read page
+            // one on every invocation, including the normal login checks.
+            let mut key = None;
+            if !setting.cookie_session && let Some(store) = walk.checkpoints.as_deref_mut() {
+                if reuse || store.slow_walk() {
+                    if context.is_none() {
+                        let mut hash = Sha256::new();
+                        hash.update(first_hash.expect("checkpointed walk"));
+                        // The source can contain per-request ads and nonces.
+                        // Bind the parsed first page and the work revision,
+                        // not unrelated markup appended by the site.
+                        let revision = setting.multi_match(toc_source, &["ncode", "ga", "nu", "gl"]).await;
+                        let first = (&all_subtitles[..first_count], first_partial, title, total_pages,
+                            revision.get("ncode"), revision.get("ga"), revision.get("nu"), revision.get("gl"));
+                        hash.update(serde_json::to_vec(&first).map_err(|e| NarouError::Platform(e.to_string()))?);
+                        hash.update(http_policy::FetchPolicy::for_site(setting).initial_request_context());
+                        let mut definition = serde_json::to_value(setting).map_err(|e| NarouError::Platform(e.to_string()))?;
+                        definition.sort_all_objects();
+                        hash.update(definition.to_string().as_bytes());
+                        context = Some(hash);
+                    }
+                    let fingerprint = hex::encode(context.as_ref().unwrap().clone().chain_update(next_url.as_bytes()).finalize());
+                    let slot = format!("{}:{page}", login.unwrap_or_default());
+                    if reuse && let Some(saved) = store.load(&slot, &fingerprint).await? {
+                        current = serde_json::from_str(&saved).map_err(|e| NarouError::Platform(format!("invalid TOC checkpoint: {e}")))?;
+                        continue;
+                    }
+                    key = Some((slot, fingerprint));
+                }
+                if walk.can_yield && store.exhausted() {
+                    return Err(NarouError::DownloadBudgetExpired { next_section_index: walk.resume.unwrap_or(0) });
+                }
+            }
+            let source = fetch_next_toc(http, rate_limiter, setting, next_url, &mut *jobs).await?;
+            if setting.is_login_wall(&source) {
                 // 続きのページがログイン壁だった。壁は「まだ続きがある」ことを
                 // 意味するので、欠けた一覧を成功として保存しない。
                 login_wall = true;
                 break;
+            }
+            current = parse_page(setting, &source, url_captures).await?;
+            if let Some((slot, fingerprint)) = key && let Some(store) = walk.checkpoints.as_deref_mut() {
+                let payload = serde_json::to_string(&current).map_err(|e| NarouError::Platform(e.to_string()))?;
+                store.save(&slot, &fingerprint, payload).await?;
             }
         }
 
@@ -491,6 +559,66 @@ mod tests {
         assert_eq!(subtitles.iter().map(|subtitle| subtitle.index.as_str()).collect::<Vec<_>>(), vec!["1", "2"]);
         assert_eq!(*progress.lengths.lock(), vec![0]);
         assert_eq!(progress.increments.lock().iter().sum::<u64>(), 2);
+    }
+
+    #[test]
+    fn slow_toc_resumes_without_replaying_pages_or_crossing_login_and_source_boundaries() {
+        #[derive(Default)]
+        struct Pages {
+            stored: HashMap<String, (String, String)>,
+            exhausted: bool,
+        }
+        impl TocCheckpoints for Pages {
+            fn slow_walk(&self) -> bool { true }
+            fn exhausted(&self) -> bool { self.exhausted }
+            fn load<'a>(&'a mut self, slot: &'a str, fingerprint: &'a str) -> PlatformFuture<'a, Result<Option<String>>> {
+                Box::pin(async move {
+                    Ok(self.stored.get(slot).filter(|(key, _)| key == fingerprint).map(|(_, page)| page.clone()))
+                })
+            }
+            fn save<'a>(&'a mut self, slot: &'a str, fingerprint: &'a str, page: String) -> PlatformFuture<'a, Result<()>> {
+                Box::pin(async move {
+                    assert!(!page.contains("raw-page-marker"));
+                    self.stored.insert(slot.into(), (fingerprint.into(), page));
+                    self.exhausted = true;
+                    Ok(())
+                })
+            }
+        }
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "www.pixiv.net").unwrap();
+        let page = |n: usize| {
+            let mut body = format!("raw-page-marker\nEpisode;{n};https://www.pixiv.net/ajax/novel/{n};2020-01-01T00:00:00+00:00;第{n}話\ntag::tag{n}\n");
+            if n < 3 {
+                body.push_str(&format!("next::/ajax/novel/series_content/1?limit=30&last_order={n}&order_by=asc\n"));
+            }
+            if n == 2 { body.push_str("login_partial::1\n"); }
+            body
+        };
+        let mut pages = Pages::default();
+        let mut fetched = Vec::new();
+        let mut run = |login: &str, first: String, resume: Option<usize>| {
+            pages.exhausted = false;
+            futures::executor::block_on(walk_pages(MultipageTocRequest {
+                http: &MockHttpClient::new(), rate_limiter: &FakeRateLimiter::new(),
+                setting, toc_source: &first, url_captures: &HashMap::new(), title: "",
+                progress: None, jobs: &mut PreprocessJobs::new(),
+            }, &mut WalkBudget { checkpoints: Some(&mut pages), resume, can_yield: true }, Some(login),
+            |_, _, _, url, _| {
+                let n = if url.contains("last_order=1") { 2 } else { 3 };
+                fetched.push(n);
+                let body = page(n);
+                Box::pin(async move { Ok(body) })
+            }))
+        };
+        assert!(matches!(run("one", page(1), None), Err(NarouError::DownloadBudgetExpired { next_section_index: 0 })));
+        let listing = run("one", page(1) + "advertisement nonce", Some(0)).unwrap();
+        assert_eq!(listing.subtitles.iter().map(|s| s.index.as_str()).collect::<Vec<_>>(), ["1","2","3"]);
+        assert!(listing.partial);
+        assert_eq!(listing.tag_sources, ["tag1","tag2","tag3"]);
+        assert!(matches!(run("two", page(1), Some(7)), Err(NarouError::DownloadBudgetExpired { next_section_index: 7 })));
+        assert!(matches!(run("one", page(1) + "general_all_no::4\n", Some(0)), Err(NarouError::DownloadBudgetExpired { .. })));
+        assert_eq!(fetched, [2, 3, 2, 2]);
     }
 
     #[test]
@@ -1145,6 +1273,85 @@ mod tests {
         assert_eq!(subtitles[0].subupdate.as_deref(), Some("2023/10/21 21:29"));
         assert_eq!(subtitles[1].chapter, "");
         assert_eq!(subtitles[1].subtitle, "通常タイトル");
+    }
+
+    /// 現行マークアップ (2026-12 以降): 奇数行は
+    /// `episode-list__link episode-list__link--shaded`、偶数行は素の
+    /// `episode-list__link` で、子要素の間に空白を挟まない。<time> は
+    /// itemprop / datetime を持つ。`class="episode-list__link"` に完全一致
+    /// した旧パターンは shaded の奇数行を拾えず話が抜けていた。
+    #[test]
+    fn hameln_episode_list_parses_shaded_and_plain_rows() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        let toc_source = concat!(
+            r#"<ul class="episode-list__items">"#,
+            r#"<li class="episode-list__chapter"><div class="episode-list__chapter-title">第一章</div></li>"#,
+            r#"<li class="episode-list__item"><a href="./1.html" class="episode-list__link episode-list__link--shaded"><span class="episode-list__mark"></span><span class="episode-list__title">first</span><time class="episode-list__date" itemprop="datePublished" datetime="2026-12-10T22:00Z">2026/12/10 22:00</time><span class="episode-list__revision"> </span></a></li>"#,
+            r#"<li class="episode-list__item"><a href="./2.html" class="episode-list__link"><span class="episode-list__mark"></span><span class="episode-list__title">second</span><time class="episode-list__date" itemprop="datePublished" datetime="2026-12-11T10:30Z">2026/12/11 10:30</time><span class="episode-list__revision" title="2026/12/12 09:15改稿">(<u>改</u>)</span></a></li>"#,
+            r#"</ul>"#,
+        );
+
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+
+        assert_eq!(subtitles.len(), 2);
+        assert_eq!(subtitles[0].index, "1");
+        assert_eq!(subtitles[0].href, "1.html");
+        assert_eq!(subtitles[0].chapter, "第一章");
+        assert_eq!(subtitles[0].subtitle, "first");
+        assert_eq!(subtitles[0].subdate, "2026/12/10 22:00");
+        assert_eq!(subtitles[0].subupdate, None);
+        assert_eq!(subtitles[1].index, "2");
+        assert_eq!(subtitles[1].chapter, "");
+        assert_eq!(subtitles[1].subtitle, "second");
+        assert_eq!(subtitles[1].subdate, "2026/12/11 10:30");
+        assert_eq!(subtitles[1].subupdate.as_deref(), Some("2026/12/12 09:15"));
+    }
+
+    /// 追加 class / data-* / id などの属性を持つ行は拾いつつ、リンク class を
+    /// 持たない別種の <li> やリンク class の無い壊れた行を飲み込んで次の話が
+    /// 消えないこと (属性許容はタグ内の `[^>]*` 止まり)。
+    #[test]
+    fn hameln_episode_list_tolerates_attributes_without_crossing_rows() {
+        let settings = SiteSetting::load_all().unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        let toc_source = r#"
+<li class="episode-list__item episode-list__item--featured" data-nid="55">
+  <a id="ep3" href="./3.html" class="episode-list__link episode-list__link--shaded" data-x="1">
+    <span class="episode-list__mark" data-kind="new"><i class="icon">new</i></span>
+    <span class="episode-list__title" data-t="3">第三話</span>
+    <time class="episode-list__date" itemprop="datePublished" datetime="2026-12-01T00:00Z">2026/12/01 00:00</time>
+    <span class="episode-list__revision" data-n="1" title="2026/12/05 12:34改稿">改</span>
+  </a>
+</li>
+<li class="recommendation"><a href="./4.html">回覧板</a></li>
+<li class="episode-list__item"><a href="./5.html"><span class="episode-list__title">リンクclassなし</span></a></li>
+<li class="episode-list__item">
+  <a href="./6.html" class="episode-list__link">
+    <span class="episode-list__mark"></span>
+    <span class="episode-list__title">第四話</span>
+    <time class="episode-list__date">2026/12/02 00:00</time>
+    <span class="episode-list__revision"></span>
+  </a>
+</li>
+"#;
+
+        let subtitles = parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+
+        assert_eq!(
+            subtitles
+                .iter()
+                .map(|subtitle| subtitle.index.as_str())
+                .collect::<Vec<_>>(),
+            ["3", "6"],
+            "追加属性の行は拾い、リンク class を欠く行は取り込まない"
+        );
+        assert_eq!(subtitles[0].subtitle, "第三話");
+        assert_eq!(subtitles[0].subdate, "2026/12/01 00:00");
+        assert_eq!(subtitles[0].subupdate.as_deref(), Some("2026/12/05 12:34"));
+        assert_eq!(subtitles[1].subtitle, "第四話");
+        assert_eq!(subtitles[1].subdate, "2026/12/02 00:00");
+        assert_eq!(subtitles[1].subupdate, None);
     }
 
     #[test]

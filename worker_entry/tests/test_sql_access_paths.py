@@ -8,6 +8,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 OBJECT_SQL = re.search(r'LIST_PAGE_SQL: &str = r#"(.*?)"#;',
     (ROOT / 'src/db/object_query.rs').read_text(encoding='utf-8'), re.S).group(1)
+TRANSFER_REF_SQL = re.search(r'TRANSFER_REF_PAGE_SQL: &str = r#"(.*?)"#;',
+    (ROOT / 'src/db/object_query.rs').read_text(encoding='utf-8'), re.S).group(1)
 VIRTUAL_SOURCE = (ROOT / 'worker_entry/src/virtual_novels.rs').read_text(encoding='utf-8')
 CLASSIFIED = re.search(r'const CLASSIFIED: &str = r#"(.*?)"#;', VIRTUAL_SOURCE, re.S).group(1)
 CLASSIFY_SQL = CLASSIFIED + re.search(r'let update = format!\("\{CLASSIFIED\}(.*?)"\);',
@@ -158,6 +160,80 @@ class SqlAccessPathTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT operation FROM alias_mutations").fetchall(), [])
         self.db.execute("DELETE FROM novels WHERE id=4")
         self.assertIsNone(lookup('new'))
+
+    def test_transfer_ref_pages_seek_past_unrelated_keys(self):
+        self.db.executemany("INSERT INTO transfer_object_refs VALUES (?,?,?,?,'d1','now','')",
+            ((f'aaa/{i:06d}', 'b', 1, 'h') for i in range(30000)))
+        self.db.executemany("INSERT INTO transfer_object_refs VALUES (?,?,?,?,'d1','now','')",
+            [(key, 'b', 1, 'h') for key in ('other/book', 'other/book/0001', 'other/book/0002',
+                'other/book/本文', 'other/bookish/1', '\U0010fffftail')])
+        plan = [row[3] for row in self.db.execute('EXPLAIN QUERY PLAN ' + TRANSFER_REF_SQL,
+            ('other/book', 'other/book/', 'other/book/\U0010ffff', '', 3))]
+        self.assertTrue(all('SCAN transfer_object_refs' not in row for row in plan), plan)
+        self.assertTrue(any('SEARCH transfer_object_refs' in row for row in plan), plan)
+
+        def page(prefix, cursor, cap):
+            descendants = prefix + '/'
+            return [row[0] for row in self.bounded(TRANSFER_REF_SQL,
+                dict(zip(("1", "2", "3", "4", "5"),
+                         (prefix, descendants, descendants + '\U0010ffff', cursor, cap))), 1500)]
+
+        # 30000 unrelated keys sort before 'other/': a scan could not stay in budget.
+        self.assertEqual(page('other/book', '', 3),
+            ['other/book', 'other/book/0001', 'other/book/0002'])
+        self.assertEqual(page('other/book', 'other/book/0002', 3), ['other/book/本文'])
+        # 'other/bookish/1' is a sibling, never a descendant of 'other/book'.
+        self.assertEqual(page('other/book', 'other/book/本文', 3), [])
+        self.assertEqual(page('other', 'other/book/本文', 3), ['other/bookish/1'])
+        self.assertEqual(page('', 'other/bookish/1', 1), ['\U0010fffftail'])
+
+    def test_transfer_ref_writes_seek_gate_ancestors_and_keep_fences(self):
+        self.db.executemany("INSERT INTO novel_access_gates(prefix,epoch,closed,updated_at) VALUES(?,0,0,0)",
+            [(f'g{i:05d}',) for i in range(15000)])
+        self.db.executemany("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES(?,?)",
+            [(i, f'g{i:05d}') for i in range(15000)])
+        self.db.execute("INSERT INTO novel_gate_bindings VALUES(99999,'novels/Site/book')")
+        self.db.execute("INSERT INTO novel_access_gates(prefix,epoch,closed,owner,updated_at)"
+                        " VALUES('novels/Site/book',7,1,'sess_o',0)")
+        insert = ("INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at,blob_generation)"
+                  " VALUES(?,?,?,?,'d1','now','')")
+        # A closed gate without a matching storage guard still fences writes.
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'novel_recovering'):
+            self.db.execute(insert, ('novels/Site/book/本文/0001.yaml', 'blob', 1, 'h'))
+        self.db.execute("INSERT INTO transfer_storage_guards VALUES('tok','novels/Site/book','sess_o',7,1)")
+        # With the guard the write succeeds; gate and novel revisions still move.
+        self.bounded(insert, ('novels/Site/book/本文/0001.yaml', 'blob', 1, 'h'), 3000)
+        self.assertEqual(self.db.execute(
+            "SELECT content_revision FROM novel_access_gates WHERE prefix='novels/Site/book'").fetchone()[0], 1)
+        self.assertEqual(self.db.execute(
+            "SELECT content_revision FROM novel_revisions WHERE novel_id=99999").fetchone()[0], 1)
+        # Ungated updates and deletes are still fenced, and stay bounded when allowed.
+        self.db.execute("DELETE FROM transfer_storage_guards")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'novel_recovering'):
+            self.db.execute("UPDATE transfer_object_refs SET size=2 WHERE object_key='novels/Site/book/本文/0001.yaml'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'novel_recovering'):
+            self.db.execute("DELETE FROM transfer_object_refs WHERE object_key='novels/Site/book/本文/0001.yaml'")
+        self.db.execute("INSERT INTO transfer_storage_guards VALUES('tok','novels/Site/book','sess_o',7,1)")
+        self.bounded("UPDATE transfer_object_refs SET size=2 WHERE object_key='novels/Site/book/本文/0001.yaml'",
+            (), 3000)
+        self.bounded("DELETE FROM transfer_object_refs WHERE object_key='novels/Site/book/本文/0001.yaml'",
+            (), 3000)
+        # Ref deletes do not bump the gate revision (same as the old triggers);
+        # insert and update did.
+        self.assertEqual(self.db.execute(
+            "SELECT content_revision FROM novel_access_gates WHERE prefix='novels/Site/book'").fetchone()[0], 2)
+        self.assertEqual(self.db.execute(
+            "SELECT content_revision FROM novel_revisions WHERE novel_id=99999").fetchone()[0], 3)
+        # S3 garbage bookkeeping survives; unrelated writes stay cheap.
+        self.db.execute("INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at,blob_generation)"
+                        " VALUES('novels/Site/book/s3obj','s3blob',9,'h','s3','now','')")
+        self.db.execute("DELETE FROM transfer_object_refs WHERE object_key='novels/Site/book/s3obj'")
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM content_garbage WHERE blob_key='s3blob'").fetchone())
+        self.bounded(insert, ('zzz/unrelated/deep/x.yaml', 'blob', 1, 'h'), 3000)
+        # The same ancestor lookup fences direct object writes.
+        self.db.execute("DELETE FROM transfer_storage_guards")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'novel_recovering'):
+            self.db.execute("INSERT INTO objects(object_key,size,updated_at) VALUES('novels/Site/book/obj',1,'now')")
 
     def test_admission_alias_backfill_keeps_collisions_and_literal_url_suffixes(self):
         self.novel(1, '小説')

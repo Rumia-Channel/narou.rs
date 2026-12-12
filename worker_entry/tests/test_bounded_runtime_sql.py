@@ -29,6 +29,20 @@ class BoundedRuntimeMigration(unittest.TestCase):
         self.assertEqual(db.execute("SELECT digests_json FROM novel_section_hashes WHERE novel_id='99'").fetchone()[0], '{"0002":"bbb"}')
         self.assertEqual(db.execute("SELECT attempts,recovery_attempts FROM worker_jobs").fetchone(), (0, 0))
 
+    def test_toc_pages_survive_yield_and_retry_only_for_active_jobs(self):
+        db = self.database(None)
+        db.execute("ALTER TABLE worker_jobs ADD COLUMN status TEXT DEFAULT 'running'")
+        db.executescript((pathlib.Path(__file__).resolve().parents[1] / "migrations" /
+                          "0025_job_toc_pages.sql").read_text(encoding="utf-8"))
+        db.execute("INSERT INTO worker_jobs(job_id) VALUES('other')")
+        db.execute("INSERT INTO worker_job_toc_pages SELECT job_id, 'page2', 'key', '{}' FROM worker_jobs")
+        for status in ("pending", "running", "retryable", "running", "permanent"):
+            db.execute("UPDATE worker_jobs SET status=? WHERE job_id='waiting'", (status,))
+            rows = db.execute("SELECT job_id FROM worker_job_toc_pages ORDER BY job_id").fetchall()
+            self.assertEqual(rows, [('other',)] if status == "permanent" else [('other',), ('waiting',)])
+        db.execute("UPDATE worker_jobs SET status='succeeded' WHERE job_id='other'")
+        self.assertEqual(db.execute("SELECT count(*) FROM worker_job_toc_pages").fetchone()[0], 0)
+
     def test_unconvertible_legacy_payload_is_retained_without_json_errors(self):
         for payload in (None, "", "not-json", "[]", '"text"', '{"42":{"a":"b"},"bad":17}'):
             with self.subTest(payload=payload):

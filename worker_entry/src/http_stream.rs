@@ -174,44 +174,38 @@ impl WorkerHttpClient {
                 // `download.relay-sites` に `force:<ホスト>` が指定されている対象は
                 // 直接取得を試さず、最初からリレーへ送る (検証用の一時切替)。
                 let mut relay_attempted = false;
-                let forced = self
-                    .relay
-                    .as_ref()
-                    .is_some_and(|relay| relay.sites.forced(&request.url));
-                if forced {
-                    if let Some(relay) = self.relay.as_ref() {
-                        if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.acquire(scope).await?; }
-                        let mut relay_request = RelayRequest::new(&relay.base_url, &relay.token, &request.url, &request.headers)?.into_stream_request();
-                        if relay_request.header("User-Agent").is_none() {
-                            let user_agent = request.header("User-Agent").unwrap_or(
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0");
-                            relay_request.headers.push(("User-Agent".into(), user_agent.to_string()));
-                        }
-                        let deadline_ms = js_sys::Date::now() + TOTAL_TIMEOUT_SECS as f64 * 1_000.0;
-                        let forced_response = match self.send_fetch_stream_hop(&relay_request, deadline_ms, Some(deadline_ms)).await {
-                            Ok(response) => narou_rs::platform::relay::decode_relay_stream(response).await,
-                            Err(error) => Err(error),
-                        };
-                        if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.complete(scope).await?; }
-                        relay_attempted = true;
-                        match forced_response {
-                            Ok(mut value)
-                                if value.is_success() || value.is_redirection()
-                                    || value.browser_challenge().is_some() =>
-                            {
-                                value.url = request.url.clone();
-                                let head = value.head();
-                                if let Some(store) = self.cookie_store.as_deref() {
-                                    narou_rs::platform::cookie_store::persist_response_set_cookie(
-                                        store, &head, chain.request().header("Cookie"),
-                                    ).await;
-                                }
-                                if !chain.advance(&head)? { return Ok(value); }
-                                continue;
+                if let Some(relay) = self.relay.as_ref().filter(|relay| relay.sites.forced(&request.url)) {
+                    if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.acquire(scope).await?; }
+                    let mut relay_request = RelayRequest::new(&relay.base_url, &relay.token, &request.url, &request.headers)?.into_stream_request();
+                    if relay_request.header("User-Agent").is_none() {
+                        let user_agent = request.header("User-Agent").unwrap_or(
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0");
+                        relay_request.headers.push(("User-Agent".into(), user_agent.to_string()));
+                    }
+                    let deadline_ms = js_sys::Date::now() + TOTAL_TIMEOUT_SECS as f64 * 1_000.0;
+                    let forced_response = match self.send_fetch_stream_hop(&relay_request, deadline_ms, Some(deadline_ms)).await {
+                        Ok(response) => narou_rs::platform::relay::decode_relay_stream(response).await,
+                        Err(error) => Err(error),
+                    };
+                    if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.complete(scope).await?; }
+                    relay_attempted = true;
+                    match forced_response {
+                        Ok(mut value)
+                            if value.is_success() || value.is_redirection()
+                                || value.browser_challenge().is_some() =>
+                        {
+                            value.url = request.url.clone();
+                            let head = value.head();
+                            if let Some(store) = self.cookie_store.as_deref() {
+                                narou_rs::platform::cookie_store::persist_response_set_cookie(
+                                    store, &head, chain.request().header("Cookie"),
+                                ).await;
                             }
-                            Ok(value) => console_warn!("forced relay returned {}, falling back to direct fetch", value.status),
-                            Err(error) => console_warn!("forced relay failed, falling back to direct fetch: {error}"),
+                            if !chain.advance(&head)? { return Ok(value); }
+                            continue;
                         }
+                        Ok(value) => console_warn!("forced relay returned {}, falling back to direct fetch", value.status),
+                        Err(error) => console_warn!("forced relay failed, falling back to direct fetch: {error}"),
                     }
                 }
                 if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.acquire(scope).await?; }
@@ -254,35 +248,32 @@ impl WorkerHttpClient {
                         Ok(value) if value.browser_challenge().is_some() => Some(value),
                         _ => None,
                     };
-                    if resolved.is_none() && !relay_attempted {
-                        if let Some(relay) = self
-                            .relay
-                            .as_ref()
+                    if resolved.is_none() && !relay_attempted
+                        && let Some(relay) = self.relay.as_ref()
                             .filter(|relay| relay.sites.fallback_allowed(&request.url))
-                        {
-                            if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.acquire(scope).await?; }
-                            let mut relay_request = RelayRequest::new(&relay.base_url, &relay.token, &request.url, &request.headers)?.into_stream_request();
-                            if relay_request.header("User-Agent").is_none() {
-                                let user_agent = request.header("User-Agent").unwrap_or(
-                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0");
-                                relay_request.headers.push(("User-Agent".into(), user_agent.to_string()));
-                            }
-                            let deadline_ms = js_sys::Date::now() + TOTAL_TIMEOUT_SECS as f64 * 1_000.0;
-                            let relay_response = match self.send_fetch_stream_hop(&relay_request, deadline_ms, Some(deadline_ms)).await {
-                                Ok(response) => narou_rs::platform::relay::decode_relay_stream(response).await,
-                                Err(error) => Err(error),
-                            };
-                            if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.complete(scope).await?; }
-                            if let Ok(mut value) = relay_response {
-                                value.url = request.url.clone();
-                                // A browser verification is the site's own
-                                // answer: it must not be replaced by the
-                                // original failure.
-                                if value.is_success() || value.is_redirection()
-                                    || value.browser_challenge().is_some()
-                                {
-                                    resolved = Some(value);
-                                }
+                    {
+                        if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.acquire(scope).await?; }
+                        let mut relay_request = RelayRequest::new(&relay.base_url, &relay.token, &request.url, &request.headers)?.into_stream_request();
+                        if relay_request.header("User-Agent").is_none() {
+                            let user_agent = request.header("User-Agent").unwrap_or(
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:158.0) Gecko/20100101 Firefox/158.0");
+                            relay_request.headers.push(("User-Agent".into(), user_agent.to_string()));
+                        }
+                        let deadline_ms = js_sys::Date::now() + TOTAL_TIMEOUT_SECS as f64 * 1_000.0;
+                        let relay_response = match self.send_fetch_stream_hop(&relay_request, deadline_ms, Some(deadline_ms)).await {
+                            Ok(response) => narou_rs::platform::relay::decode_relay_stream(response).await,
+                            Err(error) => Err(error),
+                        };
+                        if let (Some(policy), Some(scope)) = (pacing, scope.as_ref()) { policy.limiter.complete(scope).await?; }
+                        if let Ok(mut value) = relay_response {
+                            value.url = request.url.clone();
+                            // A browser verification is the site's own
+                            // answer: it must not be replaced by the
+                            // original failure.
+                            if value.is_success() || value.is_redirection()
+                                || value.browser_challenge().is_some()
+                            {
+                                resolved = Some(value);
                             }
                         }
                     }

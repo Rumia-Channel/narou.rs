@@ -822,7 +822,6 @@ impl WorkerRuntime {
 
     /// Enqueue one plan through the ledger and Queue binding as one operation.
     /// Pending/retryable rows are sent; a live running row is not duplicated.
-
     pub async fn enqueue_plan_with_origin(&self, plan: JobPlan, origin: &narou_rs::application::novel_access::AccessOrigin) -> Result<DispatchOutcome> {
         let mut outcomes=self.dispatch_plans(std::slice::from_ref(&plan),Some(origin)).await?;
         outcomes.pop().ok_or_else(||NarouError::Platform("enqueue produced no outcome".into()))?.map_err(NarouError::Platform)
@@ -1040,10 +1039,8 @@ impl WorkerRuntime {
         }
         // 取得はレーンへ割り当てる。割り当てに失敗しても行は台帳に残るので、
         // 次のディスパッチ/クロンが回収する (ジョブは失われない)。
-        if acquisitions > 0 {
-            if let Err(error) = self.dispatch_acquisition().await {
-                console_log!("acquisition dispatch failed: {error}");
-            }
+        if acquisitions > 0 && let Err(error) = self.dispatch_acquisition().await {
+            console_log!("acquisition dispatch failed: {error}");
         }
         Ok(results)
     }
@@ -1176,8 +1173,7 @@ pub(crate) async fn build_transfer_service(env: &Env) -> std::result::Result<(na
     let error=|e:worker::Error|TransferError::Platform{message:e.to_string()};
     let db=DbHandle::primary(Arc::new(env.d1("DB").map_err(error)?));
     let stores=build_object_stores(env,&db,crate::budget::SubrequestBudget::new(),true,false).await.map_err(error)?;
-    let d1=Arc::new(D1ObjectStore::new(db.clone()));
-    let (stage,s3):(Arc<dyn TransferStageStore>,bool)=match stores.stage_store {Some(store)=>(store,true),None=>(d1.clone(),false)};
+    let stage = stores.stage_store.map(|store| store as Arc<dyn TransferStageStore>);
     let journal=Arc::new(crate::transfer::journal::D1TransferJournal::new(db.clone()));
     let candidate=crate::content_store::nonce().map_err(|e|TransferError::Platform{message:e.to_string()})?;
     db.prepare("INSERT OR IGNORE INTO app_state(scope,key,value_json,value_yaml) VALUES('inv','transfer_library_id',?,?)").bind(&[serde_json::to_string(&candidate).map_err(|e|TransferError::Platform{message:e.to_string()})?.into(),candidate.into()]).map_err(error)?.run().await.map_err(error)?;
@@ -1185,7 +1181,7 @@ pub(crate) async fn build_transfer_service(env: &Env) -> std::result::Result<(na
     let scope=AuthScope{library_id:serde_json::from_str(&id).map_err(|e|TransferError::Platform{message:e.to_string()})?,principal:"admin".into()};
     let key=crate::secrets::require(env,"NAROU_RS_LOGIN_KEY").await.map_err(error)?;
     let sites=crate::bundled_sites::load_site_settings_uncached(&stores.objects).await.map_err(|e|TransferError::Platform{message:e.to_string()})?;
-    let backend=Arc::new(crate::transfer::backend::WorkerTransferBackend::new(db,journal.clone(),stores.objects,stores.assets,stage,d1,s3,key.into_bytes(),sites));
+    let backend=Arc::new(crate::transfer::backend::WorkerTransferBackend::new(db,journal.clone(),stores.objects,stores.assets,stage,key.into_bytes(),sites));
     let build_id=option_env!("NAROU_TRANSFER_BUILD_ID").filter(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned);
     let build=TransferBuildInfo{wasm_build_id:build_id,abi_version:option_env!("NAROU_TRANSFER_ABI_VERSION").filter(|id|*id=="2").map(str::to_owned)};
     Ok((TransferService::new(backend,journal.clone(),Arc::new(SystemClock),build),scope,journal))

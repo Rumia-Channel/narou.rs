@@ -179,6 +179,7 @@ impl SiteSetting {
             "tags" => self.tags.as_ref(),
             "sitename" => self.sitename_pattern.as_ref(),
             "ncode" => self.ncode.as_ref(),
+            "display_url" => self.display_url.as_ref(),
             _ => return None,
         };
 

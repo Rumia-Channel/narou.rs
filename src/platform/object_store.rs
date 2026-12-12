@@ -280,6 +280,54 @@ pub trait ObjectStore: PlatformService {
         let _ = (prefix, lease, key, range);
         Box::pin(async { Err(NarouError::Platform("leased content reads unsupported".into())) })
     }
+    /// Bounded multi-object read under the caller's admitted lease.
+    ///
+    /// The default issues [`Self::read_stream_leased`] per key and keeps the
+    /// same admission checks; stores backed by per-request admission may
+    /// override to amortize lease checks and metadata lookups across the
+    /// batch. The result is a PREFIX of `keys` in input order (each element
+    /// is `None` when the object does not exist): implementations stop once
+    /// `max_bytes` of content was collected, so a caller must advance only by
+    /// the returned count. A non-empty `keys` always yields at least one
+    /// entry — an empty result is an implementation bug.
+    fn read_small_leased_many<'a>(
+        &'a self,
+        prefix: &'a ObjectPrefix,
+        lease: &'a super::GateLease,
+        keys: &'a [ObjectKey],
+        max_bytes: u64,
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(keys.len());
+            let mut total = 0u64;
+            for key in keys {
+                let object = match self.read_stream_leased(prefix, lease, key, 0..u64::MAX).await? {
+                    Some(stream) => {
+                        let mut stream = stream;
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = stream.next().await {
+                            let chunk = chunk?;
+                            if (bytes.len() as u64).saturating_add(chunk.len() as u64) > super::SMALL_CAP {
+                                return Err(NarouError::Platform(format!(
+                                    "control object exceeds {} bytes: {key}",
+                                    super::SMALL_CAP
+                                )));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                total = total.saturating_add(object.as_ref().map_or(0, |bytes| bytes.len() as u64));
+                out.push(object);
+                if total >= max_bytes {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
     /// Filesystem path backing `key`, when the store keeps each object as a
     /// real file a snapshot can hardlink. Remote/object-backed stores return
     /// `None` so callers fall back to a streamed copy. Used only to avoid a

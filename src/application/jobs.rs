@@ -287,6 +287,13 @@ pub mod worker_ledger {
         }
     }
 
+    // One conversion runs at a time. Neither a live owner nor a queued
+    // predecessor is evidence of lost delivery. Recheck in both CAS paths.
+    const DELIVERY_ELIGIBLE: &str = "admission_waiting = 0 AND (kind != 'convert' OR status = 'running' OR job_id = ( \
+        SELECT job_id FROM worker_jobs WHERE kind = 'convert' AND status IN ('pending','retryable','running') \
+          AND (status = 'running' OR admission_waiting = 0) \
+        ORDER BY status = 'running' DESC, COALESCE(lease_until, updated_at), job_id LIMIT 1))";
+
     /// Select at most `limit` active rows whose scheduled progress point has
     /// passed `stuck_before`: `pending` rows whose `updated_at` is old
     /// (their envelope was never delivered or `queue.send` failed),
@@ -302,7 +309,7 @@ pub mod worker_ledger {
         Statement {
             sql: format!(
                 "SELECT job_id, status, attempts, recovery_attempts, last_error FROM worker_jobs \
-                 WHERE status IN ('pending', 'running', 'retryable') AND admission_waiting = 0 \
+                 WHERE status IN ('pending', 'running', 'retryable') AND {DELIVERY_ELIGIBLE} \
                    AND COALESCE(lease_until, updated_at) <= ? \
                  ORDER BY COALESCE(lease_until, updated_at) ASC, job_id ASC \
                  LIMIT {limit}"
@@ -339,14 +346,13 @@ pub mod worker_ledger {
     /// Bind order: `now`, `now`, `job_id`, `stuck_before`.
     pub fn mark_reenqueue(now: &str, job_id: &str, stuck_before: &str) -> Statement {
         Statement {
-            sql: "UPDATE worker_jobs SET updated_at = ?, lease_until = ?, \
+            sql: format!("UPDATE worker_jobs SET updated_at = ?, lease_until = ?, \
                       status = CASE WHEN status = 'running' THEN 'pending' ELSE status END, \
                       execution_token = NULL, recovery_attempts = recovery_attempts + 1, \
                       admission_waiting = CASE WHEN kind = 'convert' THEN 1 ELSE admission_waiting END \
                   WHERE job_id = ? \
-                    AND status IN ('pending', 'running', 'retryable') \
-                    AND COALESCE(lease_until, updated_at) <= ?"
-                .to_string(),
+                    AND status IN ('pending', 'running', 'retryable') AND {DELIVERY_ELIGIBLE} \
+                    AND COALESCE(lease_until, updated_at) <= ?"),
             binds: vec![
                 now.to_string(),
                 now.to_string(),
@@ -378,6 +384,7 @@ pub mod worker_ledger {
                      lease_until = NULL, execution_token = NULL, \
                      checkpoint_json = CASE WHEN json_extract(checkpoint_json, '$.creation_reservation') IS NOT NULL THEN checkpoint_json ELSE NULL END, admission_waiting = 0 \
                  WHERE job_id = ? AND status IN ('pending', 'running', 'retryable') \
+                   AND {DELIVERY_ELIGIBLE} \
                    AND ((status = 'retryable' AND attempts > {max_retries}) OR recovery_attempts >= {MAX_RECOVERY_ATTEMPTS}) \
                    AND COALESCE(lease_until, updated_at) <= ?"
             ),
@@ -3072,6 +3079,28 @@ mod tests {
         /// (worker_entry::scheduler::STUCK_GRACE) を引いた検出境界。
         const STUCK_BEFORE: &str = "2026-01-01T00:08:00Z";
         const NOW: &str = "2026-01-01T00:10:00Z";
+
+        #[test]
+        fn slow_conversion_does_not_exhaust_unstarted_deliveries() {
+            let conn = db();
+            for id in ["a", "b", "c"] {
+                insert(&conn, id, "pending", 0, "2026-01-01T00:01:00Z", None);
+            }
+            conn.execute("UPDATE worker_jobs SET kind='convert'", []).unwrap();
+            assert_eq!(stuck_ids(&conn, STUCK_BEFORE), ["a"]);
+            conn.execute("UPDATE worker_jobs SET status='running',lease_until='2026-01-01T00:16:00Z' WHERE job_id='c'", []).unwrap();
+            assert!(stuck_ids(&conn, STUCK_BEFORE).is_empty());
+            let apply = |stmt: super::super::worker_ledger::Statement|
+                conn.execute(&stmt.sql, rusqlite::params_from_iter(stmt.binds)).unwrap();
+            assert_eq!(apply(mark_reenqueue(NOW, "a", STUCK_BEFORE)), 0);
+            conn.execute("UPDATE worker_jobs SET recovery_attempts=3 WHERE job_id='a'", []).unwrap();
+            assert_eq!(apply(finalize_stuck("lost", NOW, "a", STUCK_BEFORE, 3)), 0);
+            assert_eq!(stuck_ids(&conn, "2026-01-01T00:18:00Z"), ["c"]);
+            conn.execute("UPDATE worker_jobs SET status='succeeded' WHERE job_id='c'", []).unwrap();
+            assert_eq!(stuck_ids(&conn, STUCK_BEFORE), ["a"]);
+            assert_eq!(apply(finalize_stuck("lost", NOW, "a", STUCK_BEFORE, 3)), 1);
+            assert_eq!(apply(mark_reenqueue(NOW, "b", STUCK_BEFORE)), 1);
+        }
 
         #[test]
         fn the_last_allowed_retry_remains_eligible_for_redelivery() {

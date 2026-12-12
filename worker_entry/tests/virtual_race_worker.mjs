@@ -55,6 +55,10 @@ async function relayFixture(input) {
 // 予約済みホストの回答だけを差し替える。他の取得は元の fetch に渡す。
 // 差し替えられない環境でも他の検査は動くようにしておく。
 const realFetch = globalThis.fetch;
+// Simulate long upstream requests without modifying admission, checkpoints
+// or the queue. Only acquisition isolates fetch this reserved host.
+const realNow = Date.now;
+let elapsed = 0;
 const interceptedFetch = async (input, init) => {
   let host = '';
   let path = '';
@@ -64,6 +68,23 @@ const interceptedFetch = async (input, init) => {
     path = url.pathname;
   } catch {
     host = '';
+  }
+  if (host === 'slow-toc.invalid') {
+    const [, book, part] = path.split('/');
+    if (part === 'body') return fixtureResponse(200, {}, '<div class="body">本文</div>');
+    const n = Number(part || 1);
+    const page = `<h1>${book}</h1><span>Author</span><aside>${realNow()}</aside>public::https://slow-toc.invalid/view/${book}/\n` +
+      `<a href="/${book}/body/${n}/">Chapter ${n}</a>2000-01-01` + (n < 3 && book !== 'stalled' ? `next::/${book}/${n + 1}/` : '');
+    // Charge page processing time at EOF, outside the network read deadline.
+    return fixtureResponse(200, {}, new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode(page)); },
+      async pull(controller) {
+        await Promise.resolve();
+        elapsed += book === 'stalled' ? 610000 : n === 1 ? 65000 : n === 2 ? 545000 : 0;
+        Date.now = () => realNow() + elapsed;
+        controller.close();
+      },
+    }, { highWaterMark: 0 }));
   }
   if (host === WAF_CHALLENGE_HOST) {
     // 202 + ブラウザ確認 (本文は空)。認証が必要な回答。
@@ -197,6 +218,13 @@ function gatedDatabase(database, phase, paused) {
 
 export default class SnapshotRaceWorker extends worker {
   async fetch(request) {
+    const conversions = new URL(request.url).pathname.match(/^\/__test\/conversion-jobs\/(\d+)$/);
+    if (conversions && request.headers.get('Authorization') === `Bearer ${this.env.NAROU_ADMIN_TOKEN}`) {
+      const result = await this.env.DB.prepare(
+        "SELECT job_id FROM worker_jobs WHERE kind='convert' AND target=? ORDER BY created_at,job_id"
+      ).bind(conversions[1]).all();
+      return Response.json(result.results.map(row => row.job_id));
+    }
     const jobs = new URL(request.url).pathname.match(/^\/__test\/jobs\/(pause|resume|wait)$/);
     if (jobs) {
       if (jobs[1] === 'wait') {
@@ -231,6 +259,11 @@ export default class SnapshotRaceWorker extends worker {
     }
     // ブラウザ確認の合成リレーだけを設定する。踏み台の答えは合成上流に
     // 対するもので、他の取得先の回答には触れない。
-    return new worker(this.ctx, { ...this.env, ...WAF_RELAY_VARS }).queue(batch);
+    try {
+      return await new worker(this.ctx, { ...this.env, ...WAF_RELAY_VARS }).queue(batch);
+    } finally {
+      Date.now = realNow;
+      elapsed = 0;
+    }
   }
 }
