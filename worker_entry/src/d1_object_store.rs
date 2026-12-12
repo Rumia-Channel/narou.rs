@@ -425,6 +425,21 @@ impl D1ObjectStore {
     pub async fn transfer_reference(&self,key:&ObjectKey)->Result<Option<TransferReference>>{
         self.prepare("SELECT object_key,blob_key,size,sha256,backend,updated_at,blob_generation FROM transfer_object_refs WHERE object_key=?",vec![key.as_ref().into()])?.first(None).await.map_err(worker_error)
     }
+    /// `transfer_reference` のまとめ版。IN クエリを 100 件ごとに分けて
+    /// (D1 のバインド上限) 1 回の往復で複数キーを引く。
+    pub async fn transfer_references_many(&self,keys:&[ObjectKey])->Result<std::collections::HashMap<String,TransferReference>>{
+        let mut out=std::collections::HashMap::with_capacity(keys.len());
+        for batch in keys.chunks(100){
+            if batch.is_empty(){continue;}
+            let mut query=String::from("SELECT object_key,blob_key,size,sha256,backend,updated_at,blob_generation FROM transfer_object_refs WHERE object_key IN (");
+            for index in 0..batch.len(){if index!=0{query.push(',');}query.push('?');}
+            query.push(')');
+            let values:Vec<JsValue>=batch.iter().map(|key|key.as_ref().into()).collect();
+            let rows=self.prepare(&query,values)?.all().await.map_err(worker_error)?.results::<TransferReference>().map_err(worker_error)?;
+            for row in rows{out.insert(row.object_key.clone(),row);}
+        }
+        Ok(out)
+    }
     pub(crate) async fn read_bound_reference(&self,row:&TransferReference,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{
         if row.backend!="d1"||row.blob_generation.is_empty(){return Err(worker_error("D1 reference generation proof missing"));}
         self.read_asset_stream_range_generation(&ObjectKey::try_new(row.blob_key.clone())?,range,Some(&row.blob_generation)).await
@@ -639,6 +654,22 @@ impl ObjectStore for D1ObjectStore {
     fn update_small_guarded<'a,'data:'a>(&'a self,fence:&'a WriteFence,key:&'a ObjectKey,mutate:&'a mut SmallObjectMutator<'data>)->PlatformFuture<'a,Result<ObjectUpdateResult>>{Box::pin(self.update_control(key,mutate,Some(fence)))}
     fn access_fence(&self)->Option<&dyn NovelAccessFence>{Some(self)}
     fn read_stream_leased<'a>(&'a self,prefix:&'a ObjectPrefix,lease:&'a GateLease,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{if !prefix.matches(key){return Err(worker_error("reader outside novel"));}self.renew_reader(prefix,lease,af::READER_LEASE_SECS).await?;let stream=self.read_stream_range(key,range).await?;self.renew_reader(prefix,lease,af::READER_LEASE_SECS).await?;Ok(stream)})}
+    /// バッチまとめ読み: lease の延長(= admission 検査)をバッチ前後の
+    /// 2 回にまとめる。逐次 `read_stream_leased` と同じ更新系チェックを
+    /// 維持しつつ、セクションごとの UPDATE 往復を消す。
+    fn read_small_leased_many<'a>(&'a self,prefix:&'a ObjectPrefix,lease:&'a GateLease,keys:&'a [ObjectKey],max_bytes:u64)->PlatformFuture<'a,Result<Vec<Option<Vec<u8>>>>>{Box::pin(async move{
+        for key in keys{if !prefix.matches(key){return Err(worker_error("reader outside novel"));}}
+        self.renew_reader(prefix,lease,af::READER_LEASE_SECS).await?;
+        let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
+        for key in keys{
+            use futures::StreamExt;
+            let object=match self.read_stream_range(key,0..u64::MAX).await?{Some(mut stream)=>{let mut bytes=Vec::new();while let Some(chunk)=stream.next().await{let chunk=chunk?;if (bytes.len() as u64).saturating_add(chunk.len() as u64)>SMALL_CAP{return Err(worker_error(format!("control object exceeds {SMALL_CAP} bytes: {key}")));}bytes.extend_from_slice(&chunk);}Some(bytes)},None=>None};
+            total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);
+            if total>=max_bytes{break;}
+        }
+        self.renew_reader(prefix,lease,af::READER_LEASE_SECS).await?;
+        Ok(out)
+    })}
     fn write_small_guarded<'a>(&'a self,fence:&'a WriteFence,key:&'a ObjectKey,data:Vec<u8>)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
         if !fence.prefix.matches(key)||data.len() as u64>SMALL_CAP{return Err(worker_error("invalid guarded small write"));}let token=crate::content_store::nonce()?;let mut statements=vec![self.open_guard(fence,&token)?];self.append_write_statements(key,&data,None,&mut statements)?;statements.push(self.finish_publication_guard(&token)?);self.checked_batch(statements).await.map(|_|())
     })}

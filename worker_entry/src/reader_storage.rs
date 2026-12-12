@@ -169,6 +169,56 @@ impl ObjectStore for ReaderObjectStore {
         })
     }
 
+    /// バッチまとめ読み: lease 検証は委譲された admission 権威でバッチ前後の
+    /// 2 回にまとめる (`inner` 側の batched impl は共有 D1 への lease 更新を
+    /// 伴い得るため、この isolate からは呼べない)。各キーの読み出しは
+    /// 従来どおり `assets` 側へそのまま委譲する。
+    fn read_small_leased_many<'a>(
+        &'a self,
+        prefix: &'a ObjectPrefix,
+        lease: &'a GateLease,
+        keys: &'a [ObjectKey],
+        max_bytes: u64,
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            for key in keys {
+                if !prefix.matches(key) {
+                    return Err(NarouError::Platform(format!("reader outside novel: {key}")));
+                }
+            }
+            let fence = self.fence.as_ref().ok_or_else(|| unsupported_fence(prefix))?;
+            fence.checks.check_open(fence.controls.as_ref(), prefix, lease).await?;
+            let mut out = Vec::with_capacity(keys.len());
+            let mut total = 0u64;
+            for key in keys {
+                let object = match self.assets.read_stream_range(key, 0..u64::MAX).await? {
+                    Some(stream) => {
+                        use futures::StreamExt;
+                        let mut stream = stream;
+                        let mut bytes = Vec::new();
+                        while let Some(chunk) = stream.next().await {
+                            let chunk = chunk?;
+                            if (bytes.len() as u64).saturating_add(chunk.len() as u64) > narou_rs::platform::SMALL_CAP {
+                                return Err(NarouError::Platform(format!(
+                                    "control object exceeds {} bytes: {key}",
+                                    narou_rs::platform::SMALL_CAP
+                                )));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                total = total.saturating_add(object.as_ref().map_or(0, |bytes| bytes.len() as u64));
+                out.push(object);
+                if total >= max_bytes { break; }
+            }
+            fence.checks.check_open(fence.controls.as_ref(), prefix, lease).await?;
+            Ok(out)
+        })
+    }
+
     fn stat<'a>(
         &'a self,
         key: &'a ObjectKey,

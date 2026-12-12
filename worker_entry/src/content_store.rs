@@ -165,6 +165,29 @@ impl ObjectStore for TransferReferenceStore{
         self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
         Ok(stream)
     })}
+    /// バッチまとめ読み: admission 検査と `transfer_object_refs` の参照解決を
+    /// バッチ単位の往復にまとめる。参照ヒットはそのままストリーム取得し、
+    /// ミスは ordinary 側のまとめ読みへ入力順を保ったまま一度だけ委譲する。
+    fn read_small_leased_many<'a>(&'a self,prefix:&'a narou_rs::platform::ObjectPrefix,lease:&'a narou_rs::platform::GateLease,keys:&'a [ObjectKey],max_bytes:u64)->PlatformFuture<'a,Result<Vec<Option<Vec<u8>>>>>{Box::pin(async move{
+        for key in keys{if !prefix.matches(key){return Err(error("reader outside novel"));}}
+        self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
+        let references=self.d1.transfer_references_many(keys).await?;
+        let miss_keys:Vec<ObjectKey>=keys.iter().filter(|key|!references.contains_key(key.as_ref())).cloned().collect();
+        let miss_read=if miss_keys.is_empty(){Vec::new()}else{self.ordinary_objects.read_small_leased_many(prefix,lease,&miss_keys,max_bytes).await?};
+        let mut miss_read=miss_read.into_iter();
+        let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
+        for key in keys{
+            let object=if let Some(row)=references.get(key.as_ref()){
+                collect_limited(self.reference_stream(row.clone(),0..u64::MAX).await?,key).await?
+            }else{
+                match miss_read.next(){Some(object)=>object,None=>break}
+            };
+            total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);
+            if total>=max_bytes{break;}
+        }
+        self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
+        Ok(out)
+    })}
 
     /// Immutable fingerprints validate against the canonical digest rows, not
     /// fresh body downloads. A logical key bound to a `transfer_object_refs`
@@ -298,6 +321,21 @@ impl ContentBackend {
 
 fn error(value: impl std::fmt::Display) -> NarouError {
     NarouError::Platform(format!("content storage: {value}"))
+}
+
+/// Drain a leased stream into bounded memory (`read_small` と同じ
+/// `SMALL_CAP` 上限)。
+async fn collect_limited(stream: Option<AssetStream>, key: &ObjectKey) -> Result<Option<Vec<u8>>> {
+    let Some(mut stream) = stream else { return Ok(None); };
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > narou_rs::platform::SMALL_CAP {
+            return Err(error(format!("control object exceeds {} bytes: {key}", narou_rs::platform::SMALL_CAP)));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
 }
 
 #[derive(Deserialize)]
@@ -437,6 +475,26 @@ impl ContentStore {
     async fn reference(&self, key: &ObjectKey) -> Result<Option<Reference>> {
         self.statement("SELECT * FROM content_objects WHERE object_key=?", &[key.as_ref().into()])?
             .first(None).await.map_err(error)
+    }
+    /// `reference` のまとめ版: IN クエリを `FINGERPRINT_BATCH_SIZE` 件ごとに
+    /// 分けて (D1 のバインド上限) 1 往復あたり複数キーを引く。
+    async fn references_many(&self, keys: &[ObjectKey]) -> Result<std::collections::HashMap<String, Reference>> {
+        let mut out = std::collections::HashMap::with_capacity(keys.len());
+        for batch in keys.chunks(FINGERPRINT_BATCH_SIZE) {
+            if batch.is_empty() { continue; }
+            let mut query = String::from("SELECT * FROM content_objects WHERE object_key IN (");
+            for index in 0..batch.len() {
+                if index != 0 { query.push(','); }
+                query.push('?');
+            }
+            query.push(')');
+            let values: Vec<JsValue> = batch.iter()
+                .map(|key| JsValue::from_str(key.as_ref())).collect();
+            let rows = self.statement(&query, &values)?.all().await.map_err(error)?
+                .results::<Reference>().map_err(error)?;
+            for row in rows { out.insert(row.object_key.clone(), row); }
+        }
+        Ok(out)
     }
     async fn read_reference(&self, reference: &Reference) -> Result<Vec<u8>> {
         if reference.size > CAP as u64 || reference.stored_size > CAP as u64 { return Err(error("episode exceeds read cap")); }
@@ -662,6 +720,35 @@ impl ObjectStore for ContentStore {
         let stream=self.read_stream_range(key,range).await?;
         self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
         Ok(stream)
+    })}
+    /// バッチまとめ読み: admission 検査と `content_objects` の参照解決を
+    /// まとめ、`read_content_stream_range` と同じ振り分けで各キーを読む。
+    /// 参照ミス時の backend 判定はバッチ内で 1 回だけ行う。
+    fn read_small_leased_many<'a>(&'a self,prefix:&'a narou_rs::platform::ObjectPrefix,lease:&'a narou_rs::platform::GateLease,keys:&'a [ObjectKey],max_bytes:u64)->PlatformFuture<'a,Result<Vec<Option<Vec<u8>>>>>{Box::pin(async move{
+        for key in keys{if !prefix.matches(key){return Err(error("reader outside novel"));}}
+        self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
+        let references=self.references_many(keys).await?;
+        let mut backend_mode:Option<ContentBackend>=None;
+        let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
+        for key in keys{
+            let object=if asset_stream::is_private_or_generated(key)||narou_rs::platform::is_transfer_key(key){
+                collect_limited(self.remote_assets.read_stream_range(key,0..u64::MAX).await?,key).await?
+            }else if !is_content_key(key){
+                collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?
+            }else if let Some(row)=references.get(key.as_ref()){
+                collect_limited(Some(self.verified_content_stream(row.clone()).await?),key).await?
+            }else{
+                let legacy=key.as_ref().ends_with("/novel.txt")||{
+                    let mode=match backend_mode{Some(mode)=>mode,None=>{let mode=backend(&self.db).await?;backend_mode=Some(mode);mode}};
+                    mode!=ContentBackend::S3
+                };
+                if legacy{collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?}else{None}
+            };
+            total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);
+            if total>=max_bytes{break;}
+        }
+        self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
+        Ok(out)
     })}
 
     fn stat<'a>(&'a self,key:&'a ObjectKey) -> PlatformFuture<'a,Result<Option<ObjectMetadata>>> {

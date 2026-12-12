@@ -20,7 +20,7 @@ impl ContentStore {
         self.verified_content_stream(row).await.map(Some)
     }
 
-    async fn verified_content_stream(&self, row: Reference) -> Result<AssetStream> {
+    pub(super) async fn verified_content_stream(&self, row: Reference) -> Result<AssetStream> {
         let raw = self.remote_assets.read_stream(&ObjectKey::try_new(row.blob_key)?).await?
             .ok_or_else(|| error("referenced asset is missing"))?;
         let decoded = decode_stream(raw, ObjectEncoding::parse(&row.encoding)?, row.size, row.crc32);
