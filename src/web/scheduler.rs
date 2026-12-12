@@ -30,6 +30,74 @@ const AUTO_UPDATE_LAST_RUN_KEY: &str = "update.auto-schedule.last-run";
 /// native は DST ギャップを +1 分ずつ繰り上げる (共有既定の `Skip` は使わない)。
 const DST_GAP: DstGap = DstGap::RollForwardMinutes(1);
 
+/// Start one resumable queueing pass per repair generation, including when
+/// scheduled ordinary updates are disabled. Never fetch from the web startup.
+pub fn start_body_repair_scheduler(
+    queue: Arc<PersistentQueue>,
+    library: Arc<crate::application::LibraryService>,
+    push_server: Arc<PushServer>,
+) -> JoinHandle<()> {
+    use crate::downloader::site_setting::{site_repair_generation, effective_site_settings_shared, needs_automatic_site_repair};
+    use crate::native::novel_repository::NativeNovelRepository;
+    use crate::platform::{NovelFilter, NovelId, NovelRepository};
+
+    #[derive(Default, serde::Deserialize, serde::Serialize)]
+    #[serde(default)]
+    struct RepairScan {
+        generation: u64,
+        cursor: Option<i64>,
+        done: bool,
+    }
+
+    tokio::spawn(async move {
+        const KEY: &str = "body_repair_scan";
+        const PAGE_SIZE: usize = 16;
+        let plan = async {
+            let inventory = Inventory::with_default_root().map_err(|error| error.to_string())?;
+            let mut scan: RepairScan = inventory.load(KEY, InventoryScope::Local).map_err(|error| error.to_string())?;
+            let sites = effective_site_settings_shared();
+            let generation = site_repair_generation(&sites);
+            if generation == 0 || scan.generation > generation || (scan.generation == generation && scan.done) {
+                return Ok::<(), String>(());
+            }
+            if scan.generation < generation {
+                scan = RepairScan { generation, ..RepairScan::default() };
+            }
+            let repository = NativeNovelRepository::new();
+            loop {
+                if queue.pending_count() >= PAGE_SIZE * 2 {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    continue;
+                }
+                let ids = repository.scan_ids(&NovelFilter::all(), scan.cursor.map(NovelId), PAGE_SIZE)
+                    .await.map_err(|error| error.to_string())?;
+                let ids_raw: Vec<_> = ids.iter().map(|id| id.0).collect();
+                let records = library.records_by_ids(&ids_raw).await.map_err(|error| error.to_string())?;
+                let frozen = library.frozen_ids().await.map_err(|error| error.to_string())?;
+                let jobs: Vec<_> = records.iter()
+                    .filter(|record| !record_is_frozen(record, &frozen) && needs_automatic_site_repair(&sites, record))
+                    .map(|record| (JobType::Update, record.id.to_string()))
+                    .collect();
+                if !jobs.is_empty() {
+                    queue.push_batch(&jobs).map_err(|error| error.to_string())?;
+                    push_server.broadcast_echo(&format!("既存作品の本文・表示リンク修復を {} 件登録しました。", jobs.len()), "stdout");
+                    push_server.broadcast_event("notification.queue", "");
+                }
+                scan.cursor = ids.last().map(|id| id.0);
+                scan.done = ids.len() < PAGE_SIZE;
+                inventory.save(KEY, InventoryScope::Local, &scan).map_err(|error| error.to_string())?;
+                if scan.done {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        };
+        if let Err(error) = plan.await {
+            tracing::warn!("本文・挿絵の修復ジョブを登録できませんでした: {error}");
+        }
+    })
+}
+
 pub fn start_auto_update_scheduler(
     scheduler: Arc<SchedulerService>,
     queue: Arc<PersistentQueue>,
