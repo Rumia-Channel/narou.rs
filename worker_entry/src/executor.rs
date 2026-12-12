@@ -494,6 +494,19 @@ pub async fn execute_job(
             next_section_index,
         }) => {
             let limit = budget.exceeded_reason().unwrap_or("wall-clock");
+            let still_planning = budget.write_origin().is_none();
+            let repeated = if still_planning {
+                checkpoint.is_some_and(|saved| saved.creation_reservation.is_some())
+            } else {
+                resume_from_section.is_some_and(|start| next_section_index <= start)
+            };
+            if repeated && !budget.partial_progress() {
+                // Returning Partial here would immediately assign this oldest
+                // job again, never entering either bounded retry path.
+                return JobOutcome::Retryable {
+                    reason: format!("download {limit} budget exhausted without TOC, section or image progress at section {next_section_index}"),
+                };
+            }
             JobOutcome::Partial {
                 reason: messages::jobs::budget_expired_partial(
                     limit,
@@ -501,14 +514,15 @@ pub async fn execute_job(
                     runtime.subrequests.used(),
                 ),
                 checkpoint: {
-                    let Some(origin) = budget.write_origin() else {
-                        return JobOutcome::Permanent { reason: "download yielded without a durable writer origin".into() };
-                    };
                     let mut checkpoint = WorkerExecutionCheckpoint::planned(job_id.clone(), novel_id);
-                    checkpoint.write_origin = Some(origin.clone());
                     checkpoint.creation_reservation = budget.creation_reservation();
-                    checkpoint.phase = ExecutionPhase::Fetching;
-                    checkpoint.next_section_index = Some(next_section_index as u64);
+                    if let Some(origin) = budget.write_origin() {
+                        checkpoint.write_origin = Some(origin.clone());
+                        checkpoint.phase = ExecutionPhase::Fetching;
+                        checkpoint.next_section_index = Some(next_section_index as u64);
+                    } else if checkpoint.creation_reservation.is_none() || next_section_index != 0 {
+                        return JobOutcome::Permanent { reason: "download yielded without a durable writer origin or creation reservation".into() };
+                    }
                     checkpoint
                 },
             }
@@ -658,11 +672,20 @@ async fn enqueue_followup_convert(
         return Ok(());
     }
     let no_convert = has_option(&job.options, &["--no-convert", "-n"]);
-    let only_new = !no_convert && result.status == UpdateStatus::Ok
+    if no_convert {
+        return Ok(());
+    }
+    let only_new = result.status == UpdateStatus::Ok
         && job.kind == JobKind::Update
         && (has_option(&job.options, &["--convert-only-new-arrival", "-a"])
             || convert_only_new_arrival_setting(runtime).await);
-    let (convert_failure, missing_cached_text) = if !no_convert && result.status == UpdateStatus::None {
+    // `convert.keep-txt=false` では変換テキストを残さないため、新着分の
+    // 自動変換は実行しても読み出しコストだけが掛かる (EPUB は都度組み立て)。
+    // `missing_cached_text` もこの構成では常に false なので probing 自体を
+    // 省く。`convert_failure` の再試行だけは従来どおり積む (フラグを落とす
+    // 利用者から見える回復)。
+    let keep_text = crate::convert::keep_converted_text(runtime).await;
+    let (convert_failure, missing_cached_text) = if !keep_text || result.status == UpdateStatus::None {
         let mut access = NovelAccess::from_writer(writer.clone(), "followup-convert-decision").await.map_err(|error| error.to_string())?;
         let inspected: Result<_> = async {
             access.read()?.validate().await?;
@@ -672,7 +695,17 @@ async fn enqueue_followup_convert(
             if keys.prefix().as_ref() != writer.prefix().as_ref().trim_end_matches('/') {
                 return Err(NarouError::Platform("followup conversion namespace changed".into()));
             }
-            let missing = !record.convert_failure && missing_converted_text(runtime, &record).await;
+            // A library can switch back to retaining text later. Do not
+            // expose a pre-update novel.txt as if it were current then.
+            let key = keys.converted_text();
+            let missing = if !keep_text {
+                if result.status == UpdateStatus::Ok && runtime.write_objects().exists(&key).await? {
+                    writer.delete(&key).await?;
+                }
+                false
+            } else {
+                !record.convert_failure && !runtime.write_objects().exists(&key).await.unwrap_or(false)
+            };
             access.read()?.validate().await?;
             Ok((record.convert_failure, missing))
         }.await;
@@ -683,6 +716,9 @@ async fn enqueue_followup_convert(
     } else {
         (false, false)
     };
+    if !keep_text && !convert_failure {
+        return Ok(());
+    }
     let convert = narou_rs::application::convert::needs_convert_after_download(
         result.status,
         no_convert,
@@ -738,28 +774,6 @@ async fn convert_only_new_arrival_setting(runtime: &WorkerRuntime) -> bool {
         .flatten()
         .and_then(|value| narou_rs::setting_core::setting_bool_value(&value))
         .unwrap_or(false)
-}
-
-/// Only the Worker adapter checks its persisted text cache; the conversion
-/// decision and failure-flag precedence live in the common predicate.
-async fn missing_converted_text(
-    runtime: &WorkerRuntime,
-    record: &narou_rs::db::NovelRecord,
-) -> bool {
-    let Ok(keys) = NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory)
-    else {
-        return false;
-    };
-    // 変換済みテキストを保存しない構成 (`convert.keep-txt=false`) では
-    // そもそも保存されないので、変換を挟む意味がない (EPUB 取得時に組む)。
-    if !crate::convert::keep_converted_text(runtime).await {
-        return false;
-    }
-    // 存在確認がエラーでも「無い」とみなして変換に回す: ストア障害時でも
-    // convert ジョブが queue_failed として失敗を表面化する (黙って
-    // 「テキスト無しのまま成功」にしないため)。
-    // 削除・上書きを伴う変換判定なので primary 直行のストアで存在確認する。
-    !runtime.write_objects().exists(&keys.converted_text()).await.unwrap_or(false)
 }
 
 #[cfg(test)]

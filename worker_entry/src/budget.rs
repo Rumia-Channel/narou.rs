@@ -141,6 +141,8 @@ impl CheckpointSink<'_> {
 /// the checkpoint retains the unfinished section rather than skipping its images.
 pub struct WorkerBudget<'a> {
     deadline_ms: f64,
+    checkpoint_after_ms: f64,
+    partial_progress: bool,
     subrequests: &'a SubrequestBudget,
     subrequest_limit: u64,
     sink: Option<CheckpointSink<'a>>,
@@ -148,8 +150,11 @@ pub struct WorkerBudget<'a> {
 
 impl<'a> WorkerBudget<'a> {
     pub fn new(duration: Duration, subrequests: &'a SubrequestBudget) -> Self {
+        let start = js_sys::Date::now();
         Self {
-            deadline_ms: js_sys::Date::now() + duration.as_secs_f64() * 1_000.0,
+            deadline_ms: start + duration.as_secs_f64() * 1_000.0,
+            checkpoint_after_ms: start + 60_000.0,
+            partial_progress: false,
             subrequests,
             subrequest_limit: JOB_SUBREQUEST_BUDGET,
             sink: None,
@@ -217,6 +222,10 @@ impl<'a> WorkerBudget<'a> {
         self.sink.as_ref().and_then(|sink| sink.creation_reservation)
     }
 
+    pub fn partial_progress(&self) -> bool {
+        self.partial_progress
+    }
+
     /// Which limit tripped, for the `Partial` reason string. Returns `None`
     /// while both budgets have headroom.
     pub fn exceeded_reason(&self) -> Option<&'static str> {
@@ -230,7 +239,43 @@ impl<'a> WorkerBudget<'a> {
     }
 }
 
+impl narou_rs::downloader::toc::TocCheckpoints for WorkerBudget<'_> {
+    fn slow_walk(&self) -> bool {
+        js_sys::Date::now() >= self.checkpoint_after_ms || self.subrequests.used() >= self.subrequest_limit / 2
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exceeded_reason().is_some()
+    }
+
+    fn load<'a>(&'a mut self, slot: &'a str, fingerprint: &'a str) -> narou_rs::platform::PlatformFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let sink = self.sink.as_ref().expect("checkpoint sink");
+            sink.ledger.toc_page(sink.job_id, slot, fingerprint).await
+        })
+    }
+
+    fn save<'a>(&'a mut self, slot: &'a str, fingerprint: &'a str, page: String) -> narou_rs::platform::PlatformFuture<'a, Result<()>> {
+        Box::pin(async move {
+            // A large single page remains fetchable, but is not a D1 checkpoint.
+            if page.len() <= 1024 * 1024 {
+                let sink = self.sink.as_ref().expect("checkpoint sink");
+                self.partial_progress |= sink.ledger.save_toc_page(&sink.owner, slot, fingerprint, page).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
 impl SectionBudget for WorkerBudget<'_> {
+    fn toc_checkpoints(&mut self) -> Option<&mut dyn narou_rs::downloader::toc::TocCheckpoints> {
+        if self.sink.is_some() { Some(self) } else { None }
+    }
+
+    fn images_saved(&mut self) {
+        self.partial_progress = true;
+    }
+
     fn job_owner(&self) -> Option<Arc<narou_rs::platform::JobExecutionOwner>> {
         self.sink.as_ref().map(|sink| Arc::clone(&sink.owner))
     }

@@ -98,6 +98,12 @@ pub trait SectionBudget: Send {
 
     fn should_yield(&mut self, next_section_index: usize) -> bool;
 
+    /// A job-scoped store for slow paginated listings. Never contains raw responses.
+    fn toc_checkpoints(&mut self) -> Option<&mut dyn toc::TocCheckpoints> { None }
+
+    /// An incomplete section can still have durable image progress.
+    fn images_saved(&mut self) {}
+
     /// Check execution ownership at a safe boundary. Native budgets do not
     /// need an external cancellation store.
     fn check_active(&mut self) -> crate::platform::PlatformFuture<'_, Result<()>> {
@@ -1871,8 +1877,15 @@ impl Downloader {
         // 目次と各ページの話数一覧を読む。壁や欠けた一覧になったときは、保存済み
         // ログインを順に試して最初の一ページから読み直すので、欠けた一覧を
         // 成功として保存しない。
+        let mut walk = toc::WalkBudget {
+            checkpoints: budget.as_deref_mut().and_then(|b| b.toc_checkpoints()),
+            // A planned creation owns its numeric reservation already, but
+            // must not publish a section cursor until it also owns a prefix.
+            resume: resume_from_section.or(options.creation_reservation.map(|_| 0)),
+            can_yield: options.access.is_some() || creation.as_ref().is_some_and(|c| c.checkpoint_owned),
+        };
         let attempt = match self
-            .recover_toc_listing(&mut setting, &mut auth, &toc_url, &url_captures, toc_source)
+            .recover_toc_listing(&mut setting, &mut auth, &toc_url, &url_captures, toc_source, &mut walk)
             .await
         {
             Ok(attempt) => attempt,
@@ -2635,16 +2648,18 @@ impl Downloader {
         } else {
             Ok(())
         };
-        let cache_saved = cache_result.is_ok();
         if let Err(error) = cache_result {
-            if section_result.is_err() {
+            if section_result.is_err() && !matches!(section_result, Err(NarouError::DownloadBudgetExpired { .. })) {
                 self.report_warn(&messages::indented_error(&error)).await;
             } else {
                 return Err(error);
             }
         }
         if let Err(error) = section_result {
-            if cache_saved && matches!(error, NarouError::DownloadBudgetExpired { .. }) {
+            if matches!(error, NarouError::DownloadBudgetExpired { .. }) {
+                if illustration_store.is_dirty() && let Some(budget) = budget.as_deref_mut() {
+                    budget.images_saved();
+                }
                 // The image index is durable before metadata allows a future
                 // invocation to skip completed bodies. The unfinished episode
                 // is deliberately absent, including yields inside its images.
@@ -3177,6 +3192,8 @@ impl Downloader {
         toc_url: &str,
         url_captures: &HashMap<String, String>,
         toc_source: String,
+        walk: &mut toc::WalkBudget<'_>,
+        login_id: Option<&str>,
     ) -> Result<TocAttempt> {
         let info = self
             .load_novel_info(setting, &toc_source, url_captures, toc_url)
@@ -3195,7 +3212,7 @@ impl Downloader {
                 wall: false,
             }
         } else {
-            parse_subtitles_multipage(toc::MultipageTocRequest {
+            toc::resume_multipage(toc::MultipageTocRequest {
                 http: self.http.as_ref(),
                 rate_limiter: self.rate_limiter.as_ref(),
                 setting,
@@ -3204,7 +3221,7 @@ impl Downloader {
                 title: info.title.as_deref().unwrap_or_default(),
                 progress: self.progress.as_deref(),
                 jobs: &mut self.preprocess_jobs,
-            })
+            }, walk, login_id)
             .await?
         };
         Ok(TocAttempt {
@@ -3222,6 +3239,7 @@ impl Downloader {
     ///
     /// `source` is the first page that was already fetched; later rounds
     /// fetch it again, because the credential changed.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_attempt_with_logins(
         &mut self,
         setting: &mut SiteSetting,
@@ -3229,6 +3247,7 @@ impl Downloader {
         toc_url: &str,
         url_captures: &HashMap<String, String>,
         source: Option<String>,
+        walk: &mut toc::WalkBudget<'_>,
     ) -> Result<TocAttempt> {
         let mut source = source;
         loop {
@@ -3265,7 +3284,7 @@ impl Downloader {
                 continue;
             }
             match self
-                .build_toc_attempt(&*setting, toc_url, url_captures, page)
+                .build_toc_attempt(&*setting, toc_url, url_captures, page, walk, auth.active().map(|login| login.id.as_str()))
                 .await
             {
                 Ok(attempt) => return Ok(attempt),
@@ -3291,6 +3310,7 @@ impl Downloader {
     /// truncated listing is never stored. The listing of the credential that
     /// answered completely wins; an incomplete listing is kept only when no
     /// stored login does better.
+    #[allow(clippy::too_many_arguments)]
     async fn recover_toc_listing(
         &mut self,
         setting: &mut SiteSetting,
@@ -3298,6 +3318,7 @@ impl Downloader {
         toc_url: &str,
         url_captures: &HashMap<String, String>,
         first_source: String,
+        walk: &mut toc::WalkBudget<'_>,
     ) -> Result<TocAttempt> {
         // 採用した一覧の資格情報。候補が採用されなかったときは戻す。
         let mut original = auth.active().cloned();
@@ -3305,10 +3326,11 @@ impl Downloader {
         let mut source = Some(first_source);
         loop {
             let attempt = match self
-                .fetch_attempt_with_logins(setting, auth, toc_url, url_captures, source.take())
+                .fetch_attempt_with_logins(setting, auth, toc_url, url_captures, source.take(), walk)
                 .await
             {
                 Ok(attempt) => attempt,
+                Err(error @ NarouError::DownloadBudgetExpired { .. }) => return Err(error),
                 Err(error) => {
                     // An optional login cannot invalidate an earlier usable listing.
                     auth.restore(setting, original.as_ref());

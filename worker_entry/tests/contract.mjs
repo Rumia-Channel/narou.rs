@@ -2486,6 +2486,59 @@ if (QUEUE_CHECKS) {
     await new Promise((resolve) => server.close(resolve));
     return port;
   };
+  await checkLocal("slow TOC resumes at zero, bounded stalls release the same family", async () => withExternalApi(async headers => {
+    const original = settingValues(await fetchSettingsView());
+    const site = "/api/sites/slow-toc.invalid";
+    const base = "https://slow-toc.invalid";
+    const definition = [
+      "name: Slow TOC", "domain: slow-toc.invalid", `top_url: ${base}`, "sitename: Slow TOC",
+      `url: '${base}/(?:view/)?(?<ncode>stalled|paged)/'`, `toc_url: '${base}/\\k<ncode>/'`,
+      "display_url: 'public::(?<display_url>https://slow-toc.invalid/view/\\w+/)'",
+      "title: '<h1>(?<title>.+?)</h1>'", "author: '<span>(?<author>.+?)</span>'",
+      "subtitles: '<a href=\"(?<href>/\\w+/body/(?<index>\\d+)/)\">(?<subtitle>.+?)</a>(?<subdate>[0-9-]+)'",
+      "next_toc: 'next::(?<next_page>.+)'", "next_url: '\\k<top_url>\\k<next_page>'",
+      "body_pattern: '<div class=\"body\">(?<body>.+?)</div>'", "min_interval: 0.01",
+    ].join("\n");
+    let id;
+    try {
+      await saveSettings({ "queue.max-retries": 0, "convert.keep-txt": false });
+      const stored = await json(await request(site, { method: "PUT", ...auth(), body: definition }));
+      assert.equal(stored.success, true);
+      const result = await json(await request("/api/jobs", {
+        method: "POST", ...auth(),
+        body: JSON.stringify({ kind: "Download", targets: [`${base}/stalled/`, `${base}/paged/`], options: [] }),
+      }));
+      const [stalled, paged] = result.ids;
+      const failed = await waitForExternalJob(headers, stalled, externalTerminal);
+      assert.equal(failed.raw_status, "permanent", JSON.stringify(failed));
+      assert.match(failed.error, /without TOC, section or image progress/);
+      const completed = await waitForExternalJob(headers, paged, externalTerminal);
+      id = completed.results?.[0]?.novel_id;
+      assert.equal(completed.status, "succeeded", JSON.stringify(completed));
+      assert.deepEqual(completed.results[0].new_sections.map(s => s.index), ["1","2","3"]);
+      const detail = await json(await request(`/api/v2/novels/${id}`, { headers }));
+      assert.equal((detail.data ?? detail).display_url, `${base}/view/paged/`);
+      assert.equal((detail.data ?? detail).toc_url, `${base}/paged/`);
+      const conversions = () => request(`/__test/conversion-jobs/${id}`, auth()).then(json);
+      assert.deepEqual(await conversions(), [], "no throwaway automatic conversion");
+      const explicit = await enqueuePlan("Convert", id);
+      assert.equal(await waitForTerminal(explicit), "succeeded");
+      await saveSettings({ "convert.keep-txt": true });
+      const update = await createExternalJobs(headers, { kind: "update", targets: [String(id)] });
+      const unchanged = await waitForExternalJob(headers, update.jobs[0].job_id, externalTerminal);
+      assert.equal(unchanged.status, "succeeded", JSON.stringify(unchanged));
+      assert.equal(unchanged.results[0].updated_count, 0);
+      const jobs = await conversions();
+      assert.equal(jobs.length, 2, "retained text is missing, so update must self-heal it");
+      assert.equal(await waitForTerminal(jobs[1]), "succeeded");
+    } finally {
+      if (id) await request("/api/novels/remove", { method: "POST", ...auth(), body: JSON.stringify({ ids: [id], with_file: true }) });
+      await request(site, { method: "DELETE", ...auth() });
+      await saveSettings({ "queue.max-retries": original.get("queue.max-retries") ?? 3,
+        "convert.keep-txt": original.get("convert.keep-txt") ?? false });
+    }
+  }));
+
   await check("a browser verification fails the download as an authentication problem", async () => {
     const port = await unusedPort();
     const scenarios = [

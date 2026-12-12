@@ -217,12 +217,13 @@ pub fn release_pending(job_id: Option<&str>) -> Statement {
     }
 }
 
-pub fn park_capacity(now: &str, envelope: &AcquisitionEnvelope) -> Statement {
+pub fn park_capacity(now: &str, retry_at: &str, envelope: &AcquisitionEnvelope) -> Statement {
     statement(
-        "UPDATE worker_jobs SET wait_reason = 'capacity', updated_at = ?1 \
-         WHERE job_id = ?3 AND status IN ('pending', 'retryable') \
+        "UPDATE worker_jobs SET wait_reason = 'capacity', updated_at = ?1, admission_waiting = 1, \
+           lease_until = MAX(COALESCE(lease_until, ?5), ?5) \
+         WHERE job_id = ?3 AND status IN ('pending', 'retryable') AND execution_token IS NULL \
            AND EXISTS (SELECT 1 FROM worker_acquisition_lanes WHERE lane = ?2 AND job_id = ?3 AND dispatch_token = ?4)",
-        &[now, lane_value(envelope.lane), envelope.job_id.as_str(), &envelope.dispatch_token],
+        &[now, lane_value(envelope.lane), envelope.job_id.as_str(), &envelope.dispatch_token, retry_at],
     )
 }
 
@@ -317,6 +318,24 @@ mod tests {
         apply(&db, finish_job(NOW,&assignments[0]));
         apply(&db, release(&assignments[0]));
         assert_eq!(reserve_one(&db,"next").unwrap().job_id.as_str(), "a2");
+    }
+
+    #[test]
+    fn capacity_parking_releases_delivery_without_spending_recovery() {
+        let db = database();
+        insert(&db, "busy", "1", "a");
+        let old = reserve_one(&db, "old").unwrap();
+        assert_eq!(apply(&db, park_capacity(NOW, LEASE, &old)), 1);
+        assert_eq!(apply(&db, release(&old)), 1);
+        assert!(reserve_one(&db, "early").is_none());
+        assert_eq!(apply(&db, recover_jobs(LATER)), 0);
+        assert_eq!(apply(&db, reserve(LATER, "2026-11-16T00:31:00Z", "new")), 1);
+        assert_eq!(apply(&db, park_capacity(LATER, LEASE, &old)), 0);
+        assert_eq!(apply(&db, release(&old)), 0);
+        let state: (i64,i64,String) = db.query_row(
+            "SELECT attempts,recovery_attempts,dispatch_token FROM worker_jobs JOIN worker_acquisition_lanes USING(job_id)",
+            [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(state, (0, 0, "new".into()));
     }
 
     #[test]

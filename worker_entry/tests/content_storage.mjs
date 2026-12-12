@@ -1619,7 +1619,9 @@ export default class extends Entry {
 `);
     await defaultLibrary('stale-origin-after-transfer', { required: true, entrypoint: staleWrapper });
     await installDefaultSource();
-    sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','download.interval','0','0'),('local','download.wait-steps','0','0');");
+    // keep-txt=true: the assertion below proves one auto conversion job is
+    // enqueued; keep-txt=false deployments skip that follow-up entirely.
+    sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','download.interval','0','0'),('local','download.wait-steps','0','0'),('local','convert.keep-txt','true','true');");
     await download(target, false);
     const id = scalar("SELECT id FROM novels WHERE ncode='smoke-novel'");
     const client = transferClient(`http://127.0.0.1:${port}`, token);

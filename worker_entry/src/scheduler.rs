@@ -160,12 +160,9 @@ const STUCK_GRACE: chrono::TimeDelta = chrono::TimeDelta::minutes(2);
 /// この reaper は毎分の cron で、バックオフ予定時刻 (`lease_until`) または
 /// 更新時刻から `STUCK_GRACE` 経っても進んでいないアクティブ行を拾い、
 ///
-/// - `retryable` でリトライ枠を使い切った行 (`attempts >= max_retries`) は
-///   再投入しても次の失敗で即枯渇するだけなので、その場で `permanent` に
-///   確定する (consumer と同じ `queue_failed` イベントを出す)。
-/// - それ以外の行は新しい v2 envelope を Queue に再送する。新しい
-///   メッセージは `max_retries` の配信予算を持ち直すので、以後は通常の
-///   claim/retry 経路に復帰する。
+/// - `attempts > max_retries` の retryable または復旧枠を使い切った行を終端化。
+/// - それ以外は再配信待ちに戻す。直列の変換キューは実行中の行か、
+///   実行中がないときの配信予定先頭だけが対象。後続の待ち時間は消失ではない。
 ///
 /// 再送前の `touch_for_reenqueue` CAS と finalize の CAS が、生存している
 /// 配信 (claim 済み) や並行 cron とのレースを排除する。

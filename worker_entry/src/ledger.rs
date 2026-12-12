@@ -163,14 +163,36 @@ impl D1JobLedger {
         format!("e{now:016x}{random:016x}")
     }
 
+    pub(crate) async fn toc_page(&self, job: &JobId, slot: &str, fingerprint: &str) -> Result<Option<String>> {
+        self.prepare(
+            "SELECT page_json FROM worker_job_toc_pages WHERE job_id=? AND slot=? AND fingerprint=?",
+            vec![BindValue::Text(job.as_str().into()), BindValue::Text(slot.into()), BindValue::Text(fingerprint.into())],
+        )?.first(Some("page_json")).await.map_err(worker_error)
+    }
+
+    /// Only the first durable insertion counts as progress. A changed page
+    /// cannot earn unlimited renewals by oscillating between fingerprints.
+    pub(crate) async fn save_toc_page(
+        &self, owner: &narou_rs::platform::JobExecutionOwner, slot: &str, fingerprint: &str, payload: String,
+    ) -> Result<bool> {
+        let result = self.prepare(
+            "INSERT INTO worker_job_toc_pages(job_id,slot,fingerprint,page_json) \
+             SELECT job_id,?1,?2,?3 FROM worker_jobs WHERE job_id=?4 AND execution_token=?5 AND status='running' \
+             ON CONFLICT(job_id,slot) DO NOTHING",
+            vec![BindValue::Text(slot.into()), BindValue::Text(fingerprint.into()), BindValue::Text(payload),
+                BindValue::Text(owner.job_id().into()), BindValue::Text(owner.execution_token().into())],
+        )?.run().await.map_err(worker_error)?;
+        Ok(changed_rows(&result)? != 0)
+    }
+
     /// Read one job row by id.
     async fn select_row(&self, job_id: &str) -> Result<Option<JobRow>> {
         let statement = self.prepare(
             "SELECT job_id, kind, target, options, status, attempts, last_error, created_at, updated_at,
                     checkpoint_json, site_key, normalized_target,
                     CASE WHEN status NOT IN ('pending','retryable') OR kind NOT IN ('download','update','author_check') THEN NULL
-                      WHEN EXISTS (SELECT 1 FROM worker_acquisition_lanes WHERE job_id = worker_jobs.job_id)
-                        THEN CASE WHEN wait_reason = 'capacity' THEN 'capacity' ELSE 'dispatch' END
+                      WHEN wait_reason = 'capacity' AND lease_until > ?2 THEN 'capacity'
+                      WHEN EXISTS (SELECT 1 FROM worker_acquisition_lanes WHERE job_id = worker_jobs.job_id) THEN 'dispatch'
                       WHEN EXISTS (SELECT 1 FROM worker_acquisition_lanes WHERE site_key = worker_jobs.site_key)
                         OR EXISTS (SELECT 1 FROM worker_jobs AS owner WHERE owner.job_id != worker_jobs.job_id
                           AND owner.kind IN ('download','update','author_check')
@@ -1257,9 +1279,15 @@ impl D1JobLedger {
     }
 
     pub async fn park_acquisition_capacity(&self, envelope: &AcquisitionEnvelope) -> Result<()> {
-        self.prepare_core(acquisition_lanes::park_capacity(&self.now_rfc3339(), envelope))?
-            .run().await.map_err(worker_error)?;
-        Ok(())
+        let now = self.clock.now_utc();
+        let retry_at = (now + TimeDelta::seconds(5)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let results = self.db.batch(vec![
+            self.prepare_core(acquisition_lanes::park_capacity(
+                &now.to_rfc3339_opts(SecondsFormat::Nanos, true), &retry_at, envelope,
+            ))?,
+            self.prepare_core(acquisition_lanes::release(envelope))?,
+        ]).await.map_err(worker_error)?;
+        ensure_batch_success(&results)
     }
 }
 
