@@ -31,7 +31,7 @@ headers:
   Sec-Fetch-User: "?1"
   Upgrade-Insecure-Requests: "1"
 sitename: *name
-version: 2.0
+version: 2.1
 
 # ------------------------------------------------------------
 # 目次取得設定
@@ -46,7 +46,10 @@ toc_url: https://\\k<domain>/novel/\\k<ncode>/
 # 現行は奇数行が `episode-list__link episode-list__link--shaded`、偶数行が
 # 素の `episode-list__link` で、要素は追加 class / 属性を持ち得る
 # (`[^"]*` / `[^>]*` で許容し、`>` を越えないようにする)。
-subtitles: '(?:<li class="episode-list__chapter[^"]*"[^>]*>\s*<div class="episode-list__chapter-title[^"]*"[^>]*>(?<chapter>.+?)</div>\s*</li>\s*)?\s*<li class="episode-list__item[^"]*"[^>]*>\s*<a\s[^>]*href="\./(?<index>\d+?)\.html"[^>]*class="episode-list__link(?:\s+[^"<>]*)?"[^>]*>\s*<span class="episode-list__mark[^"]*"[^>]*>.*?</span>\s*<span class="episode-list__title[^"]*"[^>]*>(?<subtitle>.+?)</span>\s*<time class="episode-list__date[^"]*"[^>]*>(?<subdate>[^<]*?)</time>\s*<span class="episode-list__revision[^"]*"(?:[^>]*?\stitle="(?<subupdate>[^"]*?)改稿")?[^>]*>.*?</span>\s*</a>\s*</li>'
+# マーク・日付・改稿欄の有無で話を落とさない。各欄は </a> / </li> を
+# 跨がないので、次の話のタイトル・日時を現在の話として取り込まない。
+subtitles: |-
+  (?:<li class="episode-list__chapter[^"]*"[^>]*>\s*<div class="episode-list__chapter-title[^"]*"[^>]*>(?<chapter>(?:[^<]|<(?:[^/]|/[^al]|/a[^\s>]|/l[^i]|/li[^\s>]))+?)</div>\s*</li>\s*)?\s*<li class="episode-list__item[^"]*"[^>]*>\s*<a\s[^>]*href="\./(?<index>\d+?)\.html"[^>]*class="episode-list__link(?:\s+[^"<>]*)?"[^>]*>\s*(?:<span class="episode-list__mark[^"]*"[^>]*>(?:[^<]|<(?:[^/]|/[^al]|/a[^\s>]|/l[^i]|/li[^\s>]))*?</span>\s*)?<span class="episode-list__title[^"]*"[^>]*>(?<subtitle>(?:[^<]|<(?:[^/]|/[^als]|/a[^\s>]|/l[^i]|/li[^\s>]|/s[^p]|/sp[^a]|/spa[^n]|/span[^\s>]))(?:[^<]|<(?:[^/]|/[^al]|/a[^\s>]|/l[^i]|/li[^\s>]))*?)</span>\s*(?:<time class="episode-list__date[^"]*"[^>]*>(?<subdate>[^<]*?)</time>\s*)?(?:<span class="episode-list__revision[^"]*"(?:[^>]*?\stitle="(?<subupdate>[^"]*?)改稿")?[^>]*>(?:[^<]|<(?:[^/]|/[^al]|/a[^\s>]|/l[^i]|/li[^\s>]))*?</span>\s*)?</a>\s*</li>
 
 href: \\k<index>.html
 
