@@ -241,9 +241,9 @@ jobs:
           path: unsigned/unsigned-mcp-aarch64-pc-windows-msvc/narou_rs_mcp.exe
           if-no-files-found: error
 
-  build:
+  build-windows:
     environment: *cache-environment
-    env:
+    env: &require-codec
       NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
     needs:
       - validate
@@ -290,115 +290,7 @@ jobs:
             builder: cargo
             features: lite
             variant: GPL
-          - name: macOS x64
-            os: macos-15-intel
-            platform: mac
-            arch: x64
-            binary: narou_rs
-            target: x86_64-apple-darwin
-            builder: cargo
-            features: ""
-            variant: ""
-          - name: macOS x64 (GPL)
-            os: macos-15-intel
-            platform: mac
-            arch: x64
-            binary: narou_rs
-            target: x86_64-apple-darwin
-            builder: cargo
-            features: lite
-            variant: GPL
-          - name: macOS ARM64
-            os: macos-15
-            platform: mac
-            arch: arm64
-            binary: narou_rs
-            target: aarch64-apple-darwin
-            builder: cargo
-            features: ""
-            variant: ""
-          - name: macOS ARM64 (GPL)
-            os: macos-15
-            platform: mac
-            arch: arm64
-            binary: narou_rs
-            target: aarch64-apple-darwin
-            builder: cargo
-            features: lite
-            variant: GPL
-          - name: Linux x64
-            os: ubuntu-24.04
-            platform: linux
-            arch: x64
-            binary: narou_rs
-            target: x86_64-unknown-linux-gnu
-            builder: cargo
-            features: ""
-            variant: ""
-          - name: Linux x64 (GPL)
-            os: ubuntu-24.04
-            platform: linux
-            arch: x64
-            binary: narou_rs
-            target: x86_64-unknown-linux-gnu
-            builder: cargo
-            features: lite
-            variant: GPL
-          - name: Linux ARM64
-            os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            binary: narou_rs
-            target: aarch64-unknown-linux-gnu
-            builder: cargo
-            features: ""
-            variant: ""
-          - name: Linux ARM64 (GPL)
-            os: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            binary: narou_rs
-            target: aarch64-unknown-linux-gnu
-            builder: cargo
-            features: lite
-            variant: GPL
-          - name: Raspberry Pi 2/3/4
-            os: ubuntu-24.04
-            platform: linux
-            arch: armv7
-            binary: narou_rs
-            target: armv7-unknown-linux-gnueabihf
-            builder: cross
-            features: ""
-            variant: ""
-          - name: Raspberry Pi 2/3/4 (GPL)
-            os: ubuntu-24.04
-            platform: linux
-            arch: armv7
-            binary: narou_rs
-            target: armv7-unknown-linux-gnueabihf
-            builder: cross
-            features: lite
-            variant: GPL
-          - name: Raspberry Pi Zero
-            os: ubuntu-24.04
-            platform: linux
-            arch: armv6
-            binary: narou_rs
-            target: arm-unknown-linux-gnueabihf
-            builder: cross
-            features: ""
-            variant: ""
-          - name: Raspberry Pi Zero (GPL)
-            os: ubuntu-24.04
-            platform: linux
-            arch: armv6
-            binary: narou_rs
-            target: arm-unknown-linux-gnueabihf
-            builder: cross
-            features: lite
-            variant: GPL
-    steps:
+    steps: &release-build
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
@@ -535,11 +427,132 @@ jobs:
           if-no-files-found: error
       - *cache-stats
 
+  # Unix updaters do not depend on Authenticode. Start as soon as the codec
+  # is ready, and let Windows signing finish independently of the Unix matrix.
+  build-unix:
+    environment: *cache-environment
+    env: *require-codec
+    needs: [validate, codec]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS x64
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+            binary: narou_rs
+            target: x86_64-apple-darwin
+            builder: cargo
+            features: ""
+            variant: ""
+          - name: macOS x64 (GPL)
+            os: macos-15-intel
+            platform: mac
+            arch: x64
+            binary: narou_rs
+            target: x86_64-apple-darwin
+            builder: cargo
+            features: lite
+            variant: GPL
+          - name: macOS ARM64
+            os: macos-15
+            platform: mac
+            arch: arm64
+            binary: narou_rs
+            target: aarch64-apple-darwin
+            builder: cargo
+            features: ""
+            variant: ""
+          - name: macOS ARM64 (GPL)
+            os: macos-15
+            platform: mac
+            arch: arm64
+            binary: narou_rs
+            target: aarch64-apple-darwin
+            builder: cargo
+            features: lite
+            variant: GPL
+          - name: Linux x64
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            binary: narou_rs
+            target: x86_64-unknown-linux-gnu
+            builder: cargo
+            features: ""
+            variant: ""
+          - name: Linux x64 (GPL)
+            os: ubuntu-24.04
+            platform: linux
+            arch: x64
+            binary: narou_rs
+            target: x86_64-unknown-linux-gnu
+            builder: cargo
+            features: lite
+            variant: GPL
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            binary: narou_rs
+            target: aarch64-unknown-linux-gnu
+            builder: cargo
+            features: ""
+            variant: ""
+          - name: Linux ARM64 (GPL)
+            os: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            binary: narou_rs
+            target: aarch64-unknown-linux-gnu
+            builder: cargo
+            features: lite
+            variant: GPL
+          - name: Raspberry Pi 2/3/4
+            os: ubuntu-24.04
+            platform: linux
+            arch: armv7
+            binary: narou_rs
+            target: armv7-unknown-linux-gnueabihf
+            builder: cross
+            features: ""
+            variant: ""
+          - name: Raspberry Pi 2/3/4 (GPL)
+            os: ubuntu-24.04
+            platform: linux
+            arch: armv7
+            binary: narou_rs
+            target: armv7-unknown-linux-gnueabihf
+            builder: cross
+            features: lite
+            variant: GPL
+          - name: Raspberry Pi Zero
+            os: ubuntu-24.04
+            platform: linux
+            arch: armv6
+            binary: narou_rs
+            target: arm-unknown-linux-gnueabihf
+            builder: cross
+            features: ""
+            variant: ""
+          - name: Raspberry Pi Zero (GPL)
+            os: ubuntu-24.04
+            platform: linux
+            arch: armv6
+            binary: narou_rs
+            target: arm-unknown-linux-gnueabihf
+            builder: cross
+            features: lite
+            variant: GPL
+    steps: *release-build
+
   sign-windows:
     name: Sign Windows binaries
     needs:
       - validate
-      - build
+      - build-windows
     runs-on: windows-2025
     environment: CodeSining
     steps:
@@ -648,7 +661,7 @@ jobs:
     name: Create GitHub Release
     needs:
       - validate
-      - build
+      - build-unix
       - sign-windows
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest

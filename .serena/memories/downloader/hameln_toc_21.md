@@ -1,0 +1,1 @@
+サイト定義 syosetu.org.yaml 2.1: 目次のマーク・日時・改稿欄がなくても各話を取得し、空題名の行は隣の話の題名や日時を使わずに除外。src/downloader/toc.rs の hameln_episode_list 系で検証。
