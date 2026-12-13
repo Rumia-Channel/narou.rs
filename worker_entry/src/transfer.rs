@@ -78,7 +78,26 @@ pub async fn handle(mut req:Request,env:Env)->worker::Result<Response>{
     if !matches!(req.method(),Method::Get|Method::Head)&&!crate::same_origin(&req){return error::response(&invalid("origin_mismatch","same-origin request required"));}
     if header(&req,"content-encoding").ok().flatten().is_some_and(|v|!v.eq_ignore_ascii_case("identity")){return error::response(&invalid("unsupported_content_encoding","transfer bodies must be unencoded"));}
     let Some(permit)=crate::memory_budget::try_heavy()else{return error::response(&TransferError::Busy{code:"memory_capacity",message:"another heavy request is active".into()});};
-    match dispatch(&mut req,&env,permit).await{Ok(response)=>Ok(response),Err(error)=>error::response(&error)}
+    // A paused/cancelled upload otherwise waits forever for the rest of its
+    // request body inside `req.stream()`. The isolate-local heavy permit is a
+    // plain RAII token, so race the incoming request's abort signal against
+    // the handler and drop the losing future: cancellation must actually
+    // release the permit instead of poisoning later uploads and downloads in
+    // the same isolate.
+    let disconnect=crate::disconnect::disconnect_signal(&req)?;
+    let work=dispatch(&mut req,&env,permit);
+    futures::pin_mut!(work);
+    let aborted=disconnect.future.clone();
+    futures::pin_mut!(aborted);
+    let result=match futures::future::select(work,aborted).await{
+        futures::future::Either::Left((result,_))=>result,
+        futures::future::Either::Right((_,work))=>{
+            drop(work);
+            Err(invalid("client_disconnected","client disconnected before the transfer response completed"))
+        }
+    };
+    drop(disconnect);
+    match result{Ok(response)=>Ok(response),Err(error)=>error::response(&error)}
 }
 async fn dispatch(req:&mut Request,env:&Env,permit:crate::memory_budget::MemoryPermit)->Result<Response,TransferError>{
     let (service,scope,journal)=crate::composition::build_transfer_service(env).await?;

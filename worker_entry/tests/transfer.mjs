@@ -6,6 +6,7 @@ import {existsSync,mkdirSync,mkdtempSync,readFileSync,writeFileSync,rmSync} from
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {crc32} from 'node:zlib';
 import {once} from 'node:events';
+import {PassThrough} from 'node:stream';
 import {dirname,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 const root=join(dirname(fileURLToPath(import.meta.url)),'..');
@@ -111,7 +112,7 @@ export async function waitForDeployedTransfer(client){
 }
 export function transferClient(base,token,{verifyPrimary=false,fetcher=fetch}={}){
   const client={base,token,verifyPrimary,requests:[],
-    async request(path,init={}){const bytes=init.body===undefined?0:Buffer.byteLength(init.body);if(init.headers?.['content-type']==='application/octet-stream')assert(bytes<=WIRE);
+    async request(path,init={}){const bytes=init.body===undefined?0:(Buffer.isBuffer(init.body)||typeof init.body==='string'?Buffer.byteLength(init.body):0);if(init.headers?.['content-type']==='application/octet-stream')assert(bytes<=WIRE);
       const v2=client.verifyPrimary&&path.startsWith('/api/transfer/v2/');
       const request = {...init, redirect:'manual', headers:new Headers({Authorization:`Bearer ${token}`,...client.extraHeaders,...init.headers})};
       const canReplay = v2 && canReplayTransferRequest(path, request);
@@ -145,7 +146,10 @@ export function transferClient(base,token,{verifyPrimary=false,fetcher=fetch}={}
         await sleep(delay);
       }
       if(v2)assert.equal(response.headers.get('x-test-transfer-primary-only'),'true',`all v2 store access must use primary (HTTP ${response.status}, marker ${response.headers.get('x-test-transfer-primary-only')===null?'absent':'present'})`);
-      const wasmBytes=Number(response.headers.get('x-test-transfer-wasm-bytes'));if(Number.isSafeInteger(wasmBytes)&&wasmBytes>0)client.memoryHighWater=Math.max(client.memoryHighWater??0,wasmBytes);if(response.headers.get('x-test-transfer-fault-fired')==='true')client.faults=(client.faults??0)+1;return response;},
+      const wasmBytes=Number(response.headers.get('x-test-transfer-wasm-bytes'));if(Number.isSafeInteger(wasmBytes)&&wasmBytes>0)client.memoryHighWater=Math.max(client.memoryHighWater??0,wasmBytes);if(response.headers.get('x-test-transfer-fault-fired')==='true')client.faults=(client.faults??0)+1;
+      const d1Roundtrips=Number(response.headers.get('x-test-transfer-d1-roundtrips')),d1Statements=Number(response.headers.get('x-test-transfer-d1-statements')),d1BatchCalls=Number(response.headers.get('x-test-transfer-d1-batch-calls'));
+      client.lastD1={roundtrips:d1Roundtrips,statements:d1Statements,batchCalls:d1BatchCalls};client.d1Roundtrips=(client.d1Roundtrips??0)+d1Roundtrips;client.d1Statements=(client.d1Statements??0)+d1Statements;client.d1BatchCalls=(client.d1BatchCalls??0)+d1BatchCalls;
+      return response;},
     async json(path,init={}){for(let attempt=0;;attempt++){const response=await client.request(path,init);const text=await response.text();let body;try{body=text?JSON.parse(text):null;}catch{throw new Error(`HTTP ${response.status}: ${text.slice(0,1000)}`);}
       if(((response.status===503||response.status===423)&&body?.error?.retryable||response.status===409&&body?.error?.code==='too_many_sessions')&&attempt<1200){await sleep(50);continue;}return{response,body};}},
     async caps(){const{response,body}=await client.json('/api/transfer/v2/capabilities');assert.equal(response.status,200,JSON.stringify(body));assert.equal(body.protocol_version,2);assert.equal(body.storage.import.allowed,true,JSON.stringify(body));return body;},
@@ -215,11 +219,57 @@ async function contracts(){
     const a=setup('a'),b=setup('b');let wa=await start(a),wb=await start(b);let ca=wa.client,cb=wb.client;
     assert.equal((await fetch(ca.base+'/api/transfer/v2/capabilities')).status,401);
     assert.equal((await ca.request('/api/transfer/export?ids=1')).status,404);assert.equal((await ca.request('/api/transfer/import',{method:'POST',body:'retired'})).status,404);
+
+    // A browser cancellation can leave the upload stream open from the
+    // server's point of view. The in-flight request must hold the isolate
+    // permit before the abort, and the abort must release it again.
+    const interrupted=await ca.createImport([fixtureNovel('interrupt-upload')]);
+    const firstFrame=encodeBatch([{file_id:0xffffffff,chunk_index:0,bytes:interrupted.wire.bytes.subarray(0,Math.min(1024,interrupted.wire.bytes.length)),final:false}]);
+    const uploadBody=new PassThrough();const uploadAbort=new AbortController();
+    const hangingUpload=ca.request(`${interrupted.path}/manifest/chunks/0`,{method:'PUT',duplex:'half',body:uploadBody,signal:uploadAbort.signal,headers:{'x-narou-transfer-secret':interrupted.secret,'content-type':'application/octet-stream','x-transfer-record-count':'1','x-transfer-body-bytes':String(firstFrame.length)}});
+    uploadBody.write(firstFrame.subarray(0,firstFrame.length-1));
+    let occupied=0;for(let i=0;i<50;i++){const probe=await ca.request('/api/transfer/v2/capabilities');occupied=probe.status;await probe.text();if(occupied===503)break;await sleep(100);}
+    assert.equal(occupied,503,'the streaming upload fixture must occupy the transfer permit before it is aborted');
+    uploadAbort.abort();await assert.rejects(hangingUpload);uploadBody.destroy();
+    let released=0;for(let i=0;i<50;i++){const probe=await ca.request('/api/transfer/v2/capabilities');released=probe.status;await probe.text();if(released===200)break;await sleep(100);}
+    assert.equal(released,200,'an aborted streaming upload must release the isolate transfer permit');
+    await interrupted.cancel();
+    console.log('PASS client-aborted streaming upload releases the heavy transfer permit');
+
+    // Manifest parsing is paged at 100 wire records. A duplicate path whose
+    // first occurrence is in an earlier page must still be rejected when the
+    // parser resumes from its durable checkpoint.
+    const duplicateFiles=Array.from({length:120},(_,index)=>({path:`duplicate-${index}.bin`,bytes:Buffer.from([index&255])}));
+    duplicateFiles[119]={path:'duplicate-0.bin',bytes:Buffer.from([7])};
+    const crossPageDuplicate=await ca.createImport([fixtureNovel('duplicate-across-pages',duplicateFiles)]);
+    await crossPageDuplicate.manifest();
+    const d1Before={roundtrips:ca.d1Roundtrips??0,statements:ca.d1Statements??0,batchCalls:ca.d1BatchCalls??0};
+    await crossPageDuplicate.until(value=>value.state==='failed');assert.match(String(crossPageDuplicate.status.error),/duplicate_path/);
+    const d1Used={roundtrips:(ca.d1Roundtrips??0)-d1Before.roundtrips,statements:(ca.d1Statements??0)-d1Before.statements,batchCalls:(ca.d1BatchCalls??0)-d1Before.batchCalls};
+    assert(d1Used.roundtrips<=80,`paged manifest parse regressed to per-record D1 round trips: ${JSON.stringify(d1Used)}`);
+    await crossPageDuplicate.drain();
+    console.log(`PASS paged manifest parse stays batched (${JSON.stringify(d1Used)})`);
+    const pagedFiles=Array.from({length:150},(_,index)=>({path:`paged-${index}.bin`,bytes:Buffer.from([index&255])}));
+    assert.equal((await ca.importData([fixtureNovel('paged-manifest',pagedFiles)])).status.state,'completed');
+    console.log('PASS paged manifest parse rejects cross-page duplicates and imports 150 file records');
+
     const large=Buffer.alloc(17*1024*1024);for(let i=0;i<large.length;i++)large[i]=(i*31+(i>>>7))&255;
     const first=fixtureNovel('first',[{path:'notes.bin',bytes:large},{path:'replace.txt',bytes:Buffer.from('user settings')},{path:'本文/cache/old.yaml',bytes:Buffer.from('body: historic\n')}]);
     const imported=await ca.importData([first],{profile:'complete'});assert.equal(imported.status.state,'completed');assert.equal(imported.plan[0].action,'create');
     let listed=(await ca.json('/api/novels')).body.data;const id=listed.find(v=>v.toc_url===first.toc_url).id;
     const runtime=await ca.exportData([id]);assert(!runtime.files.has('novels/0/本文/cache/old.yaml'));assertFileBytes(runtime.files.get('novels/0/notes.bin'),large,'runtime notes.bin');
+    const abortedDownload=await ca.createExport([id]);
+    const downloadAbort=new AbortController();
+    const downloadResponse=await ca.request(`${abortedDownload.path}/batches/0`,{headers:abortedDownload.headers(),signal:downloadAbort.signal});
+    assert.equal(downloadResponse.status,200);
+    assert(Number(downloadResponse.headers.get('x-transfer-body-bytes'))>1024*1024,'the download cancellation fixture must use a multi-megabyte batch');
+    let downloadOccupied=0;for(let i=0;i<50;i++){const probe=await ca.request('/api/transfer/v2/capabilities');downloadOccupied=probe.status;await probe.text();if(downloadOccupied===503)break;await sleep(100);}
+    assert.equal(downloadOccupied,503,'the open download response must occupy the transfer permit before it is aborted');
+    downloadAbort.abort();try{await downloadResponse.body?.cancel();}catch{/* already aborted */}
+    let downloadReleased=0;for(let i=0;i<50;i++){const probe=await ca.request('/api/transfer/v2/capabilities');downloadReleased=probe.status;await probe.text();if(downloadReleased===200)break;await sleep(100);}
+    assert.equal(downloadReleased,200,'an aborted download response must release the isolate transfer permit');
+    await abortedDownload.cancel();
+    console.log('PASS client-aborted download releases the heavy transfer permit');
     const complete=await ca.exportData([id],{profile:'complete'});assert(complete.files.has('novels/0/本文/cache/old.yaml'));
     const transferred=complete.manifest.novels.map((novel,index)=>({...novel,files:novel.files.map(file=>({path:file.path,bytes:complete.files.get(`novels/${index}/${file.path}`)}))}));
     const second=await cb.importData(transferred,{profile:'complete'});assert.equal(second.status.state,'completed');const idb=(await cb.json('/api/novels')).body.data.find(v=>v.toc_url===first.toc_url).id;
