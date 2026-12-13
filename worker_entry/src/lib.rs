@@ -30,6 +30,7 @@ mod db_handle;
 mod d1_cookie_store;
 mod d1_object_store;
 mod d1_repository;
+mod disconnect;
 mod executor;
 mod epub_order;
 mod epub_stream;

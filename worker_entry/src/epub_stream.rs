@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use sha2::{Digest, Sha256};
 use narou_rs::application::convert::ConvertedText;
 use narou_rs::application::novel_access::{NovelAccess, NovelReadLease, NovelReadScope};
@@ -14,39 +14,10 @@ use worker::{Env, Method, Request, Response, Result};
 
 use crate::{epub_download_filename, epub_image_key, load_global_settings_map, load_illustration_index,
     load_local_settings_map, load_novel_settings, report_missing_illustrations, sanitize_content_disposition, setting_text, stream_error};
+use crate::disconnect::{DisconnectSignal, disconnect_signal};
 
 const CHUNK: usize = 64 * 1024;
 const MAX_IMAGES: usize = 512;
-
-/// The client's disconnect reaches the Worker only through the request's own
-/// abort signal. One listener settles one promise; the pending upstream read
-/// waits for it, so a cancelled consumer ends the response and aborts the
-/// upstream request instead of draining a body nobody will read.
-struct DisconnectSignal {
-    signal: worker::web_sys::AbortSignal,
-    listener: js_sys::Function,
-    future: futures::future::Shared<wasm_bindgen_futures::JsFuture>,
-}
-
-impl Drop for DisconnectSignal {
-    fn drop(&mut self) {
-        let _ = self.signal.remove_event_listener_with_callback("abort", &self.listener);
-    }
-}
-
-fn disconnect_signal(req: &Request) -> Result<DisconnectSignal> {
-    let signal = req.inner().signal();
-    let mut listener = None;
-    let aborted = js_sys::Promise::new(&mut |resolve, _reject| {
-        listener = Some(resolve);
-    });
-    let listener = listener.expect("Promise executor runs synchronously");
-    signal.add_event_listener_with_callback("abort", &listener)?;
-    if signal.aborted() {
-        listener.call0(&wasm_bindgen::JsValue::UNDEFINED)?;
-    }
-    Ok(DisconnectSignal { signal, listener, future: wasm_bindgen_futures::JsFuture::from(aborted).shared() })
-}
 
 /// One upstream chunk. A disconnected client ends the response instead of
 /// waiting for a body nobody will read: dropping the pending read aborts the

@@ -13,13 +13,19 @@ function instrument(database,mode,state){
     if(name==='constructor')return target.constructor;
     if(name==='bind')return(...values)=>statement(target.bind(...values),sql,values);
     if(name==='first')return async(...args)=>{
-      const row=await target.first(...args);
-      if(row&&mode==='snapshot_epoch_after_read'&&!state.fired&&/^SELECT prefix,owner,epoch FROM transfer_snapshot_gates WHERE /.test(sql)){
-        const result=await database.withSession('first-primary').prepare('UPDATE novel_access_gates SET epoch=epoch+1 WHERE prefix=? AND owner=? AND epoch=? AND closed=1 AND epoch<9007199254740991').bind(row.prefix,row.owner,row.epoch).run();
-        if(result.meta.changes!==1)throw new Error('snapshot epoch fixture lost its exact original gate');
-        state.fired=true;
+      let row;
+      if(mode==='snapshot_epoch_after_read'&&!state.fired&&/^SELECT prefix,owner,epoch FROM transfer_snapshot_gates WHERE /.test(sql)){
+        state.d1Roundtrips=(state.d1Roundtrips??0)+1;state.d1Statements=(state.d1Statements??0)+1;
+        row=await target.first(...args);
+        if(row){
+          const result=await database.withSession('first-primary').prepare('UPDATE novel_access_gates SET epoch=epoch+1 WHERE prefix=? AND owner=? AND epoch=? AND closed=1 AND epoch<9007199254740991').bind(row.prefix,row.owner,row.epoch).run();
+          if(result.meta.changes!==1)throw new Error('snapshot epoch fixture lost its exact original gate');
+          state.fired=true;
+        }
+        return row;
       }
-      return row;
+      state.d1Roundtrips=(state.d1Roundtrips??0)+1;state.d1Statements=(state.d1Statements??0)+1;
+      return target.first(...args);
     };
     if(name==='all')return async(...args)=>{
       if(mode==='member_before_read'&&!state.fired&&/FROM json_each\(\?\) j LEFT JOIN novels n ON n.id=j.value/.test(sql)){
@@ -30,7 +36,12 @@ function instrument(database,mode,state){
         if(await primary.prepare('SELECT id FROM novels WHERE id=?').bind(id).first())throw new Error('member fixture did not remove its exact novel');
         state.fired=true;
       }
+      state.d1Roundtrips=(state.d1Roundtrips??0)+1;state.d1Statements=(state.d1Statements??0)+1;
       return target.all(...args);
+    };
+    if(name==='run')return async(...args)=>{
+      state.d1Roundtrips=(state.d1Roundtrips??0)+1;state.d1Statements=(state.d1Statements??0)+1;
+      return target.run(...args);
     };
     const value=Reflect.get(target,name,target);return typeof value==='function'?value.bind(target):value;
   }});originals.set(proxy,target);queries.set(proxy,sql);return proxy;};
@@ -40,6 +51,7 @@ function instrument(database,mode,state){
     if(name==='withSession')return(...args)=>{state.sessions.push(args[0]);if(state.primaryOnly&&args[0]==='first-unconstrained')throw new Error('replica session forbidden for transfer v2');return wrap(target.withSession(...args));};
     if(name==='batch')return async items=>{const texts=items.map(item=>queries.get(item)??'');const commit=texts.some(sql=>/UPDATE transfer_targets SET committed=1/.test(sql));const privateStep=texts.some(sql=>/UPDATE transfer_(export_selection_state|snapshot_state) SET/.test(sql));const initialized=texts.some(sql=>/UPDATE transfer_stage_owners SET [^;]*initialized=1/.test(sql));
       if(commit&&mode==='commit_before'){state.fired=true;throw new Error('fixture unavailable before transfer commit');}
+      state.d1Roundtrips=(state.d1Roundtrips??0)+1;state.d1Statements=(state.d1Statements??0)+items.length;state.d1BatchCalls=(state.d1BatchCalls??0)+1;
       const result=await target.batch(items.map(item=>originals.get(item)??item));
       if(commit&&mode==='commit_after'&&!state.fired){state.fired=true;throw new Error('fixture lost D1 commit acknowledgement');}
       if(privateStep&&mode==='backend_after'&&!state.fired){state.fired=true;throw new Error('fixture lost private cursor commit acknowledgement');}
@@ -122,6 +134,6 @@ export default class TransferFailureWorker extends Worker{
     const response=await new Worker(this.ctx,{...this.env,DB:instrument(this.env.DB,mode,state)}).fetch(request);
     // Direct D1 binding calls already run on primary; Sessions API is only
     // needed to opt into replicas. Keep rejecting every unconstrained session.
-    const result=new Response(response.body,response);result.headers.set('x-test-transfer-fault-fired',String(state.fired));result.headers.set('x-test-transfer-primary-only',String(state.sessions.every(value=>value==='first-primary')));result.headers.set('x-test-transfer-wasm-bytes',String(sample().wasmBytes));return result;
+    const result=new Response(response.body,response);result.headers.set('x-test-transfer-fault-fired',String(state.fired));result.headers.set('x-test-transfer-primary-only',String(state.sessions.every(value=>value==='first-primary')));result.headers.set('x-test-transfer-wasm-bytes',String(sample().wasmBytes));result.headers.set('x-test-transfer-d1-roundtrips',String(state.d1Roundtrips??0));result.headers.set('x-test-transfer-d1-statements',String(state.d1Statements??0));result.headers.set('x-test-transfer-d1-batch-calls',String(state.d1BatchCalls??0));return result;
   }
 }
