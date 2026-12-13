@@ -642,7 +642,7 @@ test('a silently lost browser relay rejects a waiting ZIP write instead of hangi
     let failure;
     const writing = sink.write(Uint8Array.of(23)); writing.catch(error => { failure = error; });
     await h.started.promise; await h.restart(); await h.advance(15_000); await tick();
-    assert.match(failure?.message || 'write is still pending', /状態が失われました/);
+    assert.match(failure?.message || 'write is still pending', /ダウンロードが中断されました/);
   } finally { await h.dispose(controller); }
 });
 

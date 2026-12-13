@@ -62,7 +62,7 @@ const ROLE_LABELS = Object.freeze({
   settings: '変換設定',
   illustration: '挿絵',
   illustration_index: '挿絵索引',
-  raw: '取得時の raw データ',
+  raw: '取得時のページ',
   history: '旧本文・差分履歴',
   generated: '再生成可能な出力',
   unknown: '分類できないファイル',
@@ -1118,7 +1118,7 @@ async function recoverPendingOperation(ctx) {
         await reconcile();
       } else {
         const delay = retryDelayMs(attempt, error);
-        progress(ctx, { phase: 'retry', label: `${pending.path} を再試行します (${Math.ceil(delay / 1000)} 秒後)`, attempt: attempt + 1 });
+        progress(ctx, { phase: 'retry', label: `${Math.ceil(delay / 1000)} 秒後にもう一度サーバーに接続します…`, attempt: attempt + 1 });
         await sleep(delay, ctx);
       }
     }
@@ -1279,7 +1279,7 @@ async function discardManagedSession(ctx, payload) {
       const latest = (await managedSessions(ctx)).find((session) => session.session_id === record.sessionId);
       if (!latest || isTerminal(latest.state)) { await ctx.store.remove(key); return; }
       if (latest.state !== 'cancelling') throw new TransferError('cancel_unconfirmed', '取消結果が未確定です。同じ操作 identity を保持しています。');
-      progress(ctx, { phase: 'cancel', label: '未公開分の回復・回収を待っています…' });
+      progress(ctx, { phase: 'cancel', label: '転送を取り消しています。保存済みの作品は残ります…' });
       await sleep(500, ctx);
     }
   } catch (error) { throw error; }
@@ -1328,7 +1328,7 @@ async function freshCreationTicket(ctx) {
     throw new TransferError('abi_mismatch', 'サーバーが更新されました。ページを再読み込みしてください。');
   }
   if (capabilities.storage?.policy_version !== ctx.capabilities.storage?.policy_version) {
-    throw new TransferError('policy_changed', '保存先の file policy が変わりました。内容を選び直してください。');
+    throw new TransferError('policy_changed', '保存できるファイルの種類が変わりました。転送する内容を選び直してください。');
   }
   if (!capabilities.creation_ticket) throw new TransferError('protocol_error', 'creation_ticket がありません。');
   ctx.capabilities = capabilities;
@@ -1452,7 +1452,7 @@ async function runImport(ctx, payload) {
   if (payload.requestId && !resume) throw new TransferError('resume_missing', '再開用の記録がありません。');
   ctx.direction = 'imports';
   ctx.fileName = file.name || 'archive.zip';
-  phase(ctx, 'validate', 'ZIP 全体の CRC・サイズ・SHA を検証しています…');
+  phase(ctx, 'validate', 'ZIP の中のファイルが壊れていないか確認しています…');
   const readRange = async (offset, length) => {
     throwIfAborted(ctx);
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0
@@ -1479,7 +1479,7 @@ async function runImport(ctx, payload) {
     const fingerprint = validated.fingerprint;
     if (!/^[a-f0-9]{64}$/.test(fingerprint || '')) throw new TransferError('protocol_error', 'source fingerprint が不正です。');
     if (resume && resume.fingerprint !== fingerprint) {
-      throw new TransferError('source_mismatch', '選択した ZIP は中断した ZIP と内容が異なります。元の ZIP を選び直してください。新しい session は作成していません。');
+      throw new TransferError('source_mismatch', '前回と内容が異なる ZIP です。再開するには、前回と同じ ZIP を選んでください。');
     }
     ctx.fingerprint = fingerprint;
     const storage = ctx.capabilities.storage;
@@ -1497,7 +1497,7 @@ async function runImport(ctx, payload) {
       }
       if (!resume.selection || resume.selection.policy_version !== storage.policy_version
         || resume.selection.allow_raw !== !forbidden.has('raw')) {
-        throw new TransferError('policy_changed', '保存先 policy が変わったため、この選択のまま再開できません。');
+        throw new TransferError('policy_changed', '保存先の設定が変わりました。取り込む内容を選び直してください。');
       }
       selection = resume.selection;
     } else {
@@ -1520,7 +1520,7 @@ async function runImport(ctx, payload) {
       ctx.conflictPolicy = decision.conflictPolicy === 'overwrite' ? 'overwrite' : 'skip';
     }
     ctx.selection = selection;
-    phase(ctx, 'manifest', '確認済みの選択だけで転送 manifest を作成しています…');
+    phase(ctx, 'manifest', '取り込むファイルの一覧を作成しています…');
     spool = await ByteSpool.open(`import-${crypto.randomUUID()}`);
     const manifestInfo = JSON.parse(await ctx.wasm.write_transfer_manifest(handle, JSON.stringify(selection), async (chunk) => {
       throwIfAborted(ctx);
@@ -1538,9 +1538,9 @@ async function runImport(ctx, payload) {
     }
     if (resume) {
       if (resume.createRequest?.manifest_sha256 !== wireSha || resume.createRequest?.manifest_size !== wireSize.toString()) {
-        throw new TransferError('projection_mismatch', '元の投影 manifest と一致しないため再開を停止しました。');
+        throw new TransferError('projection_mismatch', '取り込むファイルの一覧が前回と異なるため、再開できませんでした。');
       }
-      phase(ctx, 'resume', '確定 receipt とローカル prefix を検証して再開します…');
+      phase(ctx, 'resume', '前回どこまで送信できたか確認しています…');
       await recoverCreation(ctx);
       await resumeIfPaused(ctx);
     } else {
@@ -1591,7 +1591,7 @@ async function driveImport(ctx, handle, spool, wireSize, wireSha) {
     }
     if (isTerminal(status.state)) throw new TransferError(`session_${status.state}`, String(status.error || status.state));
     if (status.state === 'receiving_manifest') {
-      phase(ctx, 'manifest_upload', '転送 manifest の未確定部分を送信しています…');
+      phase(ctx, 'manifest_upload', '取り込むファイルの一覧を送信しています…');
       await uploadManifest(ctx, spool, wireSize, status);
       await sessionOperation(ctx, `${sessionPath(ctx)}/manifest/seal`, { size: wireSize.toString(), sha256: wireSha });
       await spool.close({ remove: true });
@@ -1599,7 +1599,7 @@ async function driveImport(ctx, handle, spool, wireSize, wireSha) {
     }
     if (status.next_action === 'advance' || status.next_action === 'finalize_file') {
       phase(ctx, status.state === 'publishing' ? 'publish' : 'planning',
-        status.state === 'publishing' ? '作品ごとの公開を確定しています…' : 'サーバーが計画・検証を進めています…');
+        status.state === 'publishing' ? '作品をライブラリに保存しています…' : 'サーバーで取り込み内容を確認しています…');
       await postAdvance(ctx);
       continue;
     }
@@ -1608,7 +1608,7 @@ async function driveImport(ctx, handle, spool, wireSize, wireSha) {
       ctx.uploadStats = await uploadFiles(ctx, handle, files);
       adoptStatus(ctx, (await apiRequest(ctx, sessionPath(ctx))).body);
       if (['advance', 'finalize_file'].includes(ctx.status.next_action)) continue;
-      phase(ctx, 'ready', '全ファイルの検証済み receipt を確認しています…');
+      phase(ctx, 'ready', 'すべてのファイルが正しく届いたか確認しています…');
       await sessionOperation(ctx, `${sessionPath(ctx)}/ready`);
       continue;
     }
@@ -1620,7 +1620,7 @@ async function driveImport(ctx, handle, spool, wireSize, wireSha) {
       const confirmed = await requestUi(ctx, 'plan-confirm', { ...summary, stale });
       if (!confirmed) {
         await sessionOperation(ctx, `${sessionPath(ctx)}/pause`);
-        throw new TransferError('aborted', '公開を一時停止しました。検証済みのデータは保持しています。');
+        throw new TransferError('aborted', '取り込みを一時停止しました。送信済みのデータは残っています。');
       }
       try {
         await sessionOperation(ctx, `${sessionPath(ctx)}/publish`, { plan_revision: summary.planRevision });
@@ -1671,7 +1671,7 @@ async function sendBatch(ctx, path, body) {
   }
   const response = await withRetry(ctx, () => apiRequest(ctx, path, {
     method: 'PUT', binary: body, headers: { 'x-transfer-record-count': String(records.length) },
-  }), { operation: 'バッチ送信' });
+  }), { operation: 'データの送信' });
   await checkBatchResponse(ctx, response, records);
   return response;
 }
@@ -1680,7 +1680,7 @@ async function checkBatchResponse(ctx, response, records) {
   const body = response.body;
   if (!Array.isArray(body?.receipts) || body.receipts.length > records.length
     || (!body.failure && body.receipts.length !== records.length)) {
-    throw new TransferError('protocol_error', 'バッチ内の全レコードの receipt が返されませんでした。');
+    throw new TransferError('protocol_error', '送信したデータがすべて届いたか確認できませんでした。');
   }
   for (let index = 0; index < body.receipts.length; index += 1) {
     const receipt = body.receipts[index], expected = records[index].header;
@@ -1690,12 +1690,12 @@ async function checkBatchResponse(ctx, response, records) {
         : receipt.outcome === 'accepted'))
       || parseDecimal(receipt.confirmed_bytes, -1n) !== BigInt(expected.chunk_index) * BigInt(ctx.limits.chunkBytes) + BigInt(expected.payload_size)
       || !/^[a-f0-9]{64}$/.test(receipt.confirmed_prefix_sha256 || '')) {
-      throw new TransferError('protocol_error', 'バッチの receipt が送信したレコードに対応しません。');
+      throw new TransferError('protocol_error', 'サーバーの受信記録と送信内容が一致しなかったため、取り込みを止めました。');
     }
     const finalSha = expected.file_id === MANIFEST_FILE_ID ? ctx.createRequest?.manifest_sha256
       : ctx.expectedFileHashes?.get(expected.file_id);
     if (expected.final && finalSha && receipt.confirmed_prefix_sha256 !== finalSha) {
-      throw new TransferError('hash_mismatch', 'final receipt の whole-file SHA がローカルの検証済み値と一致しません。');
+      throw new TransferError('hash_mismatch', 'サーバーに届いたファイルの内容が元の ZIP と一致しません。');
     }
   }
   adoptStatus(ctx, body.status || body);
@@ -1704,7 +1704,7 @@ async function checkBatchResponse(ctx, response, records) {
   if (body.failure) {
     const failure = body.failure;
     throw new TransferError(failure.code || 'chunk_conflict',
-      `バッチの一部が確定した後に失敗しました: ${failure.message || failure.code}。再開時に確定 receipt を照合します。`);
+      `データの送信が止まりました。再開時に、どこまで届いたか確認します。\n${failure.message || failure.code}`);
   }
 }
 
@@ -1828,6 +1828,7 @@ function summarizePlan(planPages) {
   const counts = { create: 0, overwrite: 0, skip: 0, reject: 0, failed: 0, other: 0 };
   const errors = [], samples = [];
   let planRevision = null, total = 0;
+  const actionLabels = { create: '新規', overwrite: '上書き', skip: 'スキップ', reject: '取り込み不可', failed: '失敗' };
   for (const page of planPages) {
     if (planRevision !== null && planRevision !== page.plan_revision) {
       throw new TransferError('plan_stale', 'ページ取得中に plan revision が変わりました。再開して再確認してください。');
@@ -1842,7 +1843,7 @@ function summarizePlan(planPages) {
       counts[action in counts ? action : 'other'] += 1;
       const title = String(item.title || item.toc_url || '');
       if (receipt?.error || action === 'reject') errors.push(`${title}: ${receipt?.error || item.reason || '拒否'}`);
-      if (samples.length < 30) samples.push(`${action}: ${title}`);
+      if (samples.length < 30) samples.push(`${actionLabels[action] || 'その他'}: ${title}`);
     }
   }
   return { counts, errors, samples, total, planRevision };
@@ -1911,7 +1912,7 @@ async function runExport(ctx, payload) {
     if (ctx.pendingOperation) await recoverPendingOperation(ctx);
     const retained = adoptStatus(ctx, (await apiRequest(ctx, sessionPath(ctx))).body);
     if (retained.state !== 'released' && ctx.policyVersion !== ctx.capabilities.storage.policy_version) {
-      throw new TransferError('policy_changed', '選択を確定した file policy と保存先が変わりました。この snapshot のまま再開できません。');
+      throw new TransferError('policy_changed', '保存先の設定が変わりました。書き出す内容を選び直してください。');
     }
     await resumeIfPaused(ctx);
   } else {
@@ -1948,32 +1949,32 @@ async function runExport(ctx, payload) {
         resumeSupported: ctx.store.persistent, availableBytes: storage.available_bytes });
       if (!decision?.confirm) {
         await sessionOperation(ctx, `${sessionPath(ctx)}/pause`);
-        throw new TransferError('aborted', 'snapshot を作成せず一時停止しました。');
+        throw new TransferError('aborted', '書き出しを始める前に一時停止しました。');
       }
       const selection = canonicalSelection(decision, storage.policy_version, forbidden);
       ctx.selection = selection;
       ctx.policy = { profile: selection.profile, extra_roles: selection.extra_roles };
       const digest = await selectionDigest(selection.profile, selection.extra_roles, catalogRevision, items);
-      phase(ctx, 'select', '選択した file identity を確定しています…');
+      phase(ctx, 'select', '書き出すファイルを確認しています…');
       await sessionOperation(ctx, `${sessionPath(ctx)}/select`, { profile: selection.profile,
         extra_roles: selection.extra_roles, catalog_revision: catalogRevision, selection_digest: digest });
       continue;
     }
     if (status.next_action === 'advance' || status.next_action === 'finalize_file') {
       phase(ctx, status.state === 'cataloguing' ? 'catalog' : 'prepare',
-        status.state === 'cataloguing' ? '実バイトを読む前に catalog を作成しています…' : '選択したファイルだけの snapshot を準備しています…');
+        status.state === 'cataloguing' ? '書き出せるファイルを調べています…' : '選んだファイルを書き出す準備をしています…');
       progress(ctx, { state: status.state, nextAction: status.next_action, confirmed: status.confirmed_bytes, published: status.published_novels });
       await postAdvance(ctx); continue;
     }
     throw new TransferError('protocol_error', `書き出し状態 ${status.state}/${status.next_action} を処理できません。`);
   }
 
-  phase(ctx, 'manifest', '固定した snapshot の manifest を受信しています…');
+  phase(ctx, 'manifest', '書き出すファイルの一覧を受信しています…');
   const manifest = await fetchExportManifest(ctx);
   const reader = createExportReader(ctx, manifest.spool);
   let written = 0n;
   try {
-    phase(ctx, 'download', '端末の WASM で ZIP を作成しています…');
+    phase(ctx, 'download', 'ファイルを受信しながら ZIP にまとめています…');
     await ctx.wasm.build_zip(reader.readManifest, String(manifest.size), reader.readChunk, async (chunk) => {
       throwIfAborted(ctx);
       const source = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
@@ -1989,9 +1990,9 @@ async function runExport(ctx, payload) {
   await requestUi(ctx, 'sink-close', {});
   ctx.outputBytes = written.toString(); ctx.outputClosed = true;
   await saveSessionRecord(ctx);
-  phase(ctx, 'complete', '保存先の close 成功をサーバーへ確定しています…');
+  phase(ctx, 'complete', '書き出しの完了をサーバーに知らせています…');
   const completed = await sessionOperation(ctx, `${sessionPath(ctx)}/complete`, { archive_size: written.toString(), archive_sha256: null });
-  if (completed.state !== 'released') throw new TransferError('protocol_error', '書き出し完了 receipt がありません。');
+  if (completed.state !== 'released') throw new TransferError('protocol_error', '書き出しの完了を確認できませんでした。保存先を確認してください。');
   await ctx.store.remove(ctx.requestId);
   return { state: completed.state, bytes: written.toString() };
 }
@@ -2035,7 +2036,7 @@ async function fetchExportManifest(ctx) {
     for (let index = 0; ; index += 1) {
       throwIfAborted(ctx);
       const response = await withRetry(ctx, () => apiRequest(ctx, `${sessionPath(ctx)}/manifest/chunks/${index}`,
-        { raw: true }), { operation: 'manifest 受信' });
+        { raw: true }), { operation: 'ファイル一覧の受信' });
       binaryByteCount(response);
       await verifyChunkDigest(response);
       const declared = parseDecimal(response.headers.get('x-transfer-manifest-bytes'), -1n);
@@ -2065,7 +2066,7 @@ export function createExportReader(ctx, manifestSpool) {
   const fillQueue = async () => {
     if (queue.length || lastBatch) return;
     const response = await withRetry(ctx, () => apiRequest(ctx, `${sessionPath(ctx)}/batches/${nextBatch}`,
-      { raw: true }), { operation: 'バッチ受信' });
+      { raw: true }), { operation: 'データの受信' });
     binaryByteCount(response);
     const countText = response.headers.get('x-transfer-record-count');
     if (!/^[0-9]+$/.test(countText || '')) throw new TransferError('invalid_frame', 'バッチのレコード数がありません。');
@@ -2093,7 +2094,7 @@ export function createExportReader(ctx, manifestSpool) {
     if (cached?.file !== file || cached?.index !== index) {
       cached = null; // release the old window before fetching the next one
       const response = await withRetry(ctx, () => apiRequest(ctx, `${sessionPath(ctx)}/files/${file}/chunks/${index}`,
-        { raw: true }), { operation: 'チャンク再取得' });
+        { raw: true }), { operation: 'データの再取得' });
       binaryByteCount(response);
       if (response.bytes.byteLength > unit) throw new TransferError('invalid_frame', '個別 chunk が上限を超えました。');
       await verifyChunkDigest(response);

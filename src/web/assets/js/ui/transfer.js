@@ -283,19 +283,29 @@ async function handleUiRequest(handle, data) {
 const PHASE_LABELS = Object.freeze({
   validate: 'ZIP の内容を検証しています…',
   catalog: '内容を分類しています…',
-  manifest: '転送 manifest を作成しています…',
-  manifest_upload: '転送 manifest を送信しています…',
+  manifest: 'ファイル一覧を準備しています…',
+  manifest_upload: 'ファイル一覧を送信しています…',
   resume: '中断した転送を再開しています…',
-  planning: 'サーバー側で計画を立てています…',
+  planning: '取り込む作品を確認しています…',
   files: '必要なファイルを確認しています…',
   upload: 'ファイルを送信しています…',
-  ready: '公開の準備をしています…',
-  publish: '公開しています…',
+  ready: '取り込みの準備をしています…',
+  publish: '作品をライブラリに保存しています…',
   select: '選択を確定しています…',
-  prepare: 'サーバー側で snapshot を準備しています…',
+  prepare: '書き出すデータを準備しています…',
   download: 'ZIP を作成・保存しています…',
   complete: '転送を完了しています…',
   retry: '通信を再試行しています…',
+});
+
+const TRANSFER_STATES = Object.freeze({
+  receiving_manifest: 'ファイル一覧を受信中', planning: '取り込み内容を確認中',
+  transferring: '転送中', ready: '準備完了', publishing: '取り込み中',
+  cataloguing: 'ファイルを確認中', selecting: '選択待ち', preparing: '書き出しの準備中',
+  reading: '書き出し中', paused: '一時停止中', cancelling: '取り消し中',
+  cancelled: '取り消し済み', completed: '完了', completed_with_errors: '一部失敗',
+  released: '書き出し完了', failed: '失敗', expired: '期限切れ',
+  creation_unconfirmed: '開始状況を確認中',
 });
 
 function progressScreen(title, importing = false) {
@@ -316,11 +326,13 @@ function progressScreen(title, importing = false) {
   const network = element('p', 'transfer-progress-detail');
   const confirmed = element('p', 'transfer-progress-detail');
   const output = element('p', 'transfer-progress-detail');
-  const warning = element('p', 'transfer-progress-detail', '一時停止は確定済みデータを保持します。取消は未公開分だけを破棄し、公開済みの作品は残します。');
+  const warning = element('p', 'transfer-progress-detail', importing
+    ? '一時停止すると、同じ ZIP を選んで続きから取り込めます。取り消しても、取り込み済みの作品は残ります。'
+    : '一時停止した後は、新しい ZIP として保存し直せます。元の作品は変更されません。');
   body.append(status, bar, detail, network, confirmed, output, warning);
   const footer = element('div', 'modal-footer');
   const pause = element('button', 'btn btn-default', '一時停止'); pause.type = 'button'; pause.id = 'transfer-progress-close';
-  const cancel = element('button', 'btn btn-danger', '未公開分を取り消す'); cancel.type = 'button';
+  const cancel = element('button', 'btn btn-danger', '転送を取り消す'); cancel.type = 'button';
   footer.append(pause, cancel); content.append(header, body, footer); dialog.append(content); root.append(dialog); document.body.append(root);
   let finished = false, handler = () => {}, currentPhase = '';
   const metrics = {};
@@ -344,7 +356,9 @@ function progressScreen(title, importing = false) {
   const stop = (action) => { pause.disabled = true; cancel.disabled = true; handler(action); };
   pause.addEventListener('click', () => finished ? close() : stop('pause'));
   cancel.addEventListener('click', async () => {
-    if (await confirmDialog({ title: '転送を取り消す', message: '未公開の stage・snapshot を破棄します。公開済みの作品は取り消しません。', okLabel: '取り消す', danger: true })) {
+    if (await confirmDialog({ title: '転送を取り消す', message: importing
+      ? '残りの取り込みを中止しますか？ 取り込み済みの作品は残ります。'
+      : '書き出しを中止しますか？ 元の作品は変更されません。', okLabel: '取り消す', danger: true })) {
       if (!finished) stop('cancel');
     }
   });
@@ -355,7 +369,7 @@ function progressScreen(title, importing = false) {
       currentPhase = name; status.textContent = label || PHASE_LABELS[name] || '処理しています…'; bar.removeAttribute('value');
     },
     event(name, payload) {
-      if (name === 'fatal') { screen.done('転送 Worker が停止しました。再開情報は保持しています。', true); return; }
+      if (name === 'fatal') { screen.done('ブラウザで転送が中断されました。ページを再読み込みして、転送を再開してください。', true); return; }
       if (name === 'phase') screen.phase(payload.phase, payload.label);
       if (name !== 'progress' && name !== 'phase') return;
       if (payload.phase && payload.phase !== currentPhase) screen.phase(payload.phase, payload.label);
@@ -364,11 +378,11 @@ function progressScreen(title, importing = false) {
         if (payload[key] != null) metrics[key] = BigInt(payload[key]);
       }
       if (payload.error?.message) detail.textContent = payload.error.message;
-      else if (currentPhase === 'validate' && metrics.processed != null) detail.textContent = `ローカル全体検証: ${metrics.processed} / ${payload.total || '?'} ファイル`;
-      else if (payload.produced != null) detail.textContent = `ローカル生成・展開: ${bytesText(metrics.produced)}`;
-      if (metrics.sent != null || metrics.received != null) network.textContent = `通信: 送信 ${bytesText(metrics.sent || 0n)} / 受信 ${bytesText(metrics.received || 0n)}`;
-      if (metrics.confirmed != null) confirmed.textContent = `サーバー確定: ${bytesText(metrics.confirmed)}${payload.state ? ` (${payload.state})` : ''}${metrics.published != null ? ` / 公開 ${metrics.published} 作品` : ''}`;
-      if (metrics.written != null) output.textContent = `ZIP 出力済み: ${bytesText(metrics.written)}`;
+      else if (currentPhase === 'validate' && metrics.processed != null) detail.textContent = `確認済み: ${metrics.processed} / ${payload.total || '?'} ファイル`;
+      else if (payload.produced != null) detail.textContent = `${currentPhase === 'manifest' ? 'ファイル一覧のサイズ' : 'ZIP から読み出した量'}: ${bytesText(metrics.produced)}`;
+      if (metrics.sent != null || metrics.received != null) network.textContent = `送信済み: ${bytesText(metrics.sent || 0n)} / 受信済み: ${bytesText(metrics.received || 0n)}`;
+      if (metrics.confirmed != null) confirmed.textContent = `${importing ? 'サーバーで受け取り済み' : '書き出しの準備済み'}: ${bytesText(metrics.confirmed)}${TRANSFER_STATES[payload.state] ? `（${TRANSFER_STATES[payload.state]}）` : ''}${importing && metrics.published != null ? ` / 取り込み済み: ${metrics.published} 作品` : ''}`;
+      if (metrics.written != null) output.textContent = `ZIP に書き込み済み: ${bytesText(metrics.written)}`;
       const total = BigInt(payload.total || '0');
       const amount = BigInt(payload.processed ?? payload.sent ?? payload.received ?? payload.produced ?? '0');
       if (total > 0n) { bar.max = 1; bar.value = Math.min(1, Number(amount) / Number(total)); }
@@ -378,7 +392,7 @@ function progressScreen(title, importing = false) {
       root.dataset.outcome = error ? 'error' : 'success';
       if (error) bar.removeAttribute('value'); else { bar.max = 1; bar.value = 1; }
       warning.textContent = error
-        ? (importing ? '公開済みの作品は保持されます。再開時は同じ ZIP を選び、確定 receipt を照合します。' : '保存し直す場合は、同じ snapshot から新しい ZIP を生成します。途中ファイルへの追記はしません。')
+        ? (importing ? '取り込み済みの作品は残ります。再開できる場合は、前回と同じ ZIP を選んでください。' : '再開する場合は、新しい ZIP に保存し直します。途中まで保存した ZIP は使いません。')
         : '処理が完了しました。';
       pause.disabled = false; pause.textContent = '閉じる'; cancel.hidden = true; pause.focus();
     },
@@ -479,8 +493,8 @@ async function selectionDialog({ title, summary, byProfile, policy, note, import
       const profiles = element('div', 'transfer-profile');
       const name = `transfer-profile-${crypto.randomUUID()}`;
       for (const [value, label, detail] of [
-        ['runtime', '通常移行 (既定)', '本文・目次・設定・挿絵・索引・不明なファイルを保持します。raw・履歴・確認済み生成物は既定で送りません。完全な backup ではありません。'],
-        ['complete', '完全保全', '同梱可能な raw・履歴・生成物も保持します。保存先の制約で保持できないものは下に表示します。'],
+        ['runtime', '通常移行 (既定)', '本文・目次・設定・挿絵などを転送します。取得時のページ、変更履歴、作成済みの電子書籍などは通常含めません。'],
+        ['complete', '完全保全', '取得時のページ、変更履歴、作成済みの電子書籍なども含めます。保存できないものは下に表示します。'],
       ]) {
         const row = element('label', 'transfer-profile-option'), input = element('input');
         input.type = 'radio'; input.name = name; input.value = value; input.checked = profile === value;
@@ -504,7 +518,7 @@ async function selectionDialog({ title, summary, byProfile, policy, note, import
       const acknowledgment = element('label', 'transfer-policy-ack');
       const ack = element('input'); ack.type = 'checkbox';
       ack.addEventListener('change', () => { acknowledge = ack.checked; update(); });
-      acknowledgment.append(ack, element('span', null, '保存先が非対応の内容と欠落する用途を確認し、これらを送信・新規保存しないことに同意します。元の ZIP と元のライブラリは変更しません。'));
+      acknowledgment.append(ack, element('span', null, '保存できないファイルを確認しました。これらを除いて転送します。元の ZIP やライブラリは変更しません。'));
       body.append(list, total, acknowledgment);
       let blocked = false, policyFiles = 0;
       const buckets = () => byProfile?.[profile]?.roles || [];
@@ -525,7 +539,7 @@ async function selectionDialog({ title, summary, byProfile, policy, note, import
           excludedFiles += excluded + (banned ? required : 0) + (selected ? 0 : optional);
           excludedBytes += excludedB + (banned ? requiredBytes : 0n) + (selected ? 0n : optionalBytes);
         }
-        total.textContent = `送る: ${sentFiles.toLocaleString()} 件・${bytesText(sentBytes)} / 送らない: ${excludedFiles.toLocaleString()} 件・${bytesText(excludedBytes)}。除外対象の実バイトは snapshot 作成も本文通信も行いません。`;
+        total.textContent = `転送するファイル: ${sentFiles.toLocaleString()} 件（${bytesText(sentBytes)}） / 除外するファイル: ${excludedFiles.toLocaleString()} 件（${bytesText(excludedBytes)}）`;
         acknowledgment.hidden = policyFiles === 0;
         okButton.disabled = blocked || (policyFiles > 0 && !acknowledge);
       }
@@ -542,8 +556,8 @@ async function selectionDialog({ title, summary, byProfile, policy, note, import
           text.append(element('strong', null, bucket.label || roleLabel(bucket.role)),
             element('span', 'transfer-role-detail', `必須 ${required} 件・${bytesText(bucket.requiredBytes || '0')} / 選択可 ${optional} 件・${bytesText(bucket.optionalBytes || '0')} / 除外 ${excluded} 件・${bytesText(bucket.excludedBytes || '0')}`));
           if (required > 0) text.append(element('span', 'transfer-role-detail', banned ? '必須データを保存できないため開始できません。' : '必須のため外せません。'));
-          if (bucket.role === 'raw') text.append(element('span', 'transfer-role-detail', 'raw を省くと Native の挿絵索引再構築・orphan 判定・mitemin 移行の保守材料が減ります。現在の本文・挿絵は保持します。'));
-          if (banned && (required + optional + excluded > 0)) text.append(element('span', 'transfer-role-detail transfer-role-reason', bucket.role === 'raw' ? 'この保存先は raw HTML を新規保存しません。完全保全でも除外します。' : 'この保存先へは新規保存できません。'));
+          if (bucket.role === 'raw') text.append(element('span', 'transfer-role-detail', '除外しても現在の本文と挿絵は残ります。ただし、後で挿絵の一覧を作り直したり、使っていない画像を調べたりするときに、一部の画像を見つけられないことがあります。'));
+          if (banned && (required + optional + excluded > 0)) text.append(element('span', 'transfer-role-detail transfer-role-reason', bucket.role === 'raw' ? '取得時のページはこの保存先に保存できないため、完全保全でも除外します。' : 'この保存先には保存できません。'));
           for (const reason of bucket.reasons || []) text.append(element('span', 'transfer-role-detail', reason));
           row.append(box, text); list.append(row);
         }
@@ -565,10 +579,10 @@ async function planConfirmDialog(summary) {
   const lines = [];
   if (message) lines.push(message);
   lines.push(`${total.toLocaleString()} 作品: 新規 ${counts.create} / 上書き ${counts.overwrite} / スキップ ${counts.skip}${counts.reject ? ` / 拒否 ${counts.reject}` : ''}${counts.other ? ` / その他 ${counts.other}` : ''}`);
-  if (stale) lines.push('以前の plan は無効になりました。最新の内容です。');
+  if (stale) lines.push('取り込み内容が変わりました。もう一度確認してください。');
   const result = await openTransferDialog({
-    title: '公開内容の確認',
-    okLabel: '公開する',
+    title: '取り込み内容の確認',
+    okLabel: '取り込む',
     danger: counts.overwrite > 0,
     build(body) {
       for (const line of lines) body.append(element('p', 'transfer-select-summary', line));
@@ -583,7 +597,7 @@ async function planConfirmDialog(summary) {
         body.append(element('p', 'transfer-select-note', '対象の例 (先頭 20 件):'), box);
       }
       body.append(element('p', 'transfer-select-note',
-        '公開すると既存の作品データが置き換わります。完了した作品は中断後も残り、失敗した作品の旧内容は保持されます。'));
+        '「上書き」の作品は既存のデータが置き換わります。途中で止めても取り込み済みの作品は残り、取り込みに失敗した作品は元のままです。'));
     },
     read: () => true,
   });
@@ -598,7 +612,7 @@ async function pendingSessionDialog(sessions, direction) {
   return openTransferDialog({
     title: '中断した転送', okLabel: '再開・結果を確認',
     build(body, { okButton, finish }) {
-      body.append(element('p', 'transfer-select-summary', '再開する転送を選んでください。新規開始は別の identity を作成します。'));
+      body.append(element('p', 'transfer-select-summary', '続きから再開する転送を選んでください。「新規開始」を選ぶと、別の転送を始めます。'));
       const list = element('div', 'transfer-role-list'), group = `transfer-pending-${crypto.randomUUID()}`;
       const canResume = () => !selected.managed && (selected.resumeMode !== 'none'
         || ['completed', 'completed_with_errors', 'creation_unconfirmed', 'unknown'].includes(selected.state));
@@ -606,17 +620,17 @@ async function pendingSessionDialog(sessions, direction) {
         const row = element('label', 'transfer-profile-option'), input = element('input');
         input.type = 'radio'; input.name = group; input.checked = session === selected;
         input.addEventListener('change', () => { selected = session; okButton.disabled = !canResume(); });
-        row.append(input, element('span', null, `${session.fileName || (direction === 'imports' ? '取り込み' : '書き出し')} (${session.state})`));
+        row.append(input, element('span', null, `${session.fileName || (direction === 'imports' ? '取り込み' : '書き出し')}（${TRANSFER_STATES[session.state] || '状態を確認してください'}）`));
         if (session.error) row.append(element('span', 'transfer-role-detail', session.error));
         list.append(row);
       }
       body.append(list, element('p', 'transfer-select-note', direction === 'imports'
         ? '同じ ZIP を選び直して全体を再検証します。内容が異なる場合は停止し、勝手に新規転送へ変更しません。'
-        : '同じ snapshot から新しい ZIP に保存し直します。途中の ZIP への追記は行いません。'));
+        : '前回と同じ内容を新しい ZIP に保存し直します。途中まで保存した ZIP は使いません。'));
       const actions = element('div', 'transfer-session-actions');
       const discard = element('button', 'btn btn-danger', '選択した転送を破棄'); discard.type = 'button';
       discard.addEventListener('click', async () => {
-        if (await confirmDialog({ title: '転送を破棄', message: '未公開分を破棄します。公開済みの作品は保持します。', okLabel: '破棄する', danger: true })) {
+        if (await confirmDialog({ title: '転送を破棄', message: 'この転送は再開できなくなります。保存済みの作品は残ります。', okLabel: '破棄する', danger: true })) {
           finish({ mode: 'discard', session: selected });
         }
       });
@@ -724,14 +738,14 @@ async function serviceWorkerDownloadSink(controller) {
       || !Number.isSafeInteger(data.sequence) || data.sequence <= heartbeatAcknowledged || data.sequence > heartbeatSequence) return;
     heartbeatAcknowledged = data.sequence;
     if (data.version !== SW_RELAY_VERSION || data.active !== true) {
-      fail(new Error('ブラウザのダウンロード中継の状態が失われました。同じ snapshot から保存し直してください。')); return;
+      fail(new Error('ダウンロードが中断されました。転送を再開し、新しい ZIP に保存してください。')); return;
     }
     lastActivity = Date.now();
   };
   const heartbeat = () => {
     if (disposed) return;
     if (Date.now() - lastActivity >= SW_HEARTBEAT_TIMEOUT_MS) {
-      fail(new Error('ブラウザのダウンロード中継との接続が切れました。同じ snapshot から保存し直してください。')); return;
+      fail(new Error('ダウンロード中に接続が切れました。転送を再開し、新しい ZIP に保存してください。')); return;
     }
     try { worker.postMessage({ type: 'transfer-download-ping', version: SW_RELAY_VERSION, token, sequence: ++heartbeatSequence }); }
     catch (error) { fail(error); }
@@ -816,7 +830,7 @@ function transferRequests(screen, sink) {
         if (!sink) throw new Error('保存先がありません。');
         await sink.close(); return null;
       case 'sink-abort':
-        await sink?.abort('前回の完了 receipt を確認しました。'); return null;
+        await sink?.abort('前回の書き出しは完了しています。'); return null;
       case 'import-select':
       case 'export-select':
         return selectionDialog({
@@ -826,12 +840,12 @@ function transferRequests(screen, sink) {
             : `${payload.ids.length} 作品 / ${payload.totalFiles} ファイル・${bytesText(payload.totalBytes || '0')}`,
           byProfile: payload.byProfile, policy: payload.policy, importing: name === 'import-select',
           resumeSupported: payload.resumeSupported, availableBytes: payload.availableBytes,
-          note: name === 'import-select' ? 'ZIP 全体のローカル検証は完了しています。この確認前には本文 PUT・公開を一度も行っていません。'
-            : 'まだ snapshot は作成していません。確認したファイルだけを snapshot・読出しの対象にします。',
+          note: name === 'import-select' ? 'ZIP の確認が終わりました。本文はまだ送信していません。'
+            : 'ここで選んだファイルだけを ZIP にまとめます。',
         });
       case 'plan-confirm': return planConfirmDialog(payload);
       case 'auth': return confirmDialog({ title: '転送を待機して再認証',
-        message: payload.message || '別のタブでログインし直してください。同じ session identity を維持します。', okLabel: '再認証して再試行' });
+        message: payload.message || '別のタブでログインし直してから、転送を続けてください。', okLabel: '再試行' });
       case 'notice': await alertDialog({ title: '転送', message: payload.message || '' }); return null;
       default: throw new Error(`不明な UI 要求 ${name}`);
     }
@@ -839,8 +853,8 @@ function transferRequests(screen, sink) {
 }
 
 function stoppedMessage(error, action) {
-  if (error.stopState === 'cancelled') return '未公開分の取消が確定しました。公開済みの作品は保持しています。';
-  if (error.stopState === 'paused') return '転送を一時停止しました。再開時に確定 receipt を照合します。';
+  if (error.stopState === 'cancelled') return '転送を取り消しました。保存済みの作品は残っています。';
+  if (error.stopState === 'paused') return '転送を一時停止しました。';
   if (action === 'cancel') return `取消の結果はまだ確定できません。再開情報を保持しています。\n${error.message}`;
   return `転送を停止しました。再開情報を保持しています。\n${error.message}`;
 }
@@ -877,7 +891,7 @@ export async function exportSelectedNovels(ids) {
     const result = await sendCommand(handle, pending.mode === 'resume' ? 'resume-export' : 'export',
       pending.mode === 'resume' ? { requestId: pending.session.requestId } : { ids });
     screen.done(result.alreadyCompleted
-      ? '前回の転送は完了 receipt が確定しています。前回の保存先を確認してください。'
+      ? '前回の書き出しは完了しています。前回の保存先を確認してください。'
       : sink.mode === 'sw'
         ? `転送完了: ${bytesText(result.bytes)} をブラウザのダウンロード管理へ渡しました。保存結果はブラウザで確認してください。`
         : `ZIP の保存が完了しました。${bytesText(result.bytes)} を書き出しました。`);
