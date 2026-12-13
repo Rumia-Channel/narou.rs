@@ -2606,8 +2606,21 @@ impl TransferService {
         if let Some(status) = self.begin_control(&row, op, "resume", &[]).await? { return Ok(status); }
         if row.state != SessionState::Paused { return Err(invalid_state(&row, "paused")); }
         row.state = row.resume_phase.take().ok_or_else(|| TransferError::invalid("invalid_state", "resume phase missing"))?;
-        row.next_action = match row.state { SessionState::ReceivingManifest | SessionState::Transferring => NextAction::Upload, SessionState::Selecting => NextAction::Select, SessionState::Ready if row.direction == TransferDirection::Import => NextAction::Confirm, SessionState::Ready | SessionState::Reading => NextAction::Read, _ => NextAction::Advance };
-        if row.next_action == NextAction::Advance { self.schedule(&mut row); } else { row.operation_id = None; }
+        row.next_action = match row.state {
+            SessionState::ReceivingManifest | SessionState::Transferring => {
+                if self.backend.stage_needs_finalize() && !self.journal.finalizing_files(id, 1).await?.is_empty() {
+                    NextAction::FinalizeFile
+                } else {
+                    NextAction::Upload
+                }
+            }
+            SessionState::Selecting => NextAction::Select,
+            SessionState::Ready if row.direction == TransferDirection::Import => NextAction::Confirm,
+            SessionState::Ready | SessionState::Reading => NextAction::Read,
+            _ => NextAction::Advance,
+        };
+        row.operation_id = matches!(row.next_action, NextAction::Advance | NextAction::FinalizeFile)
+            .then(|| OperationId(self.backend.opaque_id("op")));
         self.finish_control(&mut row, op).await
     }
 

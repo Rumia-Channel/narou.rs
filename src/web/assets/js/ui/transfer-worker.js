@@ -1658,6 +1658,10 @@ async function uploadManifest(ctx, spool, wireSize, status) {
     progress(ctx, { phase: 'manifest_upload', sent: String(offset), total: String(total),
       confirmed: ctx.status.confirmed_bytes, state: ctx.status.state });
   }
+  // A resumed manifest may already have all bytes but still need S3 finalization.
+  if (ctx.status?.next_action === 'finalize_file') {
+    await advanceUntil(ctx, (state, next) => state === 'receiving_manifest' && next === 'upload', 'manifest_upload');
+  }
 }
 
 async function sendBatch(ctx, path, body) {
@@ -1681,7 +1685,9 @@ async function checkBatchResponse(ctx, response, records) {
   for (let index = 0; index < body.receipts.length; index += 1) {
     const receipt = body.receipts[index], expected = records[index].header;
     if (receipt.file_id !== expected.file_id || receipt.chunk_index !== expected.chunk_index
-      || !['accepted', 'duplicate', 'sealed'].includes(receipt.outcome)
+      || !(receipt.outcome === 'duplicate' || (expected.final
+        ? receipt.outcome === 'sealed' || receipt.outcome === 'finalizing'
+        : receipt.outcome === 'accepted'))
       || parseDecimal(receipt.confirmed_bytes, -1n) !== BigInt(expected.chunk_index) * BigInt(ctx.limits.chunkBytes) + BigInt(expected.payload_size)
       || !/^[a-f0-9]{64}$/.test(receipt.confirmed_prefix_sha256 || '')) {
       throw new TransferError('protocol_error', 'バッチの receipt が送信したレコードに対応しません。');

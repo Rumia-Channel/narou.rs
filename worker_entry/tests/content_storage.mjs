@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { createS3MultipartFixture } from './s3_multipart_fixture.mjs';
 import { animationFixture, verifyPng, isAnimation } from './animation_fixture.mjs';
-import { transferClient } from './transfer.mjs';
+import { fixtureNovel, transferClient } from './transfer.mjs';
 import { renderAcquisitionTopology } from './acquisition_topology.mjs';
 import { localWorkerEnvironment, wranglerPackage } from './read_worker_fixture.mjs';
 
@@ -666,6 +666,37 @@ min_interval: 0.01
     assert.equal(response.status, 200, await response.clone().text());
     assert(epubText(Buffer.from(await response.arrayBuffer())).includes('初回取得の本文です。'));
     return id;
+  }
+
+  await defaultLibrary('transfer-finalize-resume', { required: true });
+  {
+    const client = transferClient(`http://127.0.0.1:${port}`, token);
+    const novel = fixtureNovel('resume-finalize');
+    const session = await client.createImport([novel]);
+    const bytes = session.wire.bytes;
+    const result = await session.batch([{ file_id: 0xffffffff, chunk_index: 0, bytes, final: true }], true);
+    assert.equal(result.receipts[0].outcome, 'finalizing');
+    await session.op('pause');
+    await session.op('resume');
+    assert.equal(session.status.next_action, 'finalize_file');
+    assert.equal(session.status.manifest_confirmed_bytes, String(bytes.length));
+    await session.until(s => s.next_action === 'upload');
+    await session.op('manifest/seal', { size: String(bytes.length), sha256: createHash('sha256').update(bytes).digest('hex') });
+    await session.until(s => s.state === 'transferring');
+    const file = novel.files[0];
+    const uploaded = await session.batch([{ file_id: 0, chunk_index: 0, bytes: file.bytes, final: true }]);
+    assert.equal(uploaded.receipts[0].outcome, 'finalizing');
+    await session.op('pause');
+    await session.op('resume');
+    assert.equal(session.status.next_action, 'finalize_file');
+    await session.until(s => s.next_action === 'upload');
+    await session.op('ready');
+    await session.op('publish', { plan_revision: session.status.plan_revision });
+    await session.until(s => s.state === 'completed');
+    const id = scalar("SELECT id FROM novels WHERE ncode='resume-finalize'");
+    const exported = await client.exportData([id]);
+    assert.deepEqual(exported.files.get('novels/0/toc.yaml'), file.bytes);
+    console.log('PASS S3 manifest and file finalization resume, publication and export');
   }
 
   await defaultLibrary('completion-pacing');
