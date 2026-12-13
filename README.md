@@ -205,7 +205,7 @@ narou_rs web
 | `export` / `import` | ポータブル ZIP での作品持ち出し・取り込み (Rust 拡張) |
 | `login` | ログイン Cookie の取り込み・管理 (Rust 拡張) |
 | `illust` | 挿絵キャッシュのメンテナンス (Rust 拡張) |
-| `db` | SQLite 管理データの保守 (verify / export-yaml / vacuum。Rust 拡張) |
+| `db` | SQLite 管理データと本文データの保守 (verify / export-yaml / vacuum / repair-freeze / repair-sections。Rust 拡張) |
 | `api` | 外部公開 API の Bearer トークン管理 (Rust 拡張) |
 
 コマンドは narou.rb と同じ短縮規則（先頭 1〜2 文字）で呼べます。`w` / `we` は `web`、`s` / `se` は `setting` に解決されます。

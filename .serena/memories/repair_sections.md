@@ -1,0 +1,9 @@
+# section repair (2026-12-13, develop 887efef100)
+
+`narou db repair-sections [target...] [--dry-run]` was added for native libraries. It repairs `section generation changed during conversion` by scanning canonical, renamed-root, and `本文/cache/` section YAML through ObjectStore (YAML and SQLite use the same path). It never invents body content: exact/close generation evidence is preferred, visible-text equality is fingerprinted after stripping tags/whitespace/Pixiv image references, and resource-rich or retrievable-image copies (`<img>` local/remote) beat copies that lost illustrations. Conflicting visible contents are left unresolved instead of guessed.
+
+Applying repair captures the novel write fence; dry-run uses `inspect_record` without the write fence. Superseded root duplicates are first copied to `本文/cache/<timestamp>.repair/`, canonical YAML is written, TOC `download_time`/`download_revision` is aligned to the selected body, validation is re-read, and only then unselected root duplicates are deleted. A canonical key being overwritten is never deleted after replacement.
+
+`narou export` now runs the read-only inspection for explicitly selected ordinary novels and prints an advisory pointing to `narou db repair-sections <id>` before archiving. Export continues because archives may be needed to rescue a damaged library.
+
+Regression coverage: `src/native/section_repair.rs` unit tests (resource-rich salvage, localized/retrievable image preference, canonical rewrite preservation, conflict refusal, dry-run immutability) and `tests/db_repair_sections.rs` end-to-end tests in YAML and SQLite modes (dry-run, repair, convert, export warning disappearance, export/import, convert after import). On the real `I:/narou_rb` Pixiv n23357267 library, `db repair-sections 2351 --dry-run` selected `本文/1 自慢の妹.yaml` as the illustration-preserving body and planned to park `本文/1 短編.yaml`; the original library was not modified.

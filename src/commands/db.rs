@@ -33,6 +33,15 @@ pub enum DbAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Repair mismatched section generations from the surviving section files.
+    /// Without targets every ordinary novel is scanned.
+    RepairSections {
+        /// Novel ids, ncodes, URLs, aliases, or titles to inspect.
+        targets: Vec<String>,
+        /// Only report what would be repaired.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 pub fn cmd_db(action: DbAction) -> narou_rs::error::Result<()> {
@@ -44,6 +53,7 @@ pub fn cmd_db(action: DbAction) -> narou_rs::error::Result<()> {
         DbAction::ExportYaml { out, in_place } => cmd_export_yaml(out, in_place),
         DbAction::Vacuum => cmd_vacuum(),
         DbAction::RepairFreeze { dry_run } => cmd_repair_freeze(dry_run),
+        DbAction::RepairSections { targets, dry_run } => cmd_repair_sections(&targets, dry_run),
     }
 }
 
@@ -179,6 +189,116 @@ fn cmd_repair_freeze(dry_run: bool) -> narou_rs::error::Result<()> {
     println!("{} 件の凍結状態を復旧しました", plan.missing_ids.len());
     for (id, title) in plan.missing_ids.iter().zip(&titles) {
         println!("  {id}: {title}");
+    }
+    Ok(())
+}
+
+/// Repair section/TOC generation mismatches from surviving section files.
+///
+/// The command deliberately works through the object-store write fence rather
+/// than the filesystem layout, so YAML and SQLite libraries (including
+/// mirror-files=false) receive the same repair. Damaged superseded files are
+/// parked below `本文/cache/`; the command never deletes the only copy.
+fn cmd_repair_sections(targets: &[String], dry_run: bool) -> narou_rs::error::Result<()> {
+    use narou_rs::error::NarouError;
+
+    let mut records = Vec::new();
+    if targets.is_empty() {
+        records = narou_rs::db::with_database(|db| {
+            let mut records = db.all_records().values().cloned().collect::<Vec<_>>();
+            records.sort_by_key(|record| record.id);
+            Ok(records)
+        })?;
+    } else {
+        for target in targets {
+            let Some(id) = super::resolve_target_to_id(target) else {
+                return Err(NarouError::InvalidTarget(format!("{target} は存在しません")));
+            };
+            let record = narou_rs::native::novel_repository::NativeNovelRepository::new()
+                .get_current_sync(narou_rs::platform::NovelId(id))?
+                .ok_or_else(|| NarouError::NotFound(format!("ID: {id}")))?;
+            records.push(record);
+        }
+    }
+
+    let mut scanned = 0usize;
+    let mut planned = 0usize;
+    let mut unresolved = 0usize;
+    let mut failed = 0usize;
+    let mut clean = 0usize;
+    for record in records {
+        if narou_rs::virtual_novel::is_virtual_record(&record) {
+            continue;
+        }
+        scanned += 1;
+        let inspection = if dry_run {
+            narou_rs::native::section_repair::inspect_record(&record)
+        } else {
+            narou_rs::native::section_repair::repair_record(&record)
+        };
+        match inspection {
+            Ok(report) if report.is_clean() => clean += 1,
+            Ok(report) => {
+                println!("ID: {} {}", record.id, record.title);
+                if report.toc_missing {
+                    println!("  保留: toc.yaml がないため修復できません");
+                    unresolved += 1;
+                }
+                for plan in &report.planned {
+                    planned += 1;
+                    println!(
+                        "  {} {}: {} / {} を使います ({})",
+                        plan.index,
+                        plan.subtitle,
+                        plan.problem.label(),
+                        plan.selected,
+                        plan.reason.label(),
+                    );
+                    if plan.write_body {
+                        println!("    本文ファイルを正規の名前・メタデータへそろえます");
+                    }
+                    if plan.toc_changed {
+                        println!("    toc.yaml の取得世代をこの本文へ合わせます");
+                    }
+                    for parked in &plan.parked {
+                        println!("    退避: {parked}");
+                    }
+                }
+                for section in &report.unresolved {
+                    unresolved += 1;
+                    println!(
+                        "  保留 {} {}: {} / {}",
+                        section.index,
+                        section.subtitle,
+                        section.problem.label(),
+                        section.reason,
+                    );
+                }
+            }
+            Err(error) => {
+                failed += 1;
+                println!("ID: {} {}", record.id, record.title);
+                println!("  失敗: {error}");
+            }
+        }
+    }
+
+    if planned == 0 && unresolved == 0 && failed == 0 {
+        if scanned == 0 {
+            println!("検査対象の小説がありません");
+        } else {
+            println!("本文セクションの世代は一致しています（修復対象なし、{clean} 作品）");
+        }
+        return Ok(());
+    }
+    if dry_run {
+        println!("修復予定: {planned} 件 / 保留: {unresolved} 件 / 失敗: {failed} 件");
+        println!("--dry-run のため変更していません");
+    } else {
+        println!("修復しました: {planned} 件 / 保留: {unresolved} 件 / 失敗: {failed} 件");
+    }
+    if failed > 0 {
+        return Err(NarouError::Platform(format!("{failed} 作品の修復に失敗しました")));
     }
     Ok(())
 }
