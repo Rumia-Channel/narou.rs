@@ -95,11 +95,11 @@ jobs:
         shell: pwsh
         run: rustup target add ${{ matrix.target }}
 
-      - name: Build updater binary
+      - name: Build unsigned helpers together
         shell: pwsh
         env:
           NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater
+        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater --bin narou_rs_backup --bin narou_rs_login --bin narou_rs_mcp
 
       - name: Upload unsigned updater
         uses: actions/upload-artifact@v6
@@ -108,12 +108,6 @@ jobs:
           path: target/${{ matrix.target }}/release/narou_rs_updater.exe
           if-no-files-found: error
 
-      - name: Build backup binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup
-
       - name: Upload unsigned backup binary
         uses: actions/upload-artifact@v6
         with:
@@ -121,24 +115,12 @@ jobs:
           path: target/${{ matrix.target }}/release/narou_rs_backup.exe
           if-no-files-found: error
 
-      - name: Build login binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_login
-
       - name: Upload unsigned login binary
         uses: actions/upload-artifact@v6
         with:
           name: unsigned-login-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/narou_rs_login.exe
           if-no-files-found: error
-
-      - name: Build MCP binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_mcp
 
       - name: Upload unsigned MCP binary
         uses: actions/upload-artifact@v6
@@ -149,6 +131,30 @@ jobs:
       - &cache-stats
         if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
         uses: ./.github/actions/sccache-stats
+
+  # Browser assets are independent of host, CPU, variant and Authenticode.
+  codec:
+    needs: validate
+    environment: *cache-environment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - *shared-cache
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
+      - run: node scripts/build-transfer-wasm.mjs --verify
+      - uses: actions/upload-artifact@v6
+        with:
+          name: transfer-codec
+          path: target/transfer-artifacts/
+          if-no-files-found: error
+      - *cache-stats
 
   sign-helpers:
     name: Sign Windows helper binaries
@@ -237,8 +243,11 @@ jobs:
 
   build:
     environment: *cache-environment
+    env:
+      NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
     needs:
       - validate
+      - codec
       - sign-helpers
     runs-on: ${{ matrix.os }}
     strategy:
@@ -399,22 +408,13 @@ jobs:
           key: release-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.variant }}
       - *shared-cache
 
-      - name: Add Rust targets
+      - name: Add Rust target
         shell: pwsh
-        run: |
-          rustup target add ${{ matrix.target }}
-          rustup target add wasm32-unknown-unknown
-
-      - uses: actions/setup-node@v5
+        run: rustup target add ${{ matrix.target }}
+      - uses: actions/download-artifact@v7
         with:
-          node-version: "24"
-
-      - name: Build transfer WASM artifacts
-        # Produces target/transfer-artifacts/ (glue/wasm/worker + manifest)
-        # which build.rs embeds into the binary. Missing artifacts must fail
-        # the release, never ship a degraded "transfer capable" build.
-        shell: pwsh
-        run: node scripts/build-transfer-wasm.mjs --install-bindgen
+          name: transfer-codec
+          path: target/transfer-artifacts
 
       - name: Install cross
         if: runner.os == 'Linux' && matrix.builder == 'cross'
@@ -424,57 +424,17 @@ jobs:
           # The host wrapper is not installed in the cross build container.
           echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
 
-      - name: Build backup binary
+      - name: Build helpers together before hashing the updater
         if: matrix.platform != 'win'
         shell: pwsh
         env:
           NAROU_RS_RELEASE_BUILD: "1"
         run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
+          $builder = "${{ matrix.builder }}"
+          if ($builder -eq "cross") {
             $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup
           }
-
-      - name: Build login binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_login
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_login
-          }
-
-      - name: Build updater binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater
-          }
-
-      - name: Build MCP binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_mcp
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_mcp
-          }
+          & $builder build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup --bin narou_rs_login --bin narou_rs_updater --bin narou_rs_mcp
 
       - name: Download signed updater
         if: matrix.platform == 'win'

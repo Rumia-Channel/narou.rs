@@ -30,36 +30,16 @@ env:
   WORKER_BUILD_VERSION: 0.9.0
 
 jobs:
-  native:
-    name: Native check and tests
+  # These tests consume source only. Do not put them behind a Rust build.
+  regressions:
     runs-on: ubuntu-latest
-    environment: &cache-environment
-      name: SharedCompilationCache
-      deployment: false
-    # 通常は 6 分ほど。ランナーが異常なとき test ステップが数時間止まる
-    # ことがあるので、待ち時間の上限で打ち切る。
-    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      # Never run the checked-out cache action with credentials on a pull request.
-      - &shared-cache
-        if: github.event_name != 'pull_request'
-        uses: ./.github/actions/setup-sccache
-        with:
-          url: ${{ secrets.WEBDAV_URL }}
-          username: ${{ secrets.WEBDAV_USERNAME }}
-          password: ${{ secrets.WEBDAV_PASSWORD }}
-          key-prefix: ${{ secrets.SCCACHE_WEBDAV_KEY_PREFIX }}
       - uses: actions/setup-node@v5
         with:
           node-version: "22"
-      - name: Build the browser transfer codec for native Web UI tests
-        run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
+      - run: python3 -m unittest discover -s tests -p 'test_ci_*.py'
+        working-directory: worker_entry
       - name: Worker S3 deployment regressions
         run: python3 -m unittest discover -s worker_entry/tests -p 'test_*s3*.py'
       - name: Deploy secret handling regressions
@@ -78,7 +58,6 @@ jobs:
         run: node --test tests/render_links.test.mjs
       - name: Web UI progress bar regressions
         run: node --test tests/progress_bars.test.mjs
-      - run: cargo check --workspace --all-targets
       - name: Web UI queue and refresh regressions
         run: node --test tests/queue_refresh.test.mjs
       - name: Web UI favorite tag regressions
@@ -87,6 +66,100 @@ jobs:
         run: node --test tests/web_dialogs.test.mjs tests/virtual_novel_ui.test.mjs
       - name: Web UI console rendering regressions
         run: node --test tests/console_history.test.mjs tests/console_history_poll.test.mjs tests/websocket_fallback.test.mjs
+
+  # build.rs embeds the codec in Native and its identity in the Worker.
+  codec:
+    runs-on: ubuntu-latest
+    environment: &cache-environment
+      name: SharedCompilationCache
+      deployment: false
+    steps:
+      - uses: actions/checkout@v5
+      - &wasm-toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - &shared-cache
+        uses: ./.github/actions/setup-sccache
+        with:
+          url: ${{ github.event_name != 'pull_request' && github.actor != 'dependabot[bot]' && secrets.WEBDAV_URL || '' }}
+          username: ${{ github.event_name != 'pull_request' && github.actor != 'dependabot[bot]' && secrets.WEBDAV_USERNAME || '' }}
+          password: ${{ github.event_name != 'pull_request' && github.actor != 'dependabot[bot]' && secrets.WEBDAV_PASSWORD || '' }}
+          key-prefix: ${{ github.event_name != 'pull_request' && github.actor != 'dependabot[bot]' && secrets.SCCACHE_WEBDAV_KEY_PREFIX || '' }}
+      - &node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
+      - run: node scripts/build-transfer-wasm.mjs --verify
+      - name: Exercise the standalone streaming WASM API
+        run: |
+          wasm-bindgen target/wasm32-unknown-unknown/release/narou_transfer_wasm.wasm --target nodejs --out-dir target/transfer-wasm-smoke
+          node transfer_wasm/tests/streaming.mjs target/transfer-wasm-smoke/narou_transfer_wasm.js
+      - run: node worker_entry/build_assets.mjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: transfer-codec
+          path: target/transfer-artifacts/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: worker-public
+          path: worker_entry/public/
+          if-no-files-found: error
+      - &cache-stats
+        if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
+        uses: ./.github/actions/sccache-stats
+
+  # No shared target lock between metadata, lint, documentation and test profiles.
+  checks:
+    runs-on: ubuntu-latest
+    environment: *cache-environment
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [check, lite, clippy, doc]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.task }}
+      - *shared-cache
+      - if: matrix.task == 'check'
+        run: cargo check --workspace --all-targets
+      - if: matrix.task == 'lite'
+        run: cargo check -p narou_rs --all-targets --features lite
+      - if: matrix.task == 'clippy'
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - if: matrix.task == 'doc'
+        run: cargo doc --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - *cache-stats
+
+  native:
+    name: Native check and tests
+    needs: codec
+    runs-on: ubuntu-latest
+    environment: *cache-environment
+    timeout-minutes: 45
+    env: &require-codec
+      NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - *shared-cache
+      - &get-codec
+        uses: actions/download-artifact@v7
+        with:
+          name: transfer-codec
+          path: target/transfer-artifacts
       - name: Regression - SQLite converter settings (issue 22)
         run: cargo test -p narou_rs --lib converter_reads_sqlite_backed_default_and_force_settings
       - name: Regression - latest list ordering (issue 21)
@@ -99,12 +172,24 @@ jobs:
           # なってテスト結果に現れるようにする (issue #64)。
           MALLOC_CHECK_: "3"
           MALLOC_PERTURB_: "165"
-      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Documentation warnings
-        run: cargo doc --workspace --all-features --no-deps
-        env:
-          RUSTDOCFLAGS: "-D warnings"
-      # Verify the non-GPL binaries actually link (check/test do not).
+      - *cache-stats
+
+  browser:
+    needs: codec
+    runs-on: ubuntu-latest
+    environment: *cache-environment
+    timeout-minutes: 45
+    env: *require-codec
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - *shared-cache
+      - *get-codec
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      # The ordering fixture starts target/debug/narou_rs directly.
       - run: cargo build -p narou_rs --bins
       - uses: actions/setup-python@v6
         with:
@@ -127,11 +212,11 @@ jobs:
           name: transfer-browser-surfaces
           path: target/transfer-browser-artifacts/*.png
           if-no-files-found: ignore
-      - &cache-stats
-        if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
-        uses: ./.github/actions/sccache-stats
+      - *cache-stats
 
   native-gpl:
+    needs: codec
+    env: *require-codec
     name: Native check (lite/GPL)
     environment: *cache-environment
     runs-on: ubuntu-latest
@@ -140,18 +225,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpl
       - *shared-cache
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
-      - name: Build the browser transfer codec for GPL Web UI tests
-        run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
-      - run: cargo check -p narou_rs --all-targets --features lite
+      - *get-codec
       - run: cargo test -p narou_rs --lib --test virtual_novel --features lite
       # `digest_cancellation` の自動変換テストは `lite` feature 専用
       # (組み込みエンジンで EPUB 生成まで見る) なので、ここで実行する。
@@ -172,98 +250,90 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - *shared-cache
       - run: cargo check -p narou_rs --target wasm32-unknown-unknown --no-default-features --features worker-runtime
-      - run: cargo check -p narou_worker --target wasm32-unknown-unknown
-      - uses: actions/setup-node@v5
+      - run: cargo check --locked -p narou_worker --target wasm32-unknown-unknown
+      - *cache-stats
+
+  # Install the pinned host tool concurrently with the browser codec.
+  worker-tools:
+    runs-on: ubuntu-latest
+    environment: *cache-environment
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - *shared-cache
+      - run: |
+          cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
+          cp "$HOME/.cargo/bin/worker-build" "$RUNNER_TEMP/worker-build"
+      - uses: actions/upload-artifact@v6
         with:
-          node-version: "24"
-      - name: Build the browser transfer artifact set
-        # Generates content-hashed glue/wasm/worker plus manifest.json in
-        # target/transfer-artifacts/ and proves the codec dependency graph is
-        # free of the GPL Lite engine. Fails closed when any piece is missing.
-        run: |
-          node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
-          node scripts/build-transfer-wasm.mjs --verify
-      - name: Exercise the standalone streaming WASM API
-        run: |
-          wasm-bindgen target/wasm32-unknown-unknown/release/narou_transfer_wasm.wasm --target nodejs --out-dir target/transfer-wasm-smoke
-          node transfer_wasm/tests/streaming.mjs target/transfer-wasm-smoke/narou_transfer_wasm.js
+          name: worker-tools
+          path: ${{ runner.temp }}/worker-build
+          if-no-files-found: error
       - *cache-stats
 
   worker:
     name: Worker release artifact
+    needs: [codec, worker-tools]
     environment: *cache-environment
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: worker_entry
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
+      - *wasm-toolchain
       - uses: Swatinem/rust-cache@v2
       - *shared-cache
-      - uses: actions/setup-node@v5
+      - *node
+      - *get-codec
+      - uses: actions/download-artifact@v7
         with:
-          node-version: "24"
-      - run: cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
-      # worker-build は wasm-opt (Binaryen) を GitHub Releases から取得する。
-      # 取得先の一時的な失敗でジョブが落ちないよう、展開済みのキャッシュを再利用する。
+          name: worker-tools
+          path: ${{ runner.temp }}
       - uses: actions/cache@v5
         with:
           path: ~/.cache/worker-build
           key: worker-build-${{ runner.os }}-${{ env.WORKER_BUILD_VERSION }}
-      # build_assets.mjs also produces the transfer WASM artifact set under
-      # public/assets/transfer; the deployable artifact is incomplete without it.
-      - run: node build_assets.mjs
-      - run: worker-build --release
+      - working-directory: worker_entry
+        run: |
+          chmod +x "$RUNNER_TEMP/worker-build"
+          "$RUNNER_TEMP/worker-build" --release
+      - uses: actions/upload-artifact@v6
+        with:
+          name: worker-release
+          path: worker_entry/build/
+          if-no-files-found: error
       - *cache-stats
 
   worker-contract:
-    name: Worker contract tests (local workerd)
-    environment: *cache-environment
+    name: Worker contract tests (${{ matrix.suite }})
+    needs: worker
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [run, content_storage, read_worker, runtime_recovery, acquisition_concurrency]
     defaults:
       run:
         working-directory: worker_entry
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - *node
+      - &get-worker
+        uses: actions/download-artifact@v7
         with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - *shared-cache
-      - uses: actions/setup-node@v5
+          name: worker-release
+          path: worker_entry/build
+      - &get-public
+        uses: actions/download-artifact@v7
         with:
-          node-version: "24"
-      - run: cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
-      # worker-build は wasm-opt (Binaryen) を GitHub Releases から取得する。
-      # 取得先の一時的な失敗でジョブが落ちないよう、展開済みのキャッシュを再利用する。
-      - uses: actions/cache@v5
-        with:
-          path: ~/.cache/worker-build
-          key: worker-build-${{ runner.os }}-${{ env.WORKER_BUILD_VERSION }}
-      # CI のレンダリング契約 (Secrets Store の組み合わせ検証) もここで確認する。
-      # 認証情報・ネットワーク不要の unittest だけを走らせる。
-      - run: python3 -m unittest discover -s tests -p 'test_ci_*.py'
-      # tests/run.mjs builds, applies the local D1 migrations, starts
-      # `wrangler dev` and runs the contract checks (health, fail-closed auth,
-      # library/jobs APIs, and a queue-backed Convert job reaching a terminal
-      # state).
-      - run: node tests/run.mjs --release
+          name: worker-public
+          path: worker_entry/public
+      - if: matrix.suite == 'run'
+        run: node tests/run.mjs --skip-build
         env:
           NAROU_ADMIN_TOKEN: contract-token
-          # トークンを外した構成で fail-closed も確かめる。
           NAROU_CHECK_UNCONFIGURED: "1"
-      - name: Worker compressed content lifecycle
-        run: node tests/content_storage.mjs
-      - name: Worker delivery and update isolation
-        run: node tests/read_worker.mjs
-      - name: Worker abrupt termination and checkpoint recovery
-        run: node tests/runtime_recovery.mjs
-      - name: Worker acquisition lane concurrency
-        run: node tests/acquisition_concurrency.mjs
-      - *cache-stats
+      - if: matrix.suite != 'run'
+        run: node tests/${{ matrix.suite }}.mjs
 
   # デプロイと署名は SharedCompilationCache とは別の Environment を使う:
   #   `Cloudflare` … この 2 ジョブ (develop / production) が使う Workers 用の値
@@ -290,7 +360,7 @@ jobs:
       (github.event_name == 'push' && github.ref == 'refs/heads/develop')
       || (github.event_name == 'workflow_dispatch' && inputs.target == 'develop')
     # 外部リレーの配置・更新は本体の検証と配備から独立して管理する。
-    needs: [native, native-gpl, wasm, worker, worker-contract, license]
+    needs: [regressions, checks, native, native-gpl, browser, wasm, worker, worker-contract, license]
     runs-on: ubuntu-latest
     concurrency:
       group: narou-worker-develop
@@ -348,24 +418,12 @@ jobs:
       NAROU_CF_ACCESS_CLIENT_SECRET_SECRET_NAME: ${{ secrets.NAROU_CF_ACCESS_CLIENT_SECRET_SECRET_NAME || vars.NAROU_CF_ACCESS_CLIENT_SECRET_SECRET_NAME }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
+      - *get-worker
+      - *get-public
+      - *node
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      # CI と同じ worker-build を固定する (ローカル・他のジョブと揃える)。
-      - run: cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
-      # worker-build は wasm-opt (Binaryen) を GitHub Releases から取得する。
-      # 取得先の一時的な失敗でジョブが落ちないよう、展開済みのキャッシュを再利用する。
-      - uses: actions/cache@v5
-        with:
-          path: ~/.cache/worker-build
-          key: worker-build-${{ runner.os }}-${{ env.WORKER_BUILD_VERSION }}
       # 資格情報が無い環境 (fork / 未設定) では理由を出して省略する。
       - name: Check Cloudflare credentials
         id: credentials
@@ -380,6 +438,8 @@ jobs:
           fi
       - run: python3 ci/deploy_worker.py
         if: steps.credentials.outputs.configured == 'true'
+        env:
+          NAROU_PREBUILT_WORKER: "1"
 
 
   worker-deploy-production:
@@ -388,7 +448,7 @@ jobs:
       github.ref == 'refs/heads/main'
       && (github.event_name == 'push'
           || (github.event_name == 'workflow_dispatch' && inputs.target == 'production'))
-    needs: [native, native-gpl, wasm, worker, worker-contract, license]
+    needs: [regressions, checks, native, native-gpl, browser, wasm, worker, worker-contract, license]
     runs-on: ubuntu-latest
     concurrency:
       group: narou-worker-production
@@ -444,24 +504,12 @@ jobs:
       NAROU_CF_ACCESS_CLIENT_SECRET_SECRET_NAME: ${{ secrets.NAROU_CF_ACCESS_CLIENT_SECRET_SECRET_NAME || vars.NAROU_CF_ACCESS_CLIENT_SECRET_SECRET_NAME }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "22"
+      - *get-worker
+      - *get-public
+      - *node
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      # CI と同じ worker-build を固定する (ローカル・他のジョブと揃える)。
-      - run: cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
-      # worker-build は wasm-opt (Binaryen) を GitHub Releases から取得する。
-      # 取得先の一時的な失敗でジョブが落ちないよう、展開済みのキャッシュを再利用する。
-      - uses: actions/cache@v5
-        with:
-          path: ~/.cache/worker-build
-          key: worker-build-${{ runner.os }}-${{ env.WORKER_BUILD_VERSION }}
       # 資格情報が無い環境 (fork / 未設定) では理由を出して省略する。
       - name: Check Cloudflare credentials
         id: credentials
@@ -476,6 +524,8 @@ jobs:
           fi
       - run: python3 ci/deploy_worker.py
         if: steps.credentials.outputs.configured == 'true'
+        env:
+          NAROU_PREBUILT_WORKER: "1"
 
 
   license:

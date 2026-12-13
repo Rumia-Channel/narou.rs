@@ -530,7 +530,14 @@ def render(target: str, resources: dict[str, str]) -> str:
 
 
 def build_artifact() -> None:
-    """lane の配備より前に共通 artifacts を 1 回だけビルドする。"""
+    """CI deploys the tested bundle; standalone deployments still build locally."""
+    if os.environ.get("NAROU_PREBUILT_WORKER") == "1":
+        for name in ("build/worker/shim.mjs", "build/index.js", "build/index_bg.wasm", "public/index.html"):
+            path = WORKER_DIR / name
+            if not path.is_file() or not path.stat().st_size:
+                raise SystemExit(f"Missing prebuilt Worker file: {name}")
+        run(["node", "../scripts/build-transfer-wasm.mjs", "--verify", "--out", str(WORKER_DIR / "public/assets/transfer")])
+        return
     run(["node", "build_assets.mjs"])
     run(["worker-build", "--release"])
 
