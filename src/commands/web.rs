@@ -254,6 +254,9 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
         },
         narou_rs::compat::load_local_setting_bool("concurrency"),
     );
+    let body_repair_task = web::scheduler::start_body_repair_scheduler(
+        queue.clone(), services.library.clone(), push_server.clone(),
+    );
     web::scheduler::start_or_restart_auto_update_scheduler(
         services.scheduler.clone(),
         queue,
@@ -336,6 +339,7 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
         task.abort();
     }
     site_definitions_poll.abort();
+    body_repair_task.abort();
     settings_watch.abort();
     narou_rs::web::pid_file::remove_server_pid_file();
 }

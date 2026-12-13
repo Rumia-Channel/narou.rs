@@ -57,6 +57,8 @@ struct Visibility {
     member_has_access: bool,
     private_reply: PrivateReply,
     fault: Option<Fault>,
+    comic_owner_missing: bool,
+    comic_member_in_other_series: bool,
 }
 
 impl Default for Visibility {
@@ -68,6 +70,8 @@ impl Default for Visibility {
             member_has_access: false,
             private_reply: PrivateReply::ApplicationDenial,
             fault: None,
+            comic_owner_missing: false,
+            comic_member_in_other_series: false,
         }
     }
 }
@@ -240,7 +244,11 @@ impl HttpClient for ReaderFixture {
                 return Ok(json_response(toc));
             }
             if request.url == PUBLIC_COMIC_TOC {
-                return Ok(json_response(comic_toc(92, 1)));
+                let mut toc = comic_toc(92, 1);
+                if visibility.comic_owner_missing {
+                    toc["body"]["illustSeries"][0].as_object_mut().unwrap().remove("userId");
+                }
+                return Ok(json_response(toc));
             }
             if let Some(suffix) = request.url.strip_prefix(ILLUST) {
                 let is_pages = suffix.ends_with("/pages");
@@ -284,6 +292,11 @@ impl HttpClient for ReaderFixture {
                     });
                 }
                 let mut work = artwork(id, false);
+                if id == 104 && visibility.comic_owner_missing {
+                    work["body"]["userId"] = json!("7");
+                    work["body"]["seriesNavData"]["seriesId"] =
+                        json!(if visibility.comic_member_in_other_series { "91" } else { "92" });
+                }
                 if visibility.private_orders.contains(&(id - 100)) {
                     work["body"]["restrict"] = json!(2);
                 }
@@ -531,6 +544,26 @@ async fn comic_update_repairs_a_legacy_ajax_link_without_changing_identity() {
     assert_eq!(saved.toc_url, PUBLIC_COMIC_TOC);
     assert_eq!(http.calls(PUBLIC_COMIC_TOC), 1);
     assert_eq!(http.calls(legacy), 0);
+}
+
+#[tokio::test]
+async fn manga_link_recovers_the_owner_only_from_a_matching_series_member() {
+    for wrong_series in [false, true] {
+        let http = Arc::new(ReaderFixture::new(Visibility {
+            comic_owner_missing: true,
+            comic_member_in_other_series: wrong_series,
+            ..Default::default()
+        }));
+        let store = Arc::new(MemoryObjectStore::new());
+        let novels = Arc::new(MemoryNovelRepository::new().with_objects(store.clone()));
+        let mut downloader = downloader(http.clone(), novels.clone(), store);
+        let legacy = "https://www.pixiv.net/ajax/series/92";
+        let id = downloader.download_novel(legacy).await.unwrap().id;
+        let record = novels.get(id.into()).await.unwrap().unwrap();
+        assert_eq!(record.display_url(), if wrong_series { legacy } else { PUBLIC_COMIC });
+        assert_eq!(record.toc_url, PUBLIC_COMIC_TOC);
+        assert_eq!(http.calls(&metadata_url(104)), 1);
+    }
 }
 
 #[tokio::test]

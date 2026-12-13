@@ -1544,14 +1544,17 @@ impl JobQueue for D1JobLedger {
 #[derive(Debug, Clone)]
 pub struct D1SchedulerCheckpoint {
     db: DbHandle,
+    key: &'static str,
 }
 
 impl D1SchedulerCheckpoint {
     const SCOPE: &'static str = "scheduler";
-    const KEY: &'static str = "auto_update";
-
     pub fn new(db: DbHandle) -> Self {
-        Self { db }
+        Self { db, key: "auto_update" }
+    }
+
+    pub fn body_repair(db: DbHandle) -> Self {
+        Self { db, key: "body_repair" }
     }
 
     fn prepare(&self, sql: &str, values: Vec<BindValue>) -> Result<D1PreparedStatement> {
@@ -1574,7 +1577,7 @@ impl D1SchedulerCheckpoint {
             "SELECT value_yaml, value_json FROM app_state WHERE scope = ? AND key = ?",
             vec![
                 BindValue::Text(Self::SCOPE.to_string()),
-                BindValue::Text(Self::KEY.to_string()),
+                BindValue::Text(self.key.to_string()),
             ],
         )?;
         let row = statement.first::<CheckpointRow>(None).await.map_err(worker_error)?;
@@ -1623,7 +1626,7 @@ impl D1SchedulerCheckpoint {
         };
         let mut values = vec![
             BindValue::Text(Self::SCOPE.to_string()),
-            BindValue::Text(Self::KEY.to_string()),
+            BindValue::Text(self.key.to_string()),
             BindValue::Text(value_yaml),
             BindValue::Text(value_json),
             Self::generation_bind(current.generation)?,
@@ -1738,7 +1741,7 @@ impl D1SchedulerCheckpoint {
                 BindValue::Text(value_yaml),
                 BindValue::Text(value_json),
                 BindValue::Text(Self::SCOPE.to_string()),
-                BindValue::Text(Self::KEY.to_string()),
+                BindValue::Text(self.key.to_string()),
                 generation,
                 BindValue::Text(planner_token.to_string()),
             ],
