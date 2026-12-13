@@ -322,6 +322,36 @@ test('manifest resume uses server receipts and sends one framed record at each c
   assert.deepEqual(chunks, [1, 2]); await spool.close();
 });
 
+test('S3 manifest waits for finalization before seal, including a paused full prefix', async () => {
+  for (const resumed of [false, true]) {
+    const h = workerHarness(), bytes = new Uint8Array(3441);
+    Object.assign(h.ctx, { direction: 'imports', sessionId: 'session', requestId: 'request',
+      secretHeader: 'secret', createRequest: { manifest_sha256: hash(bytes) } });
+    const spool = new h.api.ByteSpool(); await spool.append(bytes); await spool.finalize();
+    let uploads = 0, steps = 0, received = resumed;
+    const current = () => status(h, { state: 'receiving_manifest', revision: String(1 + Number(received) + steps),
+      manifest_confirmed_bytes: received ? '3441' : '0', manifest_next_chunk_index: Number(received),
+      next_action: received && steps < 2 ? 'finalize_file' : 'upload', operation_id: `step-${steps}` });
+    h.fetch = async (url, init) => {
+      if (url.endsWith('/manifest/chunks/0')) {
+        uploads++; received = true;
+        const [record] = h.api.decodeFrames(init.body);
+        return json({ receipts: [{ ...receipt(record, bytes.length), outcome: 'finalizing' }], status: current() });
+      }
+      if (url.endsWith('/advance')) {
+        assert.equal(JSON.parse(init.body).operation_id, `step-${steps}`);
+        steps++;
+      }
+      return json(current());
+    };
+    await h.api.uploadManifest(h.ctx, spool, 3441n, h.api.adoptStatus(h.ctx, current()));
+    assert.equal(uploads, resumed ? 0 : 1);
+    assert.equal(steps, 2);
+    assert.equal(h.ctx.status.next_action, 'upload');
+    await spool.close();
+  }
+});
+
 test('resumed entry streams only the unconfirmed suffix after validating the server prefix', async () => {
   const h = workerHarness(); Object.assign(h.ctx, { direction: 'imports', sessionId: 'session', requestId: 'request' });
   h.ctx.limits.chunkBytes = 8; const wholeHash = 'a'.repeat(64), prefix = 'b'.repeat(64), sent = [];
@@ -612,7 +642,7 @@ test('a silently lost browser relay rejects a waiting ZIP write instead of hangi
     let failure;
     const writing = sink.write(Uint8Array.of(23)); writing.catch(error => { failure = error; });
     await h.started.promise; await h.restart(); await h.advance(15_000); await tick();
-    assert.match(failure?.message || 'write is still pending', /状態が失われました/);
+    assert.match(failure?.message || 'write is still pending', /ダウンロードが中断されました/);
   } finally { await h.dispose(controller); }
 });
 

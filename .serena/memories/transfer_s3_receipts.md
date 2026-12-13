@@ -1,0 +1,1 @@
+Web v2 取り込み: S3 は最終チャンクに finalizing を返す。manifest/seal より前に finalize_file を advance で完了させる。pause 後は journal の finalizing_files から確定待ちを復元する。回帰は tests/transfer_streaming.test.mjs、worker_entry/tests/content_storage.mjs。

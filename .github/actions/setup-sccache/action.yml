@@ -31,16 +31,23 @@ runs:
         SCCACHE_IDLE_TIMEOUT: '0'
         SCCACHE_CACHE_READ_TIMEOUT_SECS: '8'
       run: |
-        if ($env:SCCACHE_WEBDAV_ENDPOINT -notmatch '^https://' -or !$env:SCCACHE_WEBDAV_USERNAME -or
-            !$env:SCCACHE_WEBDAV_PASSWORD -or $env:SCCACHE_WEBDAV_KEY_PREFIX -notmatch '[^/\s]') {
-          Write-Output '::warning::Missing HTTPS WebDAV configuration; using the Cargo cache only.'
-          exit 0
+        $started = $false
+        if ($env:SCCACHE_WEBDAV_ENDPOINT -match '^https://' -and $env:SCCACHE_WEBDAV_USERNAME -and
+            $env:SCCACHE_WEBDAV_PASSWORD -and $env:SCCACHE_WEBDAV_KEY_PREFIX -match '[^/\s]') {
+          $env:SCCACHE_WEBDAV_ENDPOINT = $env:SCCACHE_WEBDAV_ENDPOINT.TrimEnd('/')
+          # Diagnostics can contain the private endpoint.
+          sccache --start-server *> $null
+          $started = $LASTEXITCODE -eq 0
+          if (!$started) { Write-Output '::warning::WebDAV unavailable; trying GitHub Actions cache.' }
         }
-        $env:SCCACHE_WEBDAV_ENDPOINT = $env:SCCACHE_WEBDAV_ENDPOINT.TrimEnd('/')
-        # Startup checks the remote store. Diagnostics can contain the private endpoint.
-        sccache --start-server *> $null
-        if ($LASTEXITCODE -ne 0) {
-          Write-Output '::warning::WebDAV cache unavailable; using the Cargo cache only.'
-          exit 0
+        if (!$started) {
+          Remove-Item Env:SCCACHE_WEBDAV_*
+          $env:SCCACHE_GHA_ENABLED = 'true'
+          sccache --start-server *> $null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output '::warning::sccache unavailable; using the Cargo cache only.'
+            exit 0
+          }
+          Write-Output 'Using GitHub Actions compilation cache.'
         }
         'RUSTC_WRAPPER=sccache', 'CARGO_INCREMENTAL=0', 'SCCACHE_IGNORE_SERVER_IO_ERROR=1' >> $env:GITHUB_ENV

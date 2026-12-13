@@ -297,6 +297,19 @@ class ReaderSecretTests(unittest.TestCase):
         self.assertEqual(acquisition["NAROU_RELAY_KEY"], extra["NAROU_RELAY_KEY"])
 
 
+class PrebuiltWorkerTests(unittest.TestCase):
+    def test_incomplete_bundle_stops_deployment_instead_of_rebuilding(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DEPLOY, "WORKER_DIR", Path(tmp)), \
+                patch.dict(os.environ, {"NAROU_PREBUILT_WORKER": "1"}):
+            for name in ("build/worker/shim.mjs", "build/index.js", "public/index.html"):
+                path = Path(tmp) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("asset", encoding="utf-8")
+            (Path(tmp) / "build/index_bg.wasm").touch()
+            with self.assertRaisesRegex(SystemExit, "index_bg.wasm"):
+                DEPLOY.build_artifact()
+
+
 class ReaderDeployTests(unittest.TestCase):
     """取得レーンを追加し、writer を切り替えてから reader の配信を更新する。"""
 

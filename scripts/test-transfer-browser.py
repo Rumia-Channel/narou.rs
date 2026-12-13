@@ -246,7 +246,7 @@ def main():
                     # actual file input; its change handler runs shipped WASM.
                     driver.find_element(By.ID, "transfer-import-file").send_keys(str(archive_path))
                     click(".transfer-choice-overlay .modal-footer .btn-primary")
-                    wait.until(lambda browser: no_transfer_error() and "公開内容の確認" in browser.find_element(By.CSS_SELECTOR, ".transfer-choice-overlay").text)
+                    wait.until(lambda browser: no_transfer_error() and "取り込み内容の確認" in browser.find_element(By.CSS_SELECTOR, ".transfer-choice-overlay").text)
                     click(".transfer-choice-overlay .modal-footer .btn-primary")
                     wait_completed()
                     assert f"新規 {fixture['count']}" in driver.find_element(By.ID, "transfer-progress-status").text

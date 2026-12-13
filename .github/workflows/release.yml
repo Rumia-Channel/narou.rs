@@ -95,11 +95,11 @@ jobs:
         shell: pwsh
         run: rustup target add ${{ matrix.target }}
 
-      - name: Build updater binary
+      - name: Build unsigned helpers together
         shell: pwsh
         env:
           NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater
+        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater --bin narou_rs_backup --bin narou_rs_login --bin narou_rs_mcp
 
       - name: Upload unsigned updater
         uses: actions/upload-artifact@v6
@@ -108,12 +108,6 @@ jobs:
           path: target/${{ matrix.target }}/release/narou_rs_updater.exe
           if-no-files-found: error
 
-      - name: Build backup binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup
-
       - name: Upload unsigned backup binary
         uses: actions/upload-artifact@v6
         with:
@@ -121,24 +115,12 @@ jobs:
           path: target/${{ matrix.target }}/release/narou_rs_backup.exe
           if-no-files-found: error
 
-      - name: Build login binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_login
-
       - name: Upload unsigned login binary
         uses: actions/upload-artifact@v6
         with:
           name: unsigned-login-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/narou_rs_login.exe
           if-no-files-found: error
-
-      - name: Build MCP binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_mcp
 
       - name: Upload unsigned MCP binary
         uses: actions/upload-artifact@v6
@@ -149,6 +131,30 @@ jobs:
       - &cache-stats
         if: always() && env.SCCACHE_IGNORE_SERVER_IO_ERROR == '1'
         uses: ./.github/actions/sccache-stats
+
+  # Browser assets are independent of host, CPU, variant and Authenticode.
+  codec:
+    needs: validate
+    environment: *cache-environment
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - *shared-cache
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
+      - run: node scripts/build-transfer-wasm.mjs --verify
+      - uses: actions/upload-artifact@v6
+        with:
+          name: transfer-codec
+          path: target/transfer-artifacts/
+          if-no-files-found: error
+      - *cache-stats
 
   sign-helpers:
     name: Sign Windows helper binaries
@@ -235,10 +241,13 @@ jobs:
           path: unsigned/unsigned-mcp-aarch64-pc-windows-msvc/narou_rs_mcp.exe
           if-no-files-found: error
 
-  build:
+  build-windows:
     environment: *cache-environment
+    env: &require-codec
+      NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
     needs:
       - validate
+      - codec
       - sign-helpers
     runs-on: ${{ matrix.os }}
     strategy:
@@ -281,6 +290,154 @@ jobs:
             builder: cargo
             features: lite
             variant: GPL
+    steps: &release-build
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.variant }}
+      - *shared-cache
+
+      - name: Add Rust target
+        shell: pwsh
+        run: rustup target add ${{ matrix.target }}
+      - uses: actions/download-artifact@v7
+        with:
+          name: transfer-codec
+          path: target/transfer-artifacts
+
+      - name: Install cross
+        if: runner.os == 'Linux' && matrix.builder == 'cross'
+        shell: bash
+        run: |
+          cargo install cross --locked
+          # The host wrapper is not installed in the cross build container.
+          echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
+
+      - name: Build helpers together before hashing the updater
+        if: matrix.platform != 'win'
+        shell: pwsh
+        env:
+          NAROU_RS_RELEASE_BUILD: "1"
+        run: |
+          $builder = "${{ matrix.builder }}"
+          if ($builder -eq "cross") {
+            $env:PKG_CONFIG_ALLOW_CROSS = "1"
+          }
+          & $builder build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup --bin narou_rs_login --bin narou_rs_updater --bin narou_rs_mcp
+
+      - name: Download signed updater
+        if: matrix.platform == 'win'
+        uses: actions/download-artifact@v7
+        with:
+          name: signed-updater-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release
+
+      - name: Compute updater SHA-256
+        id: updater_hash
+        shell: pwsh
+        run: |
+          $binary = "${{ matrix.binary }}"
+          if ($binary.EndsWith(".exe")) {
+            $updaterBinary = "narou_rs_updater.exe"
+          } else {
+            $updaterBinary = "narou_rs_updater"
+          }
+          $updaterPath = "target/${{ matrix.target }}/release/$updaterBinary"
+          if (-not (Test-Path -Path $updaterPath -PathType Leaf)) {
+            throw "Updater binary not found: $updaterPath"
+          }
+          $hash = (Get-FileHash -Path $updaterPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Output "updater SHA-256: $hash"
+
+      - name: Build release binary
+        shell: pwsh
+        env:
+          NAROU_RS_RELEASE_BUILD: "1"
+          NAROU_RS_UPDATER_SHA256: ${{ steps.updater_hash.outputs.hash }}
+          NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+        run: |
+          $featureArgs = @()
+          if ("${{ matrix.features }}" -ne "") {
+            $featureArgs += "--features"
+            $featureArgs += "${{ matrix.features }}"
+          }
+          if ("${{ matrix.builder }}" -eq "cross") {
+            $env:PKG_CONFIG_ALLOW_CROSS = "1"
+            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs @featureArgs
+          } else {
+            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs @featureArgs
+          }
+
+      - name: Upload unsigned Windows binary
+        if: matrix.platform == 'win'
+        uses: actions/upload-artifact@v6
+        with:
+          name: unsigned-main-${{ matrix.target }}${{ matrix.variant != '' && format('-{0}', matrix.variant) || '' }}
+          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error
+
+      - name: Package release asset
+        if: matrix.platform != 'win'
+        id: package
+        shell: pwsh
+        run: |
+          $binary = "${{ matrix.binary }}"
+          if ($binary.EndsWith(".exe")) {
+            $updaterBinary = "narou_rs_updater.exe"
+            $backupBinary = "narou_rs_backup.exe"
+            $loginBinary = "narou_rs_login.exe"
+            $mcpBinary = "narou_rs_mcp.exe"
+          } else {
+            $updaterBinary = "narou_rs_updater"
+            $backupBinary = "narou_rs_backup"
+            $loginBinary = "narou_rs_login"
+            $mcpBinary = "narou_rs_mcp"
+          }
+          $commitVersion = "${{ github.ref_name }}"
+          if ("${{ github.ref_type }}" -ne "tag") {
+            $commitVersion = "{0}+{1}" -f "${{ needs.validate.outputs.version }}", $env:GITHUB_SHA.Substring(0, 7)
+          }
+          $archivePath = & .\scripts\package-release.ps1 `
+            -BinaryPath "target/${{ matrix.target }}/release/${{ matrix.binary }}" `
+            -UpdaterBinaryPath "target/${{ matrix.target }}/release/$updaterBinary" `
+            -BackupBinaryPath "target/${{ matrix.target }}/release/$backupBinary" `
+            -LoginBinaryPath "target/${{ matrix.target }}/release/$loginBinary" `
+            -McpBinaryPath "target/${{ matrix.target }}/release/$mcpBinary" `
+            -Platform "${{ matrix.platform }}" `
+            -Arch "${{ matrix.arch }}" `
+            -PackageRoot "narou" `
+            -CommitVersion $commitVersion `
+            -Variant "${{ matrix.variant }}" `
+            -TransferArtifactsManifest "target/transfer-artifacts/manifest.json" `
+            -OutputDir "dist"
+
+          "archive_path=$archivePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "archive_name=$([System.IO.Path]::GetFileName($archivePath))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Upload release asset
+        if: matrix.platform != 'win'
+        uses: actions/upload-artifact@v6
+        with:
+          name: ${{ steps.package.outputs.archive_name }}
+          path: ${{ steps.package.outputs.archive_path }}
+          if-no-files-found: error
+      - *cache-stats
+
+  # Unix updaters do not depend on Authenticode. Start as soon as the codec
+  # is ready, and let Windows signing finish independently of the Unix matrix.
+  build-unix:
+    environment: *cache-environment
+    env: *require-codec
+    needs: [validate, codec]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
           - name: macOS x64
             os: macos-15-intel
             platform: mac
@@ -389,197 +546,13 @@ jobs:
             builder: cross
             features: lite
             variant: GPL
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.variant }}
-      - *shared-cache
-
-      - name: Add Rust targets
-        shell: pwsh
-        run: |
-          rustup target add ${{ matrix.target }}
-          rustup target add wasm32-unknown-unknown
-
-      - uses: actions/setup-node@v5
-        with:
-          node-version: "24"
-
-      - name: Build transfer WASM artifacts
-        # Produces target/transfer-artifacts/ (glue/wasm/worker + manifest)
-        # which build.rs embeds into the binary. Missing artifacts must fail
-        # the release, never ship a degraded "transfer capable" build.
-        shell: pwsh
-        run: node scripts/build-transfer-wasm.mjs --install-bindgen
-
-      - name: Install cross
-        if: runner.os == 'Linux' && matrix.builder == 'cross'
-        shell: bash
-        run: |
-          cargo install cross --locked
-          # The host wrapper is not installed in the cross build container.
-          echo 'RUSTC_WRAPPER=' >> "$GITHUB_ENV"
-
-      - name: Build backup binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_backup
-          }
-
-      - name: Build login binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_login
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_login
-          }
-
-      - name: Build updater binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_updater
-          }
-
-      - name: Build MCP binary
-        if: matrix.platform != 'win'
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-        run: |
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs_mcp
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs_mcp
-          }
-
-      - name: Download signed updater
-        if: matrix.platform == 'win'
-        uses: actions/download-artifact@v7
-        with:
-          name: signed-updater-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release
-
-      - name: Compute updater SHA-256
-        id: updater_hash
-        shell: pwsh
-        run: |
-          $binary = "${{ matrix.binary }}"
-          if ($binary.EndsWith(".exe")) {
-            $updaterBinary = "narou_rs_updater.exe"
-          } else {
-            $updaterBinary = "narou_rs_updater"
-          }
-          $updaterPath = "target/${{ matrix.target }}/release/$updaterBinary"
-          if (-not (Test-Path -Path $updaterPath -PathType Leaf)) {
-            throw "Updater binary not found: $updaterPath"
-          }
-          $hash = (Get-FileHash -Path $updaterPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          "hash=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Output "updater SHA-256: $hash"
-
-      - name: Build release binary
-        shell: pwsh
-        env:
-          NAROU_RS_RELEASE_BUILD: "1"
-          NAROU_RS_UPDATER_SHA256: ${{ steps.updater_hash.outputs.hash }}
-          NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
-        run: |
-          $featureArgs = @()
-          if ("${{ matrix.features }}" -ne "") {
-            $featureArgs += "--features"
-            $featureArgs += "${{ matrix.features }}"
-          }
-          if ("${{ matrix.builder }}" -eq "cross") {
-            $env:PKG_CONFIG_ALLOW_CROSS = "1"
-            cross build --locked --release --target "${{ matrix.target }}" --bin narou_rs @featureArgs
-          } else {
-            cargo build --locked --release --target "${{ matrix.target }}" --bin narou_rs @featureArgs
-          }
-
-      - name: Upload unsigned Windows binary
-        if: matrix.platform == 'win'
-        uses: actions/upload-artifact@v6
-        with:
-          name: unsigned-main-${{ matrix.target }}${{ matrix.variant != '' && format('-{0}', matrix.variant) || '' }}
-          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
-          if-no-files-found: error
-
-      - name: Package release asset
-        if: matrix.platform != 'win'
-        id: package
-        shell: pwsh
-        run: |
-          $binary = "${{ matrix.binary }}"
-          if ($binary.EndsWith(".exe")) {
-            $updaterBinary = "narou_rs_updater.exe"
-            $backupBinary = "narou_rs_backup.exe"
-            $loginBinary = "narou_rs_login.exe"
-            $mcpBinary = "narou_rs_mcp.exe"
-          } else {
-            $updaterBinary = "narou_rs_updater"
-            $backupBinary = "narou_rs_backup"
-            $loginBinary = "narou_rs_login"
-            $mcpBinary = "narou_rs_mcp"
-          }
-          $commitVersion = "${{ github.ref_name }}"
-          if ("${{ github.ref_type }}" -ne "tag") {
-            $commitVersion = "{0}+{1}" -f "${{ needs.validate.outputs.version }}", $env:GITHUB_SHA.Substring(0, 7)
-          }
-          $archivePath = & .\scripts\package-release.ps1 `
-            -BinaryPath "target/${{ matrix.target }}/release/${{ matrix.binary }}" `
-            -UpdaterBinaryPath "target/${{ matrix.target }}/release/$updaterBinary" `
-            -BackupBinaryPath "target/${{ matrix.target }}/release/$backupBinary" `
-            -LoginBinaryPath "target/${{ matrix.target }}/release/$loginBinary" `
-            -McpBinaryPath "target/${{ matrix.target }}/release/$mcpBinary" `
-            -Platform "${{ matrix.platform }}" `
-            -Arch "${{ matrix.arch }}" `
-            -PackageRoot "narou" `
-            -CommitVersion $commitVersion `
-            -Variant "${{ matrix.variant }}" `
-            -TransferArtifactsManifest "target/transfer-artifacts/manifest.json" `
-            -OutputDir "dist"
-
-          "archive_path=$archivePath" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "archive_name=$([System.IO.Path]::GetFileName($archivePath))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
-      - name: Upload release asset
-        if: matrix.platform != 'win'
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ steps.package.outputs.archive_name }}
-          path: ${{ steps.package.outputs.archive_path }}
-          if-no-files-found: error
-      - *cache-stats
+    steps: *release-build
 
   sign-windows:
     name: Sign Windows binaries
     needs:
       - validate
-      - build
+      - build-windows
     runs-on: windows-2025
     environment: CodeSining
     steps:
@@ -688,7 +661,7 @@ jobs:
     name: Create GitHub Release
     needs:
       - validate
-      - build
+      - build-unix
       - sign-windows
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest

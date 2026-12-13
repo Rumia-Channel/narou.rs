@@ -1355,6 +1355,66 @@ mod tests {
     }
 
     #[test]
+    fn hameln_episode_list_keeps_adjacent_rows_when_metadata_is_missing() {
+        let setting = SiteSetting::load_bundled(&[include_str!("../../webnovel/syosetu.org.yaml")])
+            .unwrap()
+            .remove(0);
+
+        let row = |id: usize, mark: &str, title: &str, date: &str, revision: &str| {
+            format!(
+                r#"<li class="episode-list__item"><a href="./{id}.html" class="episode-list__link">{mark}<span class="episode-list__title">{title}</span>{date}{revision}</a></li>"#
+            )
+        };
+        let mark = r#"<span class="episode-list__mark"><i class="icon">new</i></span>"#;
+        let date = r#"<time class="episode-list__date">2026/12/12 01:00</time>"#;
+        let revision = r#"<span class="episode-list__revision"></span>"#;
+        let first = row(1, mark, "第一話", date, revision);
+        let third = row(
+            3,
+            mark,
+            r#"<span class="format"><ruby><rb>続き</rb><rp>(</rp><rt>つづき</rt><rp>)</rp></ruby></span>"#,
+            r#"<time class="episode-list__date">2026/12/12 03:00</time>"#,
+            r#"<span class="episode-list__revision" title="2026/12/13 03:00改稿">(<u>改</u>)</span>"#,
+        );
+
+        for (label, middle_mark, middle_date, middle_revision, expected_date) in [
+            ("mark", "", date, revision, "2026/12/12 01:00"),
+            ("date", mark, "", revision, ""),
+            ("revision", mark, date, "", "2026/12/12 01:00"),
+            ("all", "", "", "", ""),
+        ] {
+            let second = row(2, middle_mark, "第二話", middle_date, middle_revision);
+            let html = format!("{first}\n{second}\n{third}");
+            let rows = parse_subtitles(&setting, &html, &HashMap::new()).unwrap();
+            let ids = rows.iter().map(|row| row.index.as_str()).collect::<Vec<_>>();
+            assert_eq!(ids, ["1", "2", "3"], "missing {label}");
+            assert_eq!(rows[1].subtitle, "第二話", "missing {label}");
+            assert_eq!(rows[1].subdate, expected_date, "missing {label}");
+            assert_eq!(rows[1].subupdate, None, "missing {label}");
+            assert_eq!(rows[2].subtitle, r#"<span class="format">続き(つづき)</span>"#, "missing {label}");
+            assert_eq!(rows[2].subdate, "2026/12/12 03:00", "missing {label}");
+            assert_eq!(rows[2].subupdate.as_deref(), Some("2026/12/13 03:00"), "missing {label}");
+        }
+    }
+
+    #[test]
+    fn hameln_episode_list_does_not_consume_the_next_row_when_title_is_missing() {
+        let setting = SiteSetting::load_bundled(&[include_str!("../../webnovel/syosetu.org.yaml")])
+            .unwrap()
+            .remove(0);
+        let html = concat!(
+            r#"<li class="episode-list__item"><a href="./4.html" class="episode-list__link"><span class="episode-list__title"></span><time class="episode-list__date">2026/12/12 04:00</time><span class="episode-list__revision"></span></a></li>"#,
+            r#"<li class="episode-list__item"><a href="./5.html" class="episode-list__link"><span class="episode-list__title">次の話</span><time class="episode-list__date">2026/12/12 05:00</time></a></li>"#,
+        );
+
+        let rows = parse_subtitles(&setting, html, &HashMap::new()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].index, "5");
+        assert_eq!(rows[0].subtitle, "次の話");
+        assert_eq!(rows[0].subdate, "2026/12/12 05:00");
+    }
+
+    #[test]
     fn an_empty_display_number_falls_back_to_the_episode_id() {
         let setting = SiteSetting::load_bundled(&[r#"
 name: Example
