@@ -22,7 +22,7 @@ pub fn now_string() -> String {
     format_ruby_time(&Utc::now())
 }
 
-fn parse_ruby_time(value: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_ruby_time(value: &str) -> Option<DateTime<Utc>> {
     let value = value.trim();
     if value.is_empty() {
         return None;

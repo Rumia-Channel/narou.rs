@@ -56,6 +56,8 @@ pub fn cmd_export(targets: &[String], output: Option<&str>) -> Result<()> {
         )));
     }
 
+    warn_about_section_generation_repairs(&ids);
+
     println!("書き出し対象を収集しています...");
 
     let path = output
@@ -85,6 +87,39 @@ pub fn cmd_export(targets: &[String], output: Option<&str>) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// Export copies the stored files faithfully, so a generation-inconsistent
+/// section would otherwise travel into the archive unnoticed. Scan the same
+/// object-store state the repair command uses and point at the repair command
+/// before writing the ZIP. This is advisory: transfer must still be able to
+/// rescue a damaged library, so an inspection failure never blocks export.
+fn warn_about_section_generation_repairs(ids: &[i64]) {
+    let repository = narou_rs::native::novel_repository::NativeNovelRepository::new();
+    let mut seen = std::collections::HashSet::new();
+    for id in ids.iter().copied().filter(|id| seen.insert(*id)) {
+        let Ok(Some(record)) = repository.get_current_sync(narou_rs::platform::NovelId(id)) else {
+            continue;
+        };
+        if narou_rs::virtual_novel::is_virtual_record(&record) {
+            continue;
+        }
+        let Ok(report) = narou_rs::native::section_repair::inspect_record(&record) else {
+            continue;
+        };
+        if report.is_clean() {
+            continue;
+        }
+        let held = report.unresolved.len() + usize::from(report.toc_missing);
+        println!(
+            "警告: ID:{}　{} は本文セクションの世代に不整合があります (修復候補: {} 件 / 保留: {} 件)。`narou db repair-sections {}` で確認できます",
+            id,
+            record.title,
+            report.planned.len(),
+            held,
+            id,
+        );
+    }
 }
 
 pub fn cmd_import(archive: &str, overwrite: bool) -> Result<()> {
