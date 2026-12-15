@@ -229,6 +229,49 @@ impl D1NovelRepository {
             .map(|(page, _)| page).ok_or_else(|| worker_error("missing raw list snapshot"))
     }
 
+    /// Read membership, the corresponding records, and their gate state in
+    /// one primary transaction. This metadata-only response does not read any
+    /// content objects; those still require their own reader admissions.
+    pub(crate) async fn virtual_list_snapshot(
+        &self,
+    ) -> Result<(narou_rs::virtual_novel::VirtualNovelMembers, BTreeMap<i64, NovelRecord>)> {
+        let primary = self.primary();
+        let rows_sql = format!(
+            "WITH groups AS (
+                SELECT CAST(g.key AS INTEGER) AS book_id, g.value AS members
+                FROM app_state a, json_each(a.value_json) g
+                WHERE a.scope='inv' AND a.key='virtual_novel_members'
+             ), wanted AS (
+                SELECT book_id FROM groups
+                UNION
+                SELECT CAST(m.value AS INTEGER) FROM groups g, json_each(g.members) m
+             )
+             {} WHERE n.id IN (SELECT book_id FROM wanted)",
+            novel_codec::NOVEL_SELECT_SQL,
+        );
+        let results = primary.db.batch(vec![
+            primary.db.prepare(crate::virtual_novels::SELECT_SQL),
+            primary.db.prepare(rows_sql),
+            primary.db.prepare(ClosedMetadataGates::SELECT),
+        ]).await.map_err(worker_error)?;
+        ensure_batch_success(&results)?;
+        let [membership, rows, gates]: [_; 3] = results.try_into()
+            .map_err(|_| worker_error("incomplete virtual list snapshot"))?;
+        #[derive(Deserialize)]
+        struct MembershipRow { value_json: String }
+        let groups = match membership.results::<MembershipRow>().map_err(worker_error)?.into_iter().next() {
+            Some(row) => serde_json::from_str(&row.value_json).map_err(worker_error)?,
+            None => narou_rs::virtual_novel::VirtualNovelMembers::default(),
+        };
+        let closed = ClosedMetadataGates::from_result(gates)?;
+        let mut records = BTreeMap::new();
+        for record in rows_from_result(rows)? {
+            closed.check(&record.sitename, &record.file_title, record.use_subdirectory)?;
+            records.insert(record.id, record);
+        }
+        Ok((groups, records))
+    }
+
     pub(crate) async fn metadata_record(&self, id: NovelId) -> Result<Option<NovelRecord>> {
         let primary = self.primary();
         let results = primary.db.batch(vec![

@@ -22,7 +22,7 @@ use worker::{D1PreparedStatement, Env, Method, Request, Response};
 use crate::composition::WorkerRuntime;
 use crate::db_handle::DbHandle;
 
-const SELECT_SQL: &str =
+pub(crate) const SELECT_SQL: &str =
     "SELECT value_json FROM app_state WHERE scope='inv' AND key='virtual_novel_members'";
 const SAVE_SQL: &str = r#"
 INSERT INTO app_state(scope,key,value_json,value_yaml)
@@ -806,35 +806,23 @@ async fn list_read_only(env: &Env) -> worker::Result<Response> {
     crate::webui::metadata::initialize_attributes(env).await?;
     let db = DbHandle::primary(Arc::new(env.d1("DB")?));
     let objects: Arc<dyn narou_rs::platform::ObjectStore> = Arc::new(crate::d1_object_store::D1ObjectStore::new(db.clone()));
-    let repository: Arc<dyn NovelRepository> = Arc::new(crate::d1_repository::D1NovelRepository::new(db.clone()));
-    let content = narou_rs::application::NovelContentService::new(repository, objects.clone());
-    let mut scope = content.read_scope("virtual-library-list");
-    let result = async {
-        let members = read(&db).await.map_err(crate::stream_error)?;
-        let mut ids = members.all_member_ids();
-        ids.extend(members.groups.keys().copied());
-        let ids: Vec<_> = ids.into_iter().map(narou_rs::platform::NovelId).collect();
-        let admitted = match content.read_records(&mut scope, &ids).await {
-            Ok(records) => records,
-            Err(error) => return crate::webui::application_error_response(&error),
-        };
-        let mut records = std::collections::BTreeMap::new();
-        for (id, record) in ids.into_iter().zip(admitted) {
-            match record {
-                Some(record) => { records.insert(id.0, record); }
-                None => return crate::webui::json_error(409, "conflict", Some("virtual membership changed during listing")),
-            }
+    let repository = crate::d1_repository::D1NovelRepository::new(db);
+    let (members, records) = match repository.virtual_list_snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return crate::webui::application_error_response(
+                &narou_rs::application::ApplicationError::platform(error),
+            );
         }
-        let sites = crate::bundled_sites::load_site_settings(&objects).await.map_err(crate::stream_error)?;
-        scope.refresh_all().await.map_err(crate::stream_error)?;
-        if read(&db).await.map_err(crate::stream_error)? != members {
-            return crate::webui::json_error(409, "conflict", Some("virtual membership changed during listing"));
-        }
-        scope.refresh_all().await.map_err(crate::stream_error)?;
-        let novels = narou_rs::application::virtual_book::list_entries(&members, &sites, |id| records.get(&id));
-        Response::from_json(&json!({"success":true,"novels":novels}))
-    }.await;
-    crate::webui::leased_response(result, scope).await
+    };
+    if members.groups.keys().any(|id| !records.contains_key(id))
+        || members.groups.values().flatten().any(|id| !records.contains_key(id))
+    {
+        return crate::webui::json_error(409, "conflict", Some("virtual membership refers to a missing novel"));
+    }
+    let sites = crate::bundled_sites::load_site_settings(&objects).await.map_err(crate::stream_error)?;
+    let novels = narou_rs::application::virtual_book::list_entries(&members, &sites, |id| records.get(&id));
+    Response::from_json(&json!({"success":true,"novels":novels}))
 }
 
 pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {

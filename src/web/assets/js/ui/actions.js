@@ -428,10 +428,11 @@ export function bindActions() {
     event.target.value = '';
     await importNovelArchive(file, refreshList);
   });
-  async function fetchVirtualNovels() {
-    const response = await fetch('/api/virtual_novels');
-    const result = await response.json();
-    if (!result.success) throw new Error(result.message || '一覧を取得できません');
+  async function fetchVirtualNovels(options) {
+    const result = assertApiSuccess(
+      await fetchJson('/api/virtual_novels', options),
+      '一覧を取得できません',
+    );
     return Array.isArray(result.novels) ? result.novels : [];
   }
 
@@ -650,20 +651,54 @@ export function bindActions() {
       showNotification(error.message || '追加に失敗しました', 'error');
     }
   });
-  on('action-option-virtual-order', async () => {
+  async function loadVirtualOrderModal() {
+    const modal = document.getElementById('virtual-order-modal');
+    const status = document.getElementById('virtual-order-status');
+    const save = document.getElementById('virtual-order-save');
+    const retry = document.getElementById('virtual-order-retry');
+    if (!modal || !status || !save || !retry) return;
+    if (!modal.classList.contains('hide') && retry.disabled) return;
+    const generation = ++virtualOrderGeneration;
+    virtualOrderState = null;
+    document.getElementById('virtual-order-list')?.replaceChildren();
+    status.textContent = 'バーチャル小説の一覧を読み込み中…';
+    status.classList.remove('hide');
+    save.disabled = true;
+    retry.disabled = true;
+    retry.classList.add('hide');
+    modal.classList.remove('hide');
+    const controller = new AbortController();
+    virtualOrderRequest = controller;
+    const timeout = setTimeout(() => controller.abort(), 15000);
     try {
-      const virtuals = await fetchVirtualNovels();
+      const virtuals = await fetchVirtualNovels({ signal: controller.signal });
+      clearTimeout(timeout);
+      if (generation !== virtualOrderGeneration) return;
       if (!virtuals.length) {
-        showNotification('バーチャル小説は登録されていません', 'error');
+        status.textContent = 'バーチャル小説は登録されていません。';
         return;
       }
       const novel = await pickVirtualNovel(virtuals, '順序を変更するバーチャル小説');
-      if (!novel) return;
+      if (generation !== virtualOrderGeneration) return;
+      if (!novel) {
+        closeVirtualOrderModal();
+        return;
+      }
       openVirtualOrderModal(novel);
     } catch (error) {
-      showNotification(error.message || '並べ替えに失敗しました', 'error');
+      if (generation !== virtualOrderGeneration) return;
+      status.textContent = error.name === 'AbortError'
+        ? '一覧の取得に時間がかかっています。再試行してください。'
+        : `一覧を取得できませんでした。 ${error.message || ''}`.trim();
+      retry.disabled = false;
+      retry.classList.remove('hide');
+    } finally {
+      clearTimeout(timeout);
+      if (virtualOrderRequest === controller) virtualOrderRequest = null;
     }
-  });
+  }
+  on('action-option-virtual-order', loadVirtualOrderModal);
+  on('virtual-order-retry', loadVirtualOrderModal);
   on('action-option-epub-order', async () => {
     const ids = getSelectedIdsInDisplayOrder();
     if (ids.length === 1) {
@@ -738,8 +773,8 @@ export function bindActions() {
     if (input && !input.appDialogSuggestions) input.parentElement.appendChild(createSuggestionList(hiddenSuggestionFields[kind], input));
   }
   on('hidden-close', () => closeModal(document.getElementById('hidden-modal')));
-  on('virtual-order-close', () => closeModal(document.getElementById('virtual-order-modal')));
-  on('virtual-order-cancel', () => closeModal(document.getElementById('virtual-order-modal')));
+  on('virtual-order-close', closeVirtualOrderModal);
+  on('virtual-order-cancel', closeVirtualOrderModal);
   on('virtual-order-save', saveVirtualOrder);
   on('epub-order-close', () => closeEpubOrderModal());
   on('epub-order-cancel', () => closeEpubOrderModal());
@@ -2459,6 +2494,16 @@ async function openNotepad() {
 /* ===== About ===== */
 
 let virtualOrderState = null;
+let virtualOrderGeneration = 0;
+let virtualOrderRequest = null;
+
+function closeVirtualOrderModal() {
+  ++virtualOrderGeneration;
+  virtualOrderRequest?.abort();
+  virtualOrderRequest = null;
+  virtualOrderState = null;
+  closeModal(document.getElementById('virtual-order-modal'));
+}
 
 function openVirtualOrderModal(novel) {
   virtualOrderState = {
@@ -2470,6 +2515,9 @@ function openVirtualOrderModal(novel) {
   const modal = document.getElementById('virtual-order-modal');
   if (!modal) return;
   modal.classList.remove('hide');
+  document.getElementById('virtual-order-status')?.classList.add('hide');
+  const save = document.getElementById('virtual-order-save');
+  if (save) save.disabled = novel.members.length < 2;
   renderVirtualOrderList();
 }
 
@@ -2543,7 +2591,7 @@ async function saveVirtualOrder() {
     if (!response.ok || !result.success) {
       throw new Error(result.message || '並べ替えに失敗しました');
     }
-    closeModal(document.getElementById('virtual-order-modal'));
+    if (virtualOrderState === state) closeVirtualOrderModal();
     showNotification(`順序を変更しました: ${state.ncode}`, 'info');
     await refreshList();
   } catch (error) {
