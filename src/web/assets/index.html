@@ -787,10 +787,12 @@
           </div>
           <div class="modal-body">
             <p class="hidden-help" id="virtual-order-help">メンバーを上から順に EPUB へ結合します。↑ / ↓ ボタンで入れ替えてください。</p>
+            <p id="virtual-order-status" class="hidden-help hide" role="status"></p>
             <div id="virtual-order-list" class="hidden-list"></div>
           </div>
           <div class="modal-footer">
             <button class="btn btn-default" id="virtual-order-cancel" type="button">キャンセル</button>
+            <button class="btn btn-default hide" id="virtual-order-retry" type="button">再試行</button>
             <button class="btn btn-primary" id="virtual-order-save" type="button">保存</button>
           </div>
         </div>
