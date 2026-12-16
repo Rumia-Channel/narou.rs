@@ -125,6 +125,22 @@ try {
   if (ordering[0].status === 200) assert.deepEqual(actualOrder, [...ordered, members[7]]);
   assert.equal(summary(parent).general_all_no, actualOrder.length);
 
+  // A closed member gate must still reject the metadata-only snapshot.
+  const gate = sql(`SELECT prefix FROM novel_gate_bindings WHERE novel_id=${actualOrder[0]}`)[0];
+  assert(gate, 'reordering must bind the member gate');
+  const prefix = "'" + gate.prefix.replaceAll("'", "''") + "'";
+  sql(`UPDATE novel_access_gates SET closed=1, owner='virtual-list-fixture' WHERE prefix=${prefix}`);
+  try {
+    const blocked = await api('/api/virtual_novels');
+    assert.equal(blocked.status, 503, JSON.stringify(blocked));
+    assert.equal(blocked.data.error?.code, "novel_recovering");
+  } finally {
+    sql(`UPDATE novel_access_gates SET closed=0,owner=NULL WHERE prefix=${prefix} AND owner='virtual-list-fixture'`);
+  }
+  const reopened = await api('/api/virtual_novels');
+  assert.equal(reopened.status, 200, JSON.stringify(reopened));
+  assert.deepEqual(reopened.data.novels.find(row => row.id === parent).members, actualOrder);
+
   const before = listed.find(row => row.id === parent).members;
   const beforeSummary = summary(parent);
   sql(`CREATE TRIGGER fail_virtual_summary BEFORE UPDATE OF general_all_no ON novels WHEN NEW.id=${parent} BEGIN SELECT RAISE(ABORT,'virtual summary fixture'); END;`);
