@@ -71,3 +71,25 @@ test('author and site suggestions are unique, non-empty and sorted', () => {
     '共通でないときは初期値を入れない',
   );
 });
+
+test('Escape cancels a pending virtual order request', () => {
+  const actions = loadActions();
+  const shortcuts = fs.readFileSync(path.join(uiDir, 'shortcuts.js'), 'utf8')
+    .replace(/^import\s+[^]*?\s+from\s+['"][^'"]+['"];\s*$/gm, '')
+    .replace(/^export\s+/gm, '');
+  const modal = { id: 'virtual-order-modal', classList: new Set() };
+  actions.El = {};
+  actions.document = { querySelector: () => modal };
+  actions.request = new AbortController();
+  vm.runInContext(shortcuts, actions);
+  actions.setShortcutHandlers({ closeModal: actions.closeModal });
+  vm.runInContext('virtualOrderRequest = request; virtualOrderState = {};', actions);
+
+  actions.handleKeyDown({ key: 'Escape', preventDefault() {} });
+
+  assert.equal(modal.classList.has('hide'), true);
+  assert.equal(actions.request.signal.aborted, true);
+  assert.equal(vm.runInContext('virtualOrderGeneration', actions), 1);
+  assert.equal(vm.runInContext('virtualOrderRequest', actions), null);
+  assert.equal(vm.runInContext('virtualOrderState', actions), null);
+});

@@ -1602,6 +1602,12 @@ export function applyThemeSnapshot(theme, generation) {
 
 function closeModal(modal) {
   if (!modal) return;
+  if (modal.id === 'virtual-order-modal') {
+    ++virtualOrderGeneration;
+    virtualOrderRequest?.abort();
+    virtualOrderRequest = null;
+    virtualOrderState = null;
+  }
   if (modal === El.removeModal) removeTransaction = null;
   if (modal === El.tagEditModal) {
     ++tagEditorGeneration;
@@ -2498,10 +2504,6 @@ let virtualOrderGeneration = 0;
 let virtualOrderRequest = null;
 
 function closeVirtualOrderModal() {
-  ++virtualOrderGeneration;
-  virtualOrderRequest?.abort();
-  virtualOrderRequest = null;
-  virtualOrderState = null;
   closeModal(document.getElementById('virtual-order-modal'));
 }
 
