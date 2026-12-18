@@ -94,6 +94,8 @@ export async function createS3Fixture({ bucket, prefix }) {
   const held = [];
   const uploads = new Map();
   let armed = false;
+  let holdKey = null;
+  let simulateLatency = false;
   let listingArmed = false;
   let uploadSequence = 0;
 
@@ -120,9 +122,14 @@ export async function createS3Fixture({ bucket, prefix }) {
       const logicalKey = key.startsWith(`${prefix}/`) ? key.slice(prefix.length + 1) : key;
       requests.push({ method: req.method, path, key, logicalKey, at: Date.now() });
 
+      if (simulateLatency) {
+        const ms = req.method === 'GET' ? (logicalKey.startsWith('content/') ? 120 : 90) : 60;
+        await new Promise(resolve => setTimeout(resolve, ms));
+      }
+
       // 保留された source 読み出し (1 回だけ)。
       if (
-        armed &&
+        armed && (!holdKey || logicalKey === holdKey) &&
         req.method === 'GET' &&
         !url.searchParams.get('list-type') &&
         !isPrivateKey(logicalKey)
@@ -314,8 +321,12 @@ export async function createS3Fixture({ bucket, prefix }) {
     requests,
     reports,
     /** 次の source 読み出し (GET, 非 staging) を 1 回だけ保留する。 */
-    holdNextSourceRead() {
+    holdNextSourceRead(key = null) {
+      holdKey = key;
       armed = true;
+    },
+    simulateLatency(value) {
+      simulateLatency = value;
     },
     /** 次の実 S3 LIST を保留し、cron の GC をメモリ枠の中で止める。 */
     holdNextListing() {

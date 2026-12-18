@@ -522,6 +522,10 @@ impl NovelReadLease {
         Ok(Some(bytes))
     }
 
+    pub(crate) fn leased_read_batch_hint(&self) -> Option<usize> {
+        self.objects.leased_read_batch_hint()
+    }
+
     /// `read_small` のまとめ読み。`keys` を順に読み、object が無い要素は
     /// `None` として、入力の**接頭辞**を返す (`max_bytes` 分を集めた時点で
     /// 打ち切る実装があり得るため、呼び出し側は返数分だけ読み位置を進める)。

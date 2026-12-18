@@ -420,16 +420,8 @@ impl ConvertService {
                 })
             }
         };
-        let replace_key = keys.replace();
         let (inputs, local_settings) = futures::join!(
-            async {
-                let lease = access.ensure_read().await?;
-                let ini = self.load_ini(lease, &keys).await?;
-                let replacement = self.read_text(lease, &replace_key).await?;
-                let converter_key = ObjectKey::try_new(format!("{}/converter.yaml", keys.prefix()))?;
-                let yaml = self.read_text(lease, &converter_key).await?;
-                Ok::<_, NarouError>((ini, replacement, yaml))
-            },
+            async { Self::conversion_inputs(access.ensure_read().await?, &keys).await },
             self.settings.load(SettingScope::Local),
         );
         let (toc, sections) = source?;
@@ -514,22 +506,33 @@ impl ConvertService {
         Ok(ConvertedNovel { source, output, settings: result_settings })
     }
 
-    async fn load_ini(&self, lease: &mut NovelReadLease, keys: &NovelObjectKeys) -> Result<IniData> {
-        Ok(match lease.read_small(&keys.setting()).await? {
-            Some(bytes) => IniData::load(&String::from_utf8_lossy(&bytes)),
-            None => IniData::new(),
-        })
-    }
-
-    async fn read_text(
-        &self,
+    async fn conversion_inputs(
         lease: &mut NovelReadLease,
-        key: &crate::platform::ObjectKey,
-    ) -> Result<Option<String>> {
-        Ok(lease
-            .read_small(key)
-            .await?
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+        keys: &NovelObjectKeys,
+    ) -> Result<(IniData, Option<String>, Option<String>)> {
+        let controls = [keys.setting(), keys.replace(),
+            ObjectKey::try_new(format!("{}/converter.yaml", keys.prefix()))?];
+        // Share admission checks and transfer resolution. Stop prefetch after
+        // one chunk and read any unreturned suffix under the original lease.
+        let mut ready = if lease.leased_read_batch_hint().is_some_and(|n| n >= controls.len()) {
+            lease.read_small_many(&controls, crate::platform::staging::ASSET_CHUNK_BYTES as u64).await?
+        } else {
+            Vec::new()
+        }.into_iter();
+        let ini = match ready.next() {
+            Some(bytes) => bytes,
+            None => lease.read_small(&controls[0]).await?,
+        }.map_or_else(IniData::new, |bytes| IniData::load(&String::from_utf8_lossy(&bytes)));
+        let mut text = [None, None];
+        for (slot, key) in text.iter_mut().zip(&controls[1..]) {
+            let bytes = match ready.next() {
+                Some(bytes) => bytes,
+                None => lease.read_small(key).await?,
+            };
+            *slot = bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+        }
+        let [replacement, yaml] = text;
+        Ok((ini, replacement, yaml))
     }
 }
 

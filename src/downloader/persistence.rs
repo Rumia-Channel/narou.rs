@@ -216,7 +216,8 @@ impl PersistenceService {
                 let result: Result<Option<SectionFile>> = async {
                     let expected = expected_toc.as_ref().map_err(|error| NarouError::Platform(error.to_string()))?;
                     if buffer.is_empty() && position < toc.subtitles.len() {
-                        let end = (position + SECTION_SNAPSHOT_READ_BATCH).min(toc.subtitles.len());
+                        let batch = lease.leased_read_batch_hint().unwrap_or(SECTION_SNAPSHOT_READ_BATCH);
+                        let end = position.saturating_add(batch.max(1)).min(toc.subtitles.len());
                         let window: Vec<ObjectKey> = toc.subtitles[position..end]
                             .iter()
                             .map(|subtitle| keys.section(&subtitle.index, &subtitle.file_subtitle))
