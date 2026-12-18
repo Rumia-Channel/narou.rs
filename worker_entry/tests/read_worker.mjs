@@ -803,6 +803,8 @@ try {
         const batches = Math.ceil(novel.sections.length / 32);
         assert.equal(reads.contentBatches, batches, 'one content lookup per snapshot window');
         assert.equal(reads.transferBatches, batches, 'one transfer lookup per snapshot window');
+        assert.equal(reads.coverBatches, 1, 'all absent cover candidates share one D1 query');
+        assert.equal(reads.settings, 3, 'setting.ini, replace.txt and converter.yaml each resolve transfers once');
         assert.equal(reads.singleContent, 0, 'individual section lookups must not return');
         assert(reads.singleTransfer < 40, 'only fixed metadata and staging can use individual transfer lookups');
         assert.equal(bodyReads.length, novel.sections.length,
@@ -817,6 +819,42 @@ try {
       },
     );
   }
+
+  await check('EPUB prefers transferred sections and ignores tombstoned covers', async () => {
+    const base = novelPrefix(NOVEL);
+    const first = NOVEL.sections[0];
+    const sectionKey = `${base}/本文/${first.index} ${first.subtitle}.yaml`;
+    const blob = 'content/reader-transferred-section.bin';
+    const marker = '転送後の本文';
+    const bytes = Buffer.from(JSON.stringify(sectionOf(NOVEL, { ...first, body: marker })));
+    const sha = createHash('sha256').update(bytes).digest('hex');
+    const jpg = `${base}/cover.jpg`;
+    const png = `${base}/cover.png`;
+    const now = "'2026-10-15T00:00:00+00:00'";
+    fixture.objects.set(`/${bucket}/${prefix}/${blob}`, bytes);
+    try {
+      await sql([
+        `INSERT INTO objects(object_key,size,updated_at,encoding,crc32,data) VALUES
+          (${quote(jpg)},1,${now},'none',${crc32(Buffer.from([0]))},X'00'),
+          (${quote(png)},${BUDGET_IMAGE.length},${now},'none',${crc32(BUDGET_IMAGE)},X'${BUDGET_IMAGE.toString('hex')}')`,
+        `INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at) VALUES
+          (${quote(jpg)},'',0,'','deleted',${now}),
+          (${quote(sectionKey)},${quote(blob)},${bytes.length},${quote(sha)},'s3',${now})`,
+      ]);
+      const response = await admin(reader.base, `/api/novels/${NOVEL.id}/download.epub`);
+      const epub = await assertEpubBody(response, [marker, NOVEL.sections[1].marker]);
+      assert(!epubText(epub).includes(first.marker), 'superseded section must stay hidden');
+      const images = [...assertEpubShape(epub)].filter(([name]) => /\.(?:png|jpe?g)$/i.test(name));
+      assert.equal(images.length, 1, 'only the visible cover should be packaged');
+      assert.deepEqual(images[0][1].subarray(0, 8), BUDGET_IMAGE.subarray(0, 8));
+    } finally {
+      fixture.objects.delete(`/${bucket}/${prefix}/${blob}`);
+      await sql([
+        `DELETE FROM transfer_object_refs WHERE object_key IN (${quote(jpg)},${quote(sectionKey)})`,
+        `DELETE FROM objects WHERE object_key IN (${quote(jpg)},${quote(png)})`,
+      ]);
+    }
+  });
 
   await check('resolved images survive a full bounded missing-image probe cache', async () => {
     const response = await admin(reader.base, `/api/novels/${IMAGE_BUDGET.id}/download.epub`);

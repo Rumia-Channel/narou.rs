@@ -40,7 +40,20 @@ function guardedDatabase(database, reads) {
     }
     if (reads) {
       if (/FROM content_objects WHERE object_key\s*=/i.test(executable)) reads.singleContent++;
-      if (/FROM transfer_object_refs WHERE object_key\s*=/i.test(executable)) reads.singleTransfer++;
+      if (/WITH cover_candidates/i.test(executable)) reads.coverBatches++;
+      if (/FROM transfer_object_refs WHERE object_key\s*=/i.test(executable)) {
+        reads.singleTransfer++;
+        return new Proxy(statement, {
+          get(target, name) {
+            if (name === 'bind') return (...values) => {
+              if (/\/(setting\.ini|replace\.txt|converter\.yaml)$/.test(values[0])) reads.settings++;
+              return target.bind(...values);
+            };
+            const value = Reflect.get(target, name, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      }
       if (/SELECT \* FROM content_objects WHERE object_key IN/i.test(executable)) reads.contentBatches++;
       if (/SELECT object_key,blob_key,.*FROM transfer_object_refs WHERE object_key IN/i.test(executable)) reads.transferBatches++;
     }
@@ -89,7 +102,7 @@ export default class ReadWorkerProbe extends worker {
     }
     reportEndpoint = env.NAROU_READ_PROBE_REPORT ?? null;
     const reads = request.headers.get('x-test-epub-reads') === '1'
-      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0 } : null;
+      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0, coverBatches: 0, settings: 0 } : null;
     if (env.DB) env.DB = guardedDatabase(env.DB, reads);
     const response = await new worker(this.ctx, env).fetch(request);
     if (!reads) return response;

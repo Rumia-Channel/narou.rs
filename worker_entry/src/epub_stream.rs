@@ -304,14 +304,25 @@ async fn collect_stored_illustrations(
     let mut names = Vec::new();
     let mut cover = None;
     if enable_illust {
-        for filename in narou_rs::converter::render::COVER_IMAGE_NAMES {
-            let key = keys.prefix().join(filename).map_err(stream_error)?;
-            if services.assets.stat(&key).await.map_err(stream_error)?.is_some() {
-                cover = Some(filename);
-                names.push(filename.to_owned());
-                break;
+        let filenames = narou_rs::converter::render::COVER_IMAGE_NAMES;
+        let [first, second, third] = filenames.map(|name| keys.prefix().join(name));
+        let candidates = [first.map_err(stream_error)?, second.map_err(stream_error)?, third.map_err(stream_error)?];
+        // A novel directory named 挿絵 can route its images to the large tier.
+        // Preserve the regular store dispatch in that case.
+        if candidates.iter().any(narou_rs::platform::split_store::is_large_asset_key) {
+            for (filename, key) in filenames.into_iter().zip(&candidates) {
+                if services.assets.stat(key).await.map_err(stream_error)?.is_some() {
+                    cover = Some(filename);
+                    break;
+                }
             }
+        } else if let Some(key) = crate::d1_object_store::D1ObjectStore::first_cover_key(&services.db, &candidates)
+            .await.map_err(stream_error)?
+        {
+            cover = filenames.into_iter().zip(&candidates)
+                .find_map(|(name, candidate)| (candidate.as_ref() == key.as_str()).then_some(name));
         }
+        if let Some(filename) = cover { names.push(filename.to_owned()); }
     }
     if !is_virtual {
         let mut request = narou_rs::platform::ObjectListRequest::new(illust_prefix.clone(), 100.try_into().unwrap());

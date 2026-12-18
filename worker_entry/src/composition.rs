@@ -250,7 +250,11 @@ async fn build_object_stores(
     }
     let split = Arc::new(split);
     let lease_store = Arc::new(D1ObjectStore::new(db.primary_view()));
-    let refs=Arc::new(crate::content_store::TransferReferenceStore::new(db.primary_view(),split.clone(),split,lease_store.clone(),stage_store.clone().map(|store|store as Arc<dyn AssetStore>)));
+    let refs = crate::content_store::TransferReferenceStore::new(
+        db.primary_view(), split.clone(), split, lease_store.clone(),
+        stage_store.clone().map(|store| store as Arc<dyn AssetStore>),
+    );
+    let refs = Arc::new(if reader { refs.with_reader_d1_metadata() } else { refs });
     let (objects, assets): (Arc<dyn ObjectStore>, Arc<dyn AssetStore>) = if reader {
         // 配信は source を書き換えない。private staging (S3) だけを書ける。
         let staging = stage_store
