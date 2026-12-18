@@ -21,8 +21,16 @@ impl ContentStore {
     }
 
     pub(super) async fn verified_content_stream(&self, row: Reference) -> Result<AssetStream> {
-        let raw = self.remote_assets.read_stream(&ObjectKey::try_new(row.blob_key)?).await?
-            .ok_or_else(|| error("referenced asset is missing"))?;
+        let raw = self.open_content_blob(&row).await?;
+        Self::verify_content_blob(row, raw)
+    }
+
+    pub(super) async fn open_content_blob(&self, row: &Reference) -> Result<AssetStream> {
+        self.remote_assets.read_stream(&ObjectKey::try_new(row.blob_key.clone())?).await?
+            .ok_or_else(|| error("referenced asset is missing"))
+    }
+
+    pub(super) fn verify_content_blob(row: Reference, raw: AssetStream) -> Result<AssetStream> {
         let decoded = decode_stream(raw, ObjectEncoding::parse(&row.encoding)?, row.size, row.crc32);
         Ok(Box::pin(futures::stream::try_unfold(
             (decoded, Sha256::new(), row.sha256), |(mut stream, mut hash, expected)| async move {

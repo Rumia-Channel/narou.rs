@@ -299,6 +299,10 @@ impl AssetStore for TransferReferenceStore{
     fn move_or_copy<'a>(&'a self,source:&'a ObjectKey,target:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{if source==target{return Ok(());}self.copy(source,target).await?;AssetStore::delete(self,source).await})}
 }
 
+#[path = "reader_sections.rs"]
+mod reader_sections;
+pub(crate) use reader_sections::ReaderSections;
+
 #[path = "content_asset_stream.rs"]
 mod asset_stream;
 const CAP: usize = 16 * 1024 * 1024;

@@ -31,12 +31,18 @@ function record(sql) {
   return entry;
 }
 
-function guardedDatabase(database) {
+function guardedDatabase(database, reads) {
   const wrapStatement = (statement, sql) => {
     const executable = sql.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|\/\*[\s\S]*?\*\//g, '');
     if (WRITE_STATEMENT.test(executable)) {
       record(sql);
       throw new Error(`read worker probe: D1 write rejected: ${sql}`);
+    }
+    if (reads) {
+      if (/FROM content_objects WHERE object_key\s*=/i.test(executable)) reads.singleContent++;
+      if (/FROM transfer_object_refs WHERE object_key\s*=/i.test(executable)) reads.singleTransfer++;
+      if (/SELECT \* FROM content_objects WHERE object_key IN/i.test(executable)) reads.contentBatches++;
+      if (/SELECT object_key,blob_key,.*FROM transfer_object_refs WHERE object_key IN/i.test(executable)) reads.transferBatches++;
     }
     return statement;
   };
@@ -82,7 +88,13 @@ export default class ReadWorkerProbe extends worker {
       delete env.S3_BUCKET;
     }
     reportEndpoint = env.NAROU_READ_PROBE_REPORT ?? null;
-    if (env.DB) env.DB = guardedDatabase(env.DB);
-    return new worker(this.ctx, env).fetch(request);
+    const reads = request.headers.get('x-test-epub-reads') === '1'
+      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0 } : null;
+    if (env.DB) env.DB = guardedDatabase(env.DB, reads);
+    const response = await new worker(this.ctx, env).fetch(request);
+    if (!reads) return response;
+    const measured = new Response(response.body, response);
+    measured.headers.set('x-test-epub-reads', JSON.stringify(reads));
+    return measured;
   }
 }

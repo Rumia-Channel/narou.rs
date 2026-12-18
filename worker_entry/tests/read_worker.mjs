@@ -756,8 +756,29 @@ try {
         try {
         const startIndex = fixture.requests.length;
         const start = performance.now();
-        const response = await admin(reader.base, `/api/novels/${novel.id}/download.epub`);
+        // Hold one of the first small GETs. The remaining opens in the same
+        // window can overlap, but no later window may run ahead of it.
+        if (!novel.withIllustration) fixture.holdNextSourceRead();
+        const pending = admin(reader.base, `/api/novels/${novel.id}/download.epub`, {
+          headers: { 'x-test-epub-reads': '1' },
+        });
+        let overlapped = 0;
+        if (!novel.withIllustration) {
+          try {
+            const deadline = Date.now() + 15000;
+            while (Date.now() < deadline) {
+              overlapped = fixture.requests.slice(startIndex).filter(request =>
+                request.method === 'GET' && request.logicalKey.startsWith('content/')).length;
+              if (fixture.heldCount() && overlapped >= 4) break;
+              await new Promise(resolve => setTimeout(resolve, 25));
+            }
+          } finally {
+            fixture.releaseHolds();
+          }
+        }
+        const response = await pending;
         const headersMs = performance.now() - start;
+        const reads = JSON.parse(response.headers.get('x-test-epub-reads'));
         const bytes = await assertEpubBody(response, [PLAIN.sections[0].marker]);
         assert.equal(
           (epubText(bytes).match(/挿絵なし検証本文/g) ?? []).length,
@@ -774,10 +795,16 @@ try {
         console.log('    EPUB I/O ' + JSON.stringify({
           images: novel.withIllustration ? 'repeated-missing' : 'none',
           sections: novel.sections.length, bodyReads: bodyReads.length,
-          renewals,
+          renewals, reads, overlapped,
           imageProbes: imageProbes.length, totalRequests: requests.length,
           headersMs: Math.round(headersMs), totalMs: Math.round(performance.now() - start),
         }));
+        if (!novel.withIllustration) assert.equal(overlapped, 4, 'only one four-GET window may open');
+        const batches = Math.ceil(novel.sections.length / 32);
+        assert.equal(reads.contentBatches, batches, 'one content lookup per snapshot window');
+        assert.equal(reads.transferBatches, batches, 'one transfer lookup per snapshot window');
+        assert.equal(reads.singleContent, 0, 'individual section lookups must not return');
+        assert(reads.singleTransfer < 40, 'only fixed metadata and staging can use individual transfer lookups');
         assert.equal(bodyReads.length, novel.sections.length,
           'snapshot validation must not download the same immutable bodies again');
         assert.equal(imageProbes.length, novel.withIllustration ? 1 : 0,

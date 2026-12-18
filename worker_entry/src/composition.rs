@@ -234,10 +234,12 @@ async fn build_object_stores(
         None => (d1.clone(), d1.clone()),
     };
     let stage_store = s3.clone();
+    let mut reader_content = None;
     let primary: (Arc<dyn ObjectStore>, Arc<dyn AssetStore>) = match (content_backend, s3) {
         (crate::content_store::ContentBackend::D1, _) => (d1.clone(), d1),
         (_, Some(store)) => {
             let content = Arc::new(crate::content_store::ContentStore::new(db.clone(), store.clone(), store));
+            if reader { reader_content = Some(content.clone()); }
             (content.clone(), content)
         }
         _ => return Err(worker::Error::RustError("content S3 storage is unavailable".into())),
@@ -260,7 +262,11 @@ async fn build_object_stores(
             controls: crate::reader_control::remote_access(env).await?,
             checks: lease_store,
         };
-        let guarded = ReaderStores::new(refs.clone(), refs, staging, Some(fence));
+        let batch = reader_content.map(|content| {
+            Arc::new(crate::content_store::ReaderSections { refs: refs.clone(), content })
+                as Arc<dyn reader_storage::ReaderBatch>
+        });
+        let guarded = ReaderStores::new(refs.clone(), refs, staging, Some(fence), batch);
         (guarded.objects(), guarded.assets())
     } else {
         (refs.clone(), refs)
