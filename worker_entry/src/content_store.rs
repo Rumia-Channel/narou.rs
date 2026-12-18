@@ -36,10 +36,18 @@ pub(crate) mod sql;
 pub struct TransferReferenceStore{
     db:DbHandle,ordinary_objects:Arc<dyn ObjectStore>,ordinary_assets:Arc<dyn AssetStore>,
     d1:Arc<D1ObjectStore>,remote:Option<Arc<dyn AssetStore>>,
+    reader_d1_metadata: bool,
 }
 impl TransferReferenceStore{
     pub fn new(db:DbHandle,ordinary_objects:Arc<dyn ObjectStore>,ordinary_assets:Arc<dyn AssetStore>,d1:Arc<D1ObjectStore>,remote:Option<Arc<dyn AssetStore>>)->Self{
-        Self{db:db.primary_view(),ordinary_objects,ordinary_assets,d1,remote}
+        Self{db:db.primary_view(),ordinary_objects,ordinary_assets,d1,remote,reader_d1_metadata:false}
+    }
+
+    /// Only the delivery composition guarantees that ordinary novel metadata
+    /// lives in this same primary D1. Migration stores keep their own routing.
+    pub(crate) fn with_reader_d1_metadata(mut self) -> Self {
+        self.reader_d1_metadata = true;
+        self
     }
     fn storage(&self,backend:&str)->Result<&dyn AssetStore>{match backend{
         "d1"=>Ok(self.d1.as_ref()),
@@ -285,7 +293,22 @@ impl ObjectStore for TransferReferenceStore{
 impl AssetStore for TransferReferenceStore{
     fn stat<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<ObjectMetadata>>>{ObjectStore::stat(self,key)}
     fn read_stream<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<AssetStream>>>{self.read_stream_range(key,0..u64::MAX)}
-    fn read_stream_range<'a>(&'a self,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{if let Some(row)=self.d1.transfer_reference(key).await?{self.reference_stream(row,range).await}else{self.ordinary_assets.read_stream_range(key,range).await}})}
+    fn read_stream_range<'a>(&'a self, key: &'a ObjectKey, range: std::ops::Range<u64>)
+        -> PlatformFuture<'a, Result<Option<AssetStream>>> {
+        Box::pin(async move {
+            if let Some(row) = self.d1.transfer_reference(key).await? {
+                return self.reference_stream(row, range).await;
+            }
+            if self.reader_d1_metadata && key.as_ref().starts_with("novels/")
+                && !is_content_key(key) && !narou_rs::platform::split_store::is_large_asset_key(key)
+            {
+                // The logical lookup above already ruled out transfers and
+                // tombstones. Keep D1's chunk, generation and CRC checks.
+                return self.d1.read_asset_stream_range(key, range).await;
+            }
+            self.ordinary_assets.read_stream_range(key, range).await
+        })
+    }
     fn read_range<'a>(&'a self,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<Vec<u8>>>>{Box::pin(async move{let length=narou_rs::platform::staging::validate_range(&range)?;let Some(mut stream)=self.read_stream_range(key,range).await?else{return Ok(None);};let mut bytes=Vec::with_capacity(length);while let Some(chunk)=stream.next().await{bytes.extend_from_slice(&chunk?);}if bytes.len()!=length{return Err(error("short reference range"));}Ok(Some(bytes))})}
     fn write_stream<'a>(&'a self,key:&'a ObjectKey,stream:AssetStream)->PlatformFuture<'a,Result<()>>{Box::pin(async move{if let Some(fence)=self.writer_for_key(key).await?{self.write_stream_guarded(&fence,key,stream).await}else{self.ordinary_assets.write_stream(key,stream).await}})}
     fn write_stream_guarded<'a>(&'a self,fence:&'a narou_rs::platform::WriteFence,key:&'a ObjectKey,stream:AssetStream)->PlatformFuture<'a,Result<()>>{Box::pin(async move{
@@ -298,6 +321,10 @@ impl AssetStore for TransferReferenceStore{
     fn copy<'a>(&'a self,source:&'a ObjectKey,target:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{let stream=self.read_stream(source).await?.ok_or_else(||error("copy source missing"))?;self.write_stream(target,stream).await})}
     fn move_or_copy<'a>(&'a self,source:&'a ObjectKey,target:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{Box::pin(async move{if source==target{return Ok(());}self.copy(source,target).await?;AssetStore::delete(self,source).await})}
 }
+
+#[path = "reader_sections.rs"]
+mod reader_sections;
+pub(crate) use reader_sections::ReaderSections;
 
 #[path = "content_asset_stream.rs"]
 mod asset_stream;

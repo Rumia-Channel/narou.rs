@@ -309,6 +309,20 @@ impl D1ObjectStore {
             match stream.next().await{Some(chunk)=>{let bytes=chunk?;let next=seen.checked_add(bytes.len() as u64).filter(|value|*value<=size).ok_or_else(||worker_error("reference range overflow"))?;if full{hash.update(&bytes);}Ok(Some((bytes,(stream,hash,next,sha))))},None=>{if seen!=size||(full&&hex::encode(hash.finalize())!=sha){return Err(worker_error("D1 reference size/SHA mismatch"));}Ok(None)}}
         }))))
     }
+    /// The three root cover names are ordinary D1 objects unless a transfer
+    /// overrides them. Probe only keys, in renderer priority order, never BLOBs.
+    pub(crate) async fn first_cover_key(db: &DbHandle, keys: &[ObjectKey; 3]) -> Result<Option<String>> {
+        let query = "WITH cover_candidates(key, priority) AS (VALUES (?, 0), (?, 1), (?, 2))
+            SELECT c.key AS object_key FROM cover_candidates c
+            LEFT JOIN transfer_object_refs t ON t.object_key = c.key
+            LEFT JOIN objects o ON o.object_key = c.key
+            WHERE t.backend <> 'deleted' OR (t.object_key IS NULL AND o.object_key IS NOT NULL)
+            ORDER BY c.priority LIMIT 1";
+        let bindings = keys.each_ref().map(|key| JsValue::from_str(key.as_ref()));
+        db.primary_view().prepare(query).bind(&bindings).map_err(worker_error)?
+            .first(Some("object_key")).await.map_err(worker_error)
+    }
+
     async fn stat_row(&self, key: &ObjectKey) -> Result<Option<ObjectMetadata>> {
         if let Some(row)=self.transfer_reference(key).await?{if row.backend=="deleted"{return Ok(None);}return Ok(Some(metadata_from(key,row.size as i64,&row.updated_at,content_type_for_key(key).map(str::to_owned))));}
         let statement = self.prepare(

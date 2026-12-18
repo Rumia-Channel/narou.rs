@@ -24,7 +24,7 @@ use narou_rs::error::{NarouError, Result};
 use narou_rs::platform::{
     AssetStore, AssetStream, GateLease, NovelAccessFence, ObjectKey, ObjectListPage,
     ObjectListRequest, ObjectMetadata, ObjectPrefix, ObjectStore, ObjectUpdateResult,
-    PlatformFuture, SmallObjectMutator, StagedAsset,
+    PlatformFuture, PlatformService, SmallObjectMutator, StagedAsset,
     ObjectFingerprint, ObjectFingerprintMismatch,
     staging::is_staging_key,
 };
@@ -78,6 +78,36 @@ pub(crate) struct ReaderLeaseAuthority {
     pub(crate) checks: Arc<dyn ReaderLeaseCheck>,
 }
 
+/// Resolve and read a prefix without acquiring or renewing a lease locally.
+/// Only the enclosing reader may check admission, using its delegated authority.
+pub(crate) trait ReaderBatch: PlatformService {
+    fn read_many<'a>(
+        &'a self,
+        keys: &'a [ObjectKey],
+        max_bytes: u64,
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>>;
+}
+
+/// At most four small GETs may wait for headers. A large or unknown object
+/// runs alone. Do not open the next object past the caller's decoded budget.
+pub(crate) fn section_window(
+    sizes: impl Iterator<Item = Option<(u64, u64)>>,
+    mut remaining: u64,
+) -> usize {
+    const SMALL: u64 = narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64;
+    let mut count = 0;
+    for size in sizes.take(4) {
+        let Some((stored, decoded)) = size else { break };
+        if stored > SMALL || decoded > SMALL || decoded > remaining { break; }
+        remaining -= decoded;
+        count += 1;
+        if remaining == 0 { break; }
+    }
+    // A nonempty request must make progress even for a single oversized
+    // section. Its stream is still subject to the ordinary small-object cap.
+    count.max(1)
+}
+
 /// Read-only view of the shared source objects, with private staging allowed.
 /// Leased opens check primary before and after reading. Only admission and
 /// periodic renewal need the delegated write-capable control path.
@@ -85,6 +115,7 @@ struct ReaderObjectStore {
     inner: Arc<dyn ObjectStore>,
     assets: Arc<dyn AssetStore>,
     fence: Option<ReaderLeaseAuthority>,
+    batch: Option<Arc<dyn ReaderBatch>>,
     staging: Option<Arc<dyn ObjectStore>>,
 }
 
@@ -112,6 +143,7 @@ impl ReaderStores {
         assets: Arc<dyn AssetStore>,
         staging: Option<StagingTarget>,
         fence: Option<ReaderLeaseAuthority>,
+        batch: Option<Arc<dyn ReaderBatch>>,
     ) -> Self {
         let staging_objects = staging.as_ref().map(|target| target.objects.clone());
         let staging_assets = staging.map(|target| target.assets);
@@ -120,6 +152,7 @@ impl ReaderStores {
                 inner: objects,
                 assets: assets.clone(),
                 fence,
+                batch,
                 staging: staging_objects,
             }),
             assets: Arc::new(ReaderAssetStore {
@@ -171,8 +204,8 @@ impl ObjectStore for ReaderObjectStore {
 
     /// バッチまとめ読み: lease 検証は委譲された admission 権威でバッチ前後の
     /// 2 回にまとめる (`inner` 側の batched impl は共有 D1 への lease 更新を
-    /// 伴い得るため、この isolate からは呼べない)。各キーの読み出しは
-    /// 従来どおり `assets` 側へそのまま委譲する。
+    /// 伴い得るため、この isolate からは呼べない)。S3 本文のある構成では
+    /// リースを書かない参照解決を使い、D1 単独構成では逐次読みを保つ。
     fn read_small_leased_many<'a>(
         &'a self,
         prefix: &'a ObjectPrefix,
@@ -188,6 +221,11 @@ impl ObjectStore for ReaderObjectStore {
             }
             let fence = self.fence.as_ref().ok_or_else(|| unsupported_fence(prefix))?;
             fence.checks.check_open(fence.controls.as_ref(), prefix, lease).await?;
+            if let Some(batch) = &self.batch {
+                let out = batch.read_many(keys, max_bytes).await?;
+                fence.checks.check_open(fence.controls.as_ref(), prefix, lease).await?;
+                return Ok(out);
+            }
             let mut out = Vec::with_capacity(keys.len());
             let mut total = 0u64;
             for key in keys {
