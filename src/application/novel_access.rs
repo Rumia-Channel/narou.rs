@@ -659,6 +659,20 @@ impl ObjectFingerprintReader for NovelReadLease {
     fn read_small<'a>(&'a mut self, key: &'a ObjectKey) -> PlatformFuture<'a, Result<Option<Vec<u8>>>> {
         Box::pin(NovelReadLease::read_small(self, key))
     }
+
+    fn read_fingerprint_prefix<'a>(
+        &'a mut self, run: &'a [ObjectFingerprint],
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let Some(first) = run.first() else { return Ok(Vec::new()) };
+            let Some(limit) = self.leased_read_batch_hint() else {
+                return Ok(vec![self.read_small(&first.key).await?]);
+            };
+            let keys: Vec<_> = run.iter().take(limit.max(1)).map(|f| f.key.clone()).collect();
+            // No need to retain a second section snapshot to verify it.
+            self.read_small_many(&keys, crate::platform::staging::ASSET_CHUNK_BYTES as u64).await
+        })
+    }
 }
 
 /// `NovelReadLease::into_open` が返す、lease を所有する stream。
