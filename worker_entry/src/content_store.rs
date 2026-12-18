@@ -57,6 +57,9 @@ impl TransferReferenceStore{
         {
             // The logical lookup above already ruled out transfers and
             // tombstones. Keep D1's chunk, generation and CRC checks.
+            if range.start == 0 && range.end == u64::MAX {
+                return self.d1.read_whole_small(key).await;
+            }
             return self.d1.read_asset_stream_range(key, range).await;
         }
         self.ordinary_assets.read_stream_range(key, range).await
@@ -850,24 +853,36 @@ impl ObjectStore for ContentStore {
                 // read has already checked each blob's decoded SHA-256.
                 let rows = self.statement(&query, &values)?.all().await.map_err(error)?
                     .results::<FingerprintRow>().map_err(error)?;
-                for fingerprint in batch {
-                    if let Ok(index) = rows.binary_search_by(|row| {
-                        row.object_key.as_str().cmp(fingerprint.key.as_ref())
-                    }) {
+                let lookup = |f: &ObjectFingerprint| rows.binary_search_by(|row| {
+                    row.object_key.as_str().cmp(f.key.as_ref())
+                });
+                let mut pending = batch;
+                while let Some(fingerprint) = pending.first() {
+                    if let Ok(index) = lookup(fingerprint) {
                         let mut expected = [0u8; 64];
                         hex::encode_to_slice(fingerprint.sha256.as_slice(), &mut expected).map_err(error)?;
                         if rows[index].sha256.as_bytes() != expected {
                             return Ok(Some(ObjectFingerprintMismatch::Changed(&fingerprint.key)));
                         }
+                        pending = &pending[1..];
                     } else {
-                        // Missing refs can still be legacy D1 content during
-                        // migration. Keep the existing backend/fallback rules.
-                        let Some(bytes) = reader.read_small(&fingerprint.key).await? else {
-                            return Ok(Some(ObjectFingerprintMismatch::Missing(&fingerprint.key)));
-                        };
-                        if <[u8; 32]>::from(Sha256::digest(&bytes)) != fingerprint.sha256 {
-                            return Ok(Some(ObjectFingerprintMismatch::Changed(&fingerprint.key)));
+                        // Re-read mutable D1 bytes through the original lease.
+                        // Never include a following immutable S3 row in this run.
+                        let n = pending.iter().take_while(|f| lookup(f).is_err()).count();
+                        let values = reader.read_fingerprint_prefix(&pending[..n]).await?;
+                        if values.is_empty() || values.len() > n {
+                            return Err(error("invalid fingerprint read prefix"));
                         }
+                        let len = values.len();
+                        for (item, bytes) in pending.iter().zip(values) {
+                            let Some(bytes) = bytes else {
+                                return Ok(Some(ObjectFingerprintMismatch::Missing(&item.key)));
+                            };
+                            if <[u8; 32]>::from(Sha256::digest(&bytes)) != item.sha256 {
+                                return Ok(Some(ObjectFingerprintMismatch::Changed(&item.key)));
+                            }
+                        }
+                        pending = &pending[len..];
                     }
                 }
                 position += count;
