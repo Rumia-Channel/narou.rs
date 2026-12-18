@@ -24,7 +24,7 @@ use narou_rs::error::{NarouError, Result};
 use narou_rs::platform::{
     AssetStore, AssetStream, GateLease, NovelAccessFence, ObjectKey, ObjectListPage,
     ObjectListRequest, ObjectMetadata, ObjectPrefix, ObjectStore, ObjectUpdateResult,
-    PlatformFuture, SmallObjectMutator, StagedAsset,
+    PlatformFuture, PlatformService, SmallObjectMutator, StagedAsset,
     ObjectFingerprint, ObjectFingerprintMismatch,
     staging::is_staging_key,
 };
@@ -80,7 +80,7 @@ pub(crate) struct ReaderLeaseAuthority {
 
 /// Resolve and read a prefix without acquiring or renewing a lease locally.
 /// Only the enclosing reader may check admission, using its delegated authority.
-pub(crate) trait ReaderBatch: Send + Sync {
+pub(crate) trait ReaderBatch: PlatformService {
     fn read_many<'a>(
         &'a self,
         keys: &'a [ObjectKey],
