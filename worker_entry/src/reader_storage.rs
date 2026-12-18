@@ -88,15 +88,15 @@ pub(crate) trait ReaderBatch: PlatformService {
     ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>>;
 }
 
-/// At most four small GETs may wait for headers. A large or unknown object
-/// runs alone. Do not open the next object past the caller's decoded budget.
+/// Find a contiguous run eligible for rolling prefetch. The stream itself
+/// caps concurrent GETs. A large or unknown object always runs alone.
 pub(crate) fn section_window(
     sizes: impl Iterator<Item = Option<(u64, u64)>>,
     mut remaining: u64,
 ) -> usize {
     const SMALL: u64 = narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64;
     let mut count = 0;
-    for size in sizes.take(4) {
+    for size in sizes {
         let Some((stored, decoded)) = size else { break };
         if stored > SMALL || decoded > SMALL || decoded > remaining { break; }
         remaining -= decoded;
@@ -177,6 +177,11 @@ impl ObjectStore for ReaderObjectStore {
     /// delivery isolate.
     fn access_fence(&self) -> Option<&dyn NovelAccessFence> {
         self.fence.as_ref().map(|fence| fence.controls.as_ref())
+    }
+
+    fn leased_read_batch_hint(&self) -> Option<usize> {
+        // One D1 IN clause. The byte limit and GET concurrency are independent.
+        self.batch.as_ref().map(|_| 100)
     }
 
     /// The delivery Worker can validate its existing lease with a primary
@@ -333,19 +338,30 @@ impl ObjectStore for ReaderObjectStore {
     }
 }
 
+impl ReaderAssetStore {
+    fn source(&self, key: &ObjectKey) -> &dyn AssetStore {
+        // Private stages are written directly to this store. They never have
+        // logical transfer bindings. Preserve the original fallback without it.
+        if is_staging_key(key) && let Some(store) = &self.staging {
+            return store.as_ref();
+        }
+        self.inner.as_ref()
+    }
+}
+
 impl AssetStore for ReaderAssetStore {
     fn stat<'a>(
         &'a self,
         key: &'a ObjectKey,
     ) -> PlatformFuture<'a, Result<Option<ObjectMetadata>>> {
-        self.inner.stat(key)
+        self.source(key).stat(key)
     }
 
     fn read_stream<'a>(
         &'a self,
         key: &'a ObjectKey,
     ) -> PlatformFuture<'a, Result<Option<AssetStream>>> {
-        self.inner.read_stream(key)
+        self.source(key).read_stream(key)
     }
 
     fn read_range<'a>(
@@ -353,11 +369,11 @@ impl AssetStore for ReaderAssetStore {
         key: &'a ObjectKey,
         range: std::ops::Range<u64>,
     ) -> PlatformFuture<'a, Result<Option<Vec<u8>>>> {
-        self.inner.read_range(key, range)
+        self.source(key).read_range(key, range)
     }
 
     fn read_stream_range<'a>(&'a self, key: &'a ObjectKey, range: std::ops::Range<u64>) -> PlatformFuture<'a, Result<Option<AssetStream>>> {
-        self.inner.read_stream_range(key, range)
+        self.source(key).read_stream_range(key, range)
     }
 
     fn stage_stream<'a>(
@@ -404,7 +420,7 @@ impl AssetStore for ReaderAssetStore {
                 return Err(source_write_denied(destination));
             }
             let staging = self.staging.as_ref().ok_or_else(staging_unavailable)?;
-            let stream = self.inner.read_stream(source).await?
+            let stream = self.source(source).read_stream(source).await?
                 .ok_or_else(|| NarouError::Platform(format!("reader copy source is missing: {source}")))?;
             staging.write_stream(destination, stream).await
         })

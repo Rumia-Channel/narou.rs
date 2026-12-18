@@ -21,7 +21,7 @@ import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
-import { deflateSync } from 'node:zlib';
+import { brotliCompressSync, constants, deflateSync } from 'node:zlib';
 import {
   assertEpubShape,
   createS3Fixture,
@@ -175,6 +175,46 @@ const IMAGE_BUDGET = {
   }],
 };
 
+// Synthetic long download: 210 Brotli sections and three distinct pooled
+// PNGs. Keep this fixture independent of any real novel or production data.
+function seededNumbers(seed) {
+  return () => {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return seed >>> 0;
+  };
+}
+const latencyImages = [1, 2, 3].map(seed => {
+  const next = seededNumbers(seed);
+  const header = Buffer.from(imageHeader);
+  header.writeUInt32BE(400, 0);
+  header.writeUInt32BE(500, 4);
+  header[9] = 2;
+  const pixels = Buffer.alloc(500 * 1201);
+  for (let i = 0; i < pixels.length; i++) if (i % 1201) pixels[i] = next() & 255;
+  const png = Buffer.concat([
+    BUDGET_IMAGE.subarray(0, 8), pngChunk('IHDR', header),
+    pngChunk('IDAT', deflateSync(pixels)), pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  return { png, hash: createHash('sha256').update(png).digest('hex') };
+});
+const LONG = {
+  ...PLAIN, id: 7, fileTitle: 'ReadLong', title: 'Long download',
+  ncode: 'n6666aa', tocUrl: 'https://example.test/n6666aa/',
+  sections: Array.from({ length: 210 }, (_, i) => {
+    const next = seededNumbers(i + 123);
+    const marker = '長編の本文を検証します。';
+    const paragraphs = Array.from({ length: 50 }, () => {
+      const line = Array.from({ length: 46 }, () => String.fromCharCode(0x4e00 + next() % 1500)).join('');
+      return line + '。窓の外に風が吹き、遠くの街の明かりが水面に映っている。'.repeat(2);
+    });
+    const image = i % 70 === 0 ? `<img src="挿絵/${latencyImages[i / 70].hash}.png">` : '';
+    return { index: String(i + 1), subtitle: `長編検証話${i + 1}`, marker,
+      body: marker + paragraphs.join('</p><p>') + image };
+  }),
+};
+
 const novelPrefix = (novel) => `novels/${novel.sitename}/${novel.fileTitle}`;
 const subtitleOf = (novel, section) => ({
   index: section.index,
@@ -300,7 +340,7 @@ try {
     { fatal: true },
   );
 
-  const seeded = [NOVEL, MEMBER, VIRTUAL, PLAIN, MISSING_IMAGE, IMAGE_BUDGET];
+  const seeded = [NOVEL, MEMBER, VIRTUAL, PLAIN, MISSING_IMAGE, IMAGE_BUDGET, LONG];
   const allObjects = new Map();
   for (const novel of seeded) {
     for (const [key, value] of novelObjects(novel)) allObjects.set(key, value);
@@ -310,6 +350,11 @@ try {
     BUDGET_IMAGE,
   );
 
+  for (const { png, hash } of latencyImages) {
+    fixture.objects.set(`/${bucket}/${prefix}/illustrations/${Buffer.from(hash, 'hex').toString('base64url')}.png`, png);
+  }
+  let decodedBytes = 0;
+  let storedBytes = 0;
   // --- 2. 投入 (legacy D1 と S3 参照の両方) -------------------------------
   await check(
     'seed novels, TOC, sections and a virtual novel',
@@ -326,12 +371,14 @@ try {
         novelInsert(PLAIN),
         novelInsert(MISSING_IMAGE),
         novelInsert(IMAGE_BUDGET),
-        'UPDATE novel_id_sequence SET next_id=7;',
+        novelInsert(LONG),
+        'UPDATE novel_id_sequence SET next_id=8;',
       ];
       let blobIndex = 0;
       for (const [key, value] of allObjects) {
         const bytes = Buffer.from(typeof value === 'string' ? value : JSON.stringify(value));
-        statements.push(
+        const longBody = key.startsWith(`${novelPrefix(LONG)}/本文/`);
+        if (!longBody) statements.push(
           `INSERT INTO objects(object_key,size,updated_at,encoding,crc32,data) VALUES (${quote(key)},` +
             `${bytes.length},'2026-10-15T00:00:00+00:00','none',${crc32(bytes)},X'${bytes.toString('hex')}');`,
         );
@@ -339,13 +386,16 @@ try {
         if (key.includes('/本文/')) {
           blobIndex += 1;
           const blobKey = `content/seed-${blobIndex}.bin`;
+          const stored = longBody
+            ? brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 3 } }) : bytes;
+          if (longBody) { decodedBytes += bytes.length; storedBytes += stored.length; }
           const digest = createHash('sha256').update(bytes).digest('hex');
           statements.push(
             `INSERT INTO content_objects(object_key,blob_key,size,stored_size,encoding,crc32,sha256,updated_at,content_type,verified) ` +
-              `VALUES (${quote(key)},${quote(blobKey)},${bytes.length},${bytes.length},'none',${crc32(bytes)},` +
+              `VALUES (${quote(key)},${quote(blobKey)},${bytes.length},${stored.length},'${longBody ? 'brotli' : 'none'}',${crc32(bytes)},` +
               `${quote(digest)},'2026-10-15T00:00:00+00:00','application/yaml',1);`,
           );
-          fixture.objects.set(`/${bucket}/${prefix}/${blobKey}`, bytes);
+          fixture.objects.set(`/${bucket}/${prefix}/${blobKey}`, stored);
         }
       }
       // 移行済み相当へ切り替える (本文は S3 参照が優先される)。
@@ -756,20 +806,23 @@ try {
         try {
         const startIndex = fixture.requests.length;
         const start = performance.now();
-        // Hold one of the first small GETs. The remaining opens in the same
-        // window can overlap, but no later window may run ahead of it.
-        if (!novel.withIllustration) fixture.holdNextSourceRead();
+        // With #1 blocked at most four GETs can open. With #4 blocked,
+        // #1-3 can drain, so #5-7 must open before #4 returns.
+        const blocked = novel.withIllustration ? 4 : 1;
+        const held = novel.sections[blocked - 1];
+        const heldKey = `${novelPrefix(novel)}/本文/${held.index} ${held.subtitle}.yaml`;
+        fixture.holdNextSourceRead(await scalar(`SELECT blob_key FROM content_objects WHERE object_key=${quote(heldKey)}`));
         const pending = admin(reader.base, `/api/novels/${novel.id}/download.epub`, {
           headers: { 'x-test-epub-reads': '1' },
         });
         let overlapped = 0;
-        if (!novel.withIllustration) {
+        {
           try {
             const deadline = Date.now() + 15000;
             while (Date.now() < deadline) {
               overlapped = fixture.requests.slice(startIndex).filter(request =>
                 request.method === 'GET' && request.logicalKey.startsWith('content/')).length;
-              if (fixture.heldCount() && overlapped >= 4) break;
+              if (fixture.heldCount() && overlapped >= blocked + 3) break;
               await new Promise(resolve => setTimeout(resolve, 25));
             }
           } finally {
@@ -799,14 +852,15 @@ try {
           imageProbes: imageProbes.length, totalRequests: requests.length,
           headersMs: Math.round(headersMs), totalMs: Math.round(performance.now() - start),
         }));
-        if (!novel.withIllustration) assert.equal(overlapped, 4, 'only one four-GET window may open');
-        const batches = Math.ceil(novel.sections.length / 32);
+        assert.equal(overlapped, blocked + 3, 'refill each free slot while staying four-wide');
+        const batches = Math.ceil(novel.sections.length / 100);
         assert.equal(reads.contentBatches, batches, 'one content lookup per snapshot window');
-        assert.equal(reads.transferBatches, batches, 'one transfer lookup per snapshot window');
+        assert.equal(reads.transferBatches, batches + 1, 'one transfer lookup per window plus settings');
         assert.equal(reads.coverBatches, 1, 'all absent cover candidates share one D1 query');
-        assert.equal(reads.settings, 3, 'setting.ini, replace.txt and converter.yaml each resolve transfers once');
+        assert.equal(reads.settings, 1, 'the three settings share a transfer lookup');
+        assert.equal(reads.staging, 0, 'private stages must not probe logical transfer references');
         assert.equal(reads.singleContent, 0, 'individual section lookups must not return');
-        assert(reads.singleTransfer < 40, 'only fixed metadata and staging can use individual transfer lookups');
+        assert(reads.singleTransfer < 40, 'only fixed metadata can use individual transfer lookups');
         assert.equal(bodyReads.length, novel.sections.length,
           'snapshot validation must not download the same immutable bodies again');
         assert.equal(imageProbes.length, novel.withIllustration ? 1 : 0,
@@ -819,6 +873,38 @@ try {
       },
     );
   }
+
+  await check('long EPUB completes under simulated D1 and object-store latency', async () => {
+    const startIndex = fixture.requests.length;
+    fixture.simulateLatency(true);
+    const start = performance.now();
+    try {
+      const response = await admin(reader.base, `/api/read/v1/novels/${LONG.id}/epub`, {
+        headers: { 'x-test-epub-reads': 'delayed' },
+        signal: AbortSignal.timeout(30_000),
+      });
+      const headersMs = Math.round(performance.now() - start);
+      await expectStatus(response, 200, 'long EPUB');
+      const epub = Buffer.from(await response.arrayBuffer());
+      const totalMs = Math.round(performance.now() - start);
+      const reads = JSON.parse(response.headers.get('x-test-epub-reads'));
+      const bodies = fixture.requests.slice(startIndex).filter(r =>
+        r.method === 'GET' && r.logicalKey.startsWith('content/'));
+      const images = [...assertEpubShape(epub)].filter(([path]) => /\.(png|jpe?g)$/i.test(path));
+      console.log('    Long EPUB ' + JSON.stringify({
+        headersMs, totalMs, storedBytes, decodedBytes, reads, sections: bodies.length,
+        images: images.length, bytes: epub.length,
+      }));
+      assert.equal((epubText(epub).match(/長編の本文を検証します。/g) ?? []).length, LONG.sections.length);
+      assert.equal(images.length, latencyImages.length);
+      assert.equal(bodies.length, LONG.sections.length);
+      assert.equal(reads.staging, 0);
+      assert(reads.calls >= 10, 'D1 latency instrumentation must be active');
+      assert(totalMs < 30_000, 'the client deadline includes the complete ZIP');
+    } finally {
+      fixture.simulateLatency(false);
+    }
+  });
 
   await check('EPUB prefers transferred sections and ignores tombstoned covers', async () => {
     const base = novelPrefix(NOVEL);

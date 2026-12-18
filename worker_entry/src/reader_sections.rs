@@ -20,6 +20,7 @@ impl ReaderBatch for ReaderSections {
         Box::pin(async move {
             // A transfer reference (including a tombstone) always wins.
             // Resolve metadata only for the current bounded snapshot window.
+            let started = js_sys::Date::now();
             let transfers = self.refs.d1.transfer_references_many(keys).await?;
             let ordinary: Vec<_> = keys.iter()
                 .filter(|key| is_content_key(key) && !transfers.contains_key(key.as_ref()))
@@ -41,12 +42,17 @@ impl ReaderBatch for ReaderSections {
                     }), max_bytes.saturating_sub(total));
                     // Only open the raw GETs concurrently. Drain in input order,
                     // with one decoder and one integrity check active at a time.
-                    // Dropping this stream also cancels pending opens.
+                    // Refill as each ordered stream is consumed. On a slow
+                    // link stop scheduling new opens after eight seconds.
+                    // Drain outstanding GETs before the next lease check.
                     let opens = pending[..count].iter().map(|key| {
                         let row = &rows[key.as_ref()];
                         async move { (key, row, self.content.open_content_blob(row).await) }
                     });
-                    let mut streams = futures::stream::iter(opens).buffered(count);
+                    let opens = opens.enumerate().take_while(|(index, _)| {
+                        *index == 0 || js_sys::Date::now() - started < 8_000.0
+                    }).map(|(_, open)| open);
+                    let mut streams = futures::stream::iter(opens).buffered(4);
                     while let Some((key, row, raw)) = streams.next().await {
                         let verified = ContentStore::verify_content_blob(row.clone(), raw?)?;
                         let bytes = collect_limited(Some(verified), key).await?;
@@ -58,13 +64,13 @@ impl ReaderBatch for ReaderSections {
                         Some(row) => self.refs.reference_stream(row.clone(), 0..u64::MAX).await?,
                         // Retain SplitStore routing and the D1 migration fallback
                         // for keys without an immutable content row.
-                        None => self.refs.ordinary_assets.read_stream_range(key, 0..u64::MAX).await?,
+                        None => self.refs.unmapped_stream(key, 0..u64::MAX).await?,
                     };
                     let bytes = collect_limited(stream, key).await?;
                     total = total.saturating_add(bytes.as_ref().map_or(0, |v| v.len() as u64));
                     out.push(bytes);
                 }
-                if total >= max_bytes { break; }
+                if total >= max_bytes || js_sys::Date::now() - started >= 8_000.0 { break; }
             }
             Ok(out)
         })

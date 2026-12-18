@@ -49,6 +49,13 @@ async fn source_mutations_are_rejected_without_changing_existing_objects() {
     let objects = reader.objects();
     let assets = reader.assets();
     assets.write_stream(&private, stream(b"temporary xhtml")).await.unwrap();
+    // The unwrapped source has no private object. Opening it there would
+    // miss the stage and perform an unnecessary transfer lookup in production.
+    assert_eq!(assets.stat(&private).await.unwrap().unwrap().size, 15);
+    assert_eq!(assets.read_range(&private, 0..4).await.unwrap().unwrap(), b"temp");
+    let mut read = assets.read_stream(&private).await.unwrap().unwrap();
+    assert_eq!(futures::StreamExt::next(&mut read).await.unwrap().unwrap(), b"temporary xhtml");
+    assert!(ObjectStore::read_small(source.as_ref(), &private).await.unwrap().is_none());
 
     assert!(objects.write_small(&original, b"replacement".to_vec()).await.is_err());
     assert!(objects.delete(&original).await.is_err());
@@ -305,7 +312,7 @@ fn small_opens_are_bounded_by_wire_size_decoded_size_and_remaining_budget() {
     use reader_storage::section_window;
     let limit = narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64;
     let small = Some((5, 10));
-    assert_eq!(section_window([small; 32].into_iter(), 1_000), 4);
+    assert_eq!(section_window([small; 100].into_iter(), 1_000), 100);
     assert_eq!(section_window([small; 5].into_iter(), 29), 2);
     assert_eq!(section_window([small; 5].into_iter(), 20), 2);
     for barrier in [Some((limit + 1, 5)), Some((5, limit + 1)), None] {

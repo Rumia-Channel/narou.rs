@@ -31,7 +31,27 @@ function record(sql) {
   return entry;
 }
 
-function guardedDatabase(database, reads) {
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function guardedDatabase(database, reads, delayed) {
+  const instrument = (statement, transfer) => new Proxy(statement, {
+    get(target, name) {
+      if (name === 'bind') return (...values) => {
+        if (transfer) {
+          if (values.some(key => /\/(setting\.ini|replace\.txt|converter\.yaml)$/.test(key))) reads.settings++;
+          if (values.some(key => String(key).startsWith('.narou-staging/'))) reads.staging++;
+        }
+        return instrument(target.bind(...values), false);
+      };
+      if (['first', 'all', 'raw', 'run'].includes(name)) return async (...args) => {
+        reads.calls++;
+        if (delayed) await delay(170);
+        return target[name](...args);
+      };
+      const value = Reflect.get(target, name, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
   const wrapStatement = (statement, sql) => {
     const executable = sql.replace(/'(?:''|[^'])*'|"(?:""|[^"])*"|--[^\n]*|\/\*[\s\S]*?\*\//g, '');
     if (WRITE_STATEMENT.test(executable)) {
@@ -41,21 +61,12 @@ function guardedDatabase(database, reads) {
     if (reads) {
       if (/FROM content_objects WHERE object_key\s*=/i.test(executable)) reads.singleContent++;
       if (/WITH cover_candidates/i.test(executable)) reads.coverBatches++;
-      if (/FROM transfer_object_refs WHERE object_key\s*=/i.test(executable)) {
-        reads.singleTransfer++;
-        return new Proxy(statement, {
-          get(target, name) {
-            if (name === 'bind') return (...values) => {
-              if (/\/(setting\.ini|replace\.txt|converter\.yaml)$/.test(values[0])) reads.settings++;
-              return target.bind(...values);
-            };
-            const value = Reflect.get(target, name, target);
-            return typeof value === 'function' ? value.bind(target) : value;
-          },
-        });
-      }
+      const single = /FROM transfer_object_refs WHERE object_key\s*=/i.test(executable);
+      const batch = /SELECT object_key,blob_key,.*FROM transfer_object_refs WHERE object_key IN/i.test(executable);
+      if (single) reads.singleTransfer++;
+      if (batch) reads.transferBatches++;
       if (/SELECT \* FROM content_objects WHERE object_key IN/i.test(executable)) reads.contentBatches++;
-      if (/SELECT object_key,blob_key,.*FROM transfer_object_refs WHERE object_key IN/i.test(executable)) reads.transferBatches++;
+      return instrument(statement, single || batch);
     }
     return statement;
   };
@@ -73,7 +84,11 @@ function guardedDatabase(database, reads) {
           };
         }
         if (name === 'batch') {
-          return (statements) => target.batch(statements);
+          return async statements => {
+            if (reads) reads.calls++;
+            if (delayed) await delay(170);
+            return target.batch(statements);
+          };
         }
         if (name === 'withSession') {
           return (...args) => wrap(target.withSession(...args));
@@ -101,9 +116,22 @@ export default class ReadWorkerProbe extends worker {
       delete env.S3_BUCKET;
     }
     reportEndpoint = env.NAROU_READ_PROBE_REPORT ?? null;
-    const reads = request.headers.get('x-test-epub-reads') === '1'
-      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0, coverBatches: 0, settings: 0 } : null;
-    if (env.DB) env.DB = guardedDatabase(env.DB, reads);
+    const delayed = request.headers.get('x-test-epub-reads') === 'delayed';
+    if (delayed && env.NAROU_WRITER) {
+      const writer = env.NAROU_WRITER;
+      env.NAROU_WRITER = new Proxy(writer, {
+        get(target, name) {
+          if (name === 'fetch') return async (...args) => {
+            await delay(170);
+            return writer.fetch(...args);
+          };
+          return Reflect.get(target, name, target);
+        },
+      });
+    }
+    const reads = delayed || request.headers.get('x-test-epub-reads') === '1'
+      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0, coverBatches: 0, settings: 0, staging: 0, calls: 0 } : null;
+    if (env.DB) env.DB = guardedDatabase(env.DB, reads, delayed);
     const response = await new worker(this.ctx, env).fetch(request);
     if (!reads) return response;
     const measured = new Response(response.body, response);

@@ -83,20 +83,24 @@ pub(crate) async fn build_epub_with_services(
     let prefix = narou_rs::platform::ObjectPrefix::from(keys.prefix().clone());
     let lease = scope.lease_for(&prefix).await.map_err(stream_error)?;
     let mut access = NovelAccess::read_only(lease);
-    let local_map = load_local_settings_map(env).await;
     if req.method() == Method::Head {
+        let local_map = load_local_settings_map(env).await;
         // メタデータだけ: 本文の変換も挿絵の stage もしない (GET と同じ
         // ヘッダだけを返すので本文の長さは載せない)。
         return epub_metadata_response(access.read().map_err(stream_error)?, services, &record, &keys, &local_map, is_virtual).await;
     }
     let Some(permit) = crate::memory_budget::try_heavy() else { return crate::memory_budget::busy_response(); };
-    let global_map = load_global_settings_map(env).await;
+    let (local_map, global_map, order) = futures::join!(
+        load_local_settings_map(env),
+        load_global_settings_map(env),
+        narou_rs::application::epub_order::load(access.read().map_err(stream_error)?, &keys),
+    );
+    let order = order.map_err(stream_error)?;
     let push_sink = crate::push_hub::PushHubSink::shared(crate::push_hub::PushHubClient::new(env, crate::budget::SubrequestBudget::new()), None);
     let debug = narou_rs::application::debug::enabled_in_settings(&local_map);
     let context = narou_rs::application::messages::MessageContext::new(push_sink.clone(), debug);
     push_sink.run(context.scope(async {
         let mut cleanup = StageCleanup { store: services.assets.clone(), keys: Vec::new(), scratch: epub_lite::ImageScratch::default() };
-        let order = narou_rs::application::epub_order::load(access.read().map_err(stream_error)?, &keys).await.map_err(stream_error)?;
         let cached = if !is_virtual && order.is_none() && crate::convert::keep_converted_text_with(&local_map) {
             ConvertedText::from_stored(services.assets.clone(), access.read().map_err(stream_error)?, keys.converted_text()).await.map_err(stream_error)?
         } else { None };
@@ -118,9 +122,17 @@ pub(crate) async fn build_epub_with_services(
             (converted.source, converted.settings)
         };
         let filename = epub_download_filename(&record, &settings, &local_map);
-        let index = if is_virtual { None } else { load_illustration_index(access.read().map_err(stream_error)?, &keys).await.map_err(stream_error)?.map(Arc::new) };
         let illust_prefix = narou_rs::platform::ObjectPrefix::new(format!("{}/挿絵", keys.prefix().as_ref())).map_err(stream_error)?;
-        let (mut names, cover_image) = match collect_stored_illustrations(services, &keys, &illust_prefix, is_virtual, settings.enable_illust).await? {
+        let (index, stored) = futures::join!(
+            async {
+                if is_virtual { return Ok::<_, worker::Error>(None); }
+                let lease = access.read().map_err(stream_error)?;
+                load_illustration_index(lease, &keys).await.map(|value| value.map(Arc::new)).map_err(stream_error)
+            },
+            collect_stored_illustrations(services, &keys, &illust_prefix, is_virtual, settings.enable_illust),
+        );
+        let index = index?;
+        let (mut names, cover_image) = match stored? {
             StoredIllustrations::OverBudget => {
                 return Response::error(format!("Illustrations exceed the Worker budget ({MAX_IMAGES} images)"), 413);
             }
@@ -137,18 +149,28 @@ pub(crate) async fn build_epub_with_services(
         });
         let mut preparation = StreamingPreparation::scan(&source, &options, Vec::new(), index, cover_image).await.map_err(stream_error)?;
         let mut probed = std::collections::HashSet::new();
-        for reference in preparation.references() {
-            if names.iter().any(|name| name == reference) || !reference.starts_with("挿絵/") { continue; }
-            // Cache negative results too, without retaining an unbounded set
-            // of missing names. References beyond the cache still get probed.
-            let duplicate = if probed.len() < MAX_IMAGES {
-                !probed.insert(reference.as_str())
-            } else {
-                probed.contains(reference.as_str())
-            };
-            if duplicate { continue; }
-            let key = epub_image_key(&keys, &illustration_sources, reference).map_err(stream_error)?;
-            if services.assets.stat(&key).await.map_err(stream_error)?.is_some() {
+        // Probe only metadata in parallel. Body staging and image decoding
+        // below still handle one image at a time, in book order.
+        for group in preparation.references().chunks(4) {
+            let mut pending = Vec::with_capacity(group.len());
+            for reference in group {
+                if !reference.starts_with("挿絵/") || names.contains(reference) || pending.contains(&reference) {
+                    continue;
+                }
+                // Remember negative probes up to the original cache limit.
+                if probed.contains(reference.as_str()) { continue; }
+                if probed.len() < MAX_IMAGES { probed.insert(reference.as_str()); }
+                pending.push(reference);
+            }
+            let keys = &keys;
+            let sources = &illustration_sources;
+            let probes = pending.iter().map(|reference| async move {
+                let key = epub_image_key(keys, sources, reference).map_err(stream_error)?;
+                services.assets.stat(&key).await.map_err(stream_error)
+            });
+            let results = futures::future::join_all(probes).await;
+            for (reference, result) in pending.into_iter().zip(results) {
+                if result?.is_none() { continue; }
                 if names.len() == MAX_IMAGES { return Response::error(format!("Illustrations exceed the Worker budget ({MAX_IMAGES} images)"), 413); }
                 names.push(reference.clone());
             }
@@ -369,8 +391,16 @@ impl StageCleanup {
         self.keys.extend(self.scratch.take_keys());
         let mut failed = Vec::new();
         let mut error = None;
-        for key in std::mem::take(&mut self.keys) {
-            if let Err(value) = self.store.delete(&key).await { error = Some(stream_error(value)); failed.push(key); }
+        // Cleanup remains part of the download deadline. Retain failed keys
+        // and report errors in input order, without detached background work.
+        let store = &self.store;
+        let deletes = std::mem::take(&mut self.keys).into_iter().map(|key| async move {
+            let result = store.delete(&key).await;
+            (key, result)
+        });
+        let mut pending = futures::stream::iter(deletes).buffered(4);
+        while let Some((key, result)) = pending.next().await {
+            if let Err(value) = result { error = Some(stream_error(value)); failed.push(key); }
         }
         self.keys = failed;
         error.map_or(Ok(()), Err)
