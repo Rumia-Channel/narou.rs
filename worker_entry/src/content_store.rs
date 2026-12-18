@@ -49,6 +49,19 @@ impl TransferReferenceStore{
         self.reader_d1_metadata = true;
         self
     }
+    /// Only after resolving transfer overrides (including deleted entries).
+    async fn unmapped_stream(&self, key: &ObjectKey, range: std::ops::Range<u64>)
+        -> Result<Option<AssetStream>> {
+        if self.reader_d1_metadata && key.as_ref().starts_with("novels/")
+            && !is_content_key(key) && !narou_rs::platform::split_store::is_large_asset_key(key)
+        {
+            // The logical lookup above already ruled out transfers and
+            // tombstones. Keep D1's chunk, generation and CRC checks.
+            return self.d1.read_asset_stream_range(key, range).await;
+        }
+        self.ordinary_assets.read_stream_range(key, range).await
+    }
+
     fn storage(&self,backend:&str)->Result<&dyn AssetStore>{match backend{
         "d1"=>Ok(self.d1.as_ref()),
         "s3"=>self.remote.as_deref().ok_or_else(||error("referenced S3 storage is unavailable")),
@@ -299,14 +312,7 @@ impl AssetStore for TransferReferenceStore{
             if let Some(row) = self.d1.transfer_reference(key).await? {
                 return self.reference_stream(row, range).await;
             }
-            if self.reader_d1_metadata && key.as_ref().starts_with("novels/")
-                && !is_content_key(key) && !narou_rs::platform::split_store::is_large_asset_key(key)
-            {
-                // The logical lookup above already ruled out transfers and
-                // tombstones. Keep D1's chunk, generation and CRC checks.
-                return self.d1.read_asset_stream_range(key, range).await;
-            }
-            self.ordinary_assets.read_stream_range(key, range).await
+            self.unmapped_stream(key, range).await
         })
     }
     fn read_range<'a>(&'a self,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<Vec<u8>>>>{Box::pin(async move{let length=narou_rs::platform::staging::validate_range(&range)?;let Some(mut stream)=self.read_stream_range(key,range).await?else{return Ok(None);};let mut bytes=Vec::with_capacity(length);while let Some(chunk)=stream.next().await{bytes.extend_from_slice(&chunk?);}if bytes.len()!=length{return Err(error("short reference range"));}Ok(Some(bytes))})}

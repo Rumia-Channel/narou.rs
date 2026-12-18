@@ -276,6 +276,10 @@ pub trait ObjectFingerprintReader: PlatformService {
 pub trait ObjectStore: PlatformService {
     fn access_fence(&self) -> Option<&dyn super::NovelAccessFence> { None }
 
+    /// Preferred key count for a bounded, optimized leased batch. Stores
+    /// without the fast path keep their existing snapshot and control reads.
+    fn leased_read_batch_hint(&self) -> Option<usize> { None }
+
     fn read_stream_leased<'a>(&'a self, prefix: &'a ObjectPrefix, lease: &'a super::GateLease, key: &'a ObjectKey, range: std::ops::Range<u64>) -> PlatformFuture<'a, Result<Option<AssetStream>>> {
         let _ = (prefix, lease, key, range);
         Box::pin(async { Err(NarouError::Platform("leased content reads unsupported".into())) })
