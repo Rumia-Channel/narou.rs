@@ -1341,13 +1341,16 @@ try {
       `${novelPrefix(PLAIN)}/本文/${s.index} ${s.subtitle}.yaml`);
     const filter = `WHERE object_key IN (${keys.map(quote).join(',')})`;
     const marker = mode => `UPDATE app_state SET value_json='${JSON.stringify(mode)}',value_yaml='${mode}' WHERE scope='inv' AND key='content_backend'`;
+    // As in initial seeding, only the isolated writer can install legacy
+    // bodies in d1 mode. Every test read sees the restored migration marker.
+    const writeLegacy = (statements, mode = 'migrating') =>
+      sql([marker('d1'), ...statements, marker(mode)]);
     await sql([
       `CREATE TABLE fixture_saved_refs AS SELECT * FROM content_objects ${filter}`,
       `CREATE TABLE fixture_saved_bodies AS SELECT * FROM objects ${filter}`,
     ]);
     try {
-      await sql([
-        marker('migrating'),
+      await writeLegacy([
         `DELETE FROM content_objects ${filter}`,
         ...keys.map((key, i) => {
           const section = PLAIN.sections[i];
@@ -1387,8 +1390,8 @@ try {
         }
         assert.equal(fixture.heldCount(), 1);
         const revised = Buffer.from(JSON.stringify(sectionOf(PLAIN, PLAIN.sections[0])));
-        await sql(`UPDATE objects SET size=${revised.length},encoding='none',crc32=${crc32(revised)},
-          data=X'${revised.toString('hex')}' WHERE object_key=${quote(keys[0])}`);
+        await writeLegacy([`UPDATE objects SET size=${revised.length},encoding='none',crc32=${crc32(revised)},
+          data=X'${revised.toString('hex')}' WHERE object_key=${quote(keys[0])}`]);
       } finally {
         fixture.releaseHolds();
         const result = await pending;
@@ -1396,18 +1399,17 @@ try {
         await expectStatus(result, 500, 'a changed D1 body with a valid CRC');
         await result.text();
       }
-      await sql(`UPDATE objects SET crc32=crc32+1 WHERE object_key=${quote(keys[0])}`);
+      await writeLegacy([`UPDATE objects SET crc32=crc32+1 WHERE object_key=${quote(keys[0])}`]);
       const damaged = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/epub`);
       await expectStatus(damaged, 500, 'an invalid inline D1 checksum');
       await damaged.text();
     } finally {
-      await sql([
+      await writeLegacy([
         `DELETE FROM objects ${filter}`,
         'INSERT INTO objects SELECT * FROM fixture_saved_bodies',
         'INSERT OR REPLACE INTO content_objects SELECT * FROM fixture_saved_refs',
-        marker('s3'),
         'DROP TABLE fixture_saved_refs', 'DROP TABLE fixture_saved_bodies',
-      ]);
+      ], 's3');
     }
   });
 
