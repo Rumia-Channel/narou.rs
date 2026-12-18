@@ -75,7 +75,8 @@ impl D1ObjectStore {
     }
 
 
-    pub(super) async fn read_asset_stream_range(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{self.read_asset_stream_range_generation(key,range,None).await}
+    /// Physical D1 read. Call only after resolving any logical transfer reference.
+    pub(crate) async fn read_asset_stream_range(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{self.read_asset_stream_range_generation(key,range,None).await}
     pub(super) async fn read_asset_stream_range_generation(&self,key:&ObjectKey,range:std::ops::Range<u64>,expected:Option<&str>)->Result<Option<AssetStream>>{
         let Some(header)=self.asset_header(key).await? else{return Ok(None);};if expected.is_some_and(|expected|expected!=header.generation){return Err(worker_error("referenced D1 generation changed"));}let end=if range.end==u64::MAX{header.size}else{range.end};
         if range.start>end||end>header.size{return Err(worker_error("asset range exceeds object"));}
