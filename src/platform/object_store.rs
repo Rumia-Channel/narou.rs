@@ -267,6 +267,17 @@ pub enum ObjectFingerprintMismatch<'a> {
 /// Verification must retain the caller's original admission and lease.
 pub trait ObjectFingerprintReader: PlatformService {
     fn read_small<'a>(&'a mut self, key: &'a ObjectKey) -> PlatformFuture<'a, Result<Option<Vec<u8>>>>;
+
+    /// Read a nonempty prefix of a run without immutable digests. The caller
+    /// consumes only the returned prefix. Ordinary readers keep one-at-a-time I/O.
+    fn read_fingerprint_prefix<'a>(
+        &'a mut self, run: &'a [ObjectFingerprint],
+    ) -> PlatformFuture<'a, Result<Vec<Option<Vec<u8>>>>> {
+        Box::pin(async move {
+            let Some(first) = run.first() else { return Ok(Vec::new()) };
+            Ok(vec![self.read_small(&first.key).await?])
+        })
+    }
 }
 
 /// Blob store for bounded control objects.

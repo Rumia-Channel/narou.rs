@@ -1336,6 +1336,83 @@ try {
 
   // Failed producers may leave expiry-journal reservations for recovery.
   // Inject faults after checking cleanup of successful EPUB requests.
+  await check('EPUB batches mutable D1 rechecks without reopening neighboring S3 chapters', async () => {
+    const keys = PLAIN.sections.slice(0, 35).map(s =>
+      `${novelPrefix(PLAIN)}/本文/${s.index} ${s.subtitle}.yaml`);
+    const filter = `WHERE object_key IN (${keys.map(quote).join(',')})`;
+    const marker = mode => `UPDATE app_state SET value_json='${JSON.stringify(mode)}',value_yaml='${mode}' WHERE scope='inv' AND key='content_backend'`;
+    // As in initial seeding, only the isolated writer can install legacy
+    // bodies in d1 mode. Every test read sees the restored migration marker.
+    const writeLegacy = (statements, mode = 'migrating') =>
+      sql([marker('d1'), ...statements, marker(mode)]);
+    await sql([
+      `CREATE TABLE fixture_saved_refs AS SELECT * FROM content_objects ${filter}`,
+      `CREATE TABLE fixture_saved_bodies AS SELECT * FROM objects ${filter}`,
+    ]);
+    try {
+      await writeLegacy([
+        `DELETE FROM content_objects ${filter}`,
+        ...keys.map((key, i) => {
+          const section = PLAIN.sections[i];
+          // Cross the verification byte limit several times with Brotli data.
+          const bytes = Buffer.from(JSON.stringify(sectionOf(PLAIN, {
+            ...section, body: section.body + '。'.repeat(5000),
+          })));
+          const data = brotliCompressSync(bytes);
+          return `INSERT OR REPLACE INTO objects(object_key,size,updated_at,encoding,crc32,data) VALUES
+            (${quote(key)},${bytes.length},'2026-10-15T00:00:00+00:00','brotli',${crc32(bytes)},X'${data.toString('hex')}')`;
+        }),
+      ]);
+      const first = fixture.requests.length;
+      const response = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/epub`, {
+        headers: { 'x-test-epub-reads': '1' },
+      });
+      const epub = await assertEpubBody(response, [PLAIN.sections[0].marker]);
+      const reads = JSON.parse(response.headers.get('x-test-epub-reads'));
+      const s3 = fixture.requests.slice(first).filter(r =>
+        r.method === 'GET' && r.logicalKey.startsWith('content/')).length;
+      console.log('    Mixed EPUB ' + JSON.stringify({ reads, d1: keys.length, s3 }));
+      assert.equal((epubText(epub).match(/挿絵なし検証本文/g) ?? []).length, PLAIN.sections.length);
+      assert.equal(s3, PLAIN.sections.length - keys.length);
+      assert.equal(reads.inlineSections, keys.length * 2, 'each mutable body must be read and rehashed');
+      assert.equal(reads.singleContent, 0);
+      assert(reads.singleTransfer < keys.length);
+      assert(reads.contentBatches > 3 && reads.contentBatches < keys.length);
+
+      // The next S3 GET starts after the D1 run. Change an already-read
+      // section, including its CRC, while the immutable read is paused.
+      fixture.holdNextSourceRead();
+      const pending = admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/epub`).catch(error => error);
+      try {
+        const deadline = Date.now() + 15000;
+        while (fixture.heldCount() === 0 && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        assert.equal(fixture.heldCount(), 1);
+        const revised = Buffer.from(JSON.stringify(sectionOf(PLAIN, PLAIN.sections[0])));
+        await writeLegacy([`UPDATE objects SET size=${revised.length},encoding='none',crc32=${crc32(revised)},
+          data=X'${revised.toString('hex')}' WHERE object_key=${quote(keys[0])}`]);
+      } finally {
+        fixture.releaseHolds();
+        const result = await pending;
+        if (result instanceof Error) throw result;
+        await expectStatus(result, 500, 'a changed D1 body with a valid CRC');
+        await result.text();
+      }
+      await writeLegacy([`UPDATE objects SET crc32=crc32+1 WHERE object_key=${quote(keys[0])}`]);
+      const damaged = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/epub`);
+      await expectStatus(damaged, 500, 'an invalid inline D1 checksum');
+      await damaged.text();
+    } finally {
+      await writeLegacy([
+        `DELETE FROM objects ${filter}`,
+        'INSERT INTO objects SELECT * FROM fixture_saved_bodies',
+        'INSERT OR REPLACE INTO content_objects SELECT * FROM fixture_saved_refs',
+        'DROP TABLE fixture_saved_refs', 'DROP TABLE fixture_saved_bodies',
+      ], 's3');
+    }
+  });
+
   const assertSnapshotMutation = async (mutate) => {
     const key = `${novelPrefix(NOVEL)}/本文/${NOVEL.sections[0].index} ${NOVEL.sections[0].subtitle}.yaml`;
     const original = (await sql(`SELECT * FROM content_objects WHERE object_key=${quote(key)}`))[0].results[0];

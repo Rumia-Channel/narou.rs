@@ -26,6 +26,10 @@ impl ReaderBatch for ReaderSections {
                 .filter(|key| is_content_key(key) && !transfers.contains_key(key.as_ref()))
                 .cloned().collect();
             let rows = self.content.references_many(&ordinary).await?;
+            // A missing immutable row is readable from D1 only while that
+            // fallback is enabled. Never cache the marker across batches.
+            let legacy = ordinary.iter().any(|k| !rows.contains_key(k.as_ref()))
+                && super::backend(&self.content.db).await? != super::ContentBackend::S3;
             let mut out = Vec::with_capacity(keys.len());
             let mut total = 0u64;
             while out.len() < keys.len() {
@@ -62,8 +66,12 @@ impl ReaderBatch for ReaderSections {
                 } else {
                     let stream = match transfers.get(key.as_ref()) {
                         Some(row) => self.refs.reference_stream(row.clone(), 0..u64::MAX).await?,
-                        // Retain SplitStore routing and the D1 migration fallback
-                        // for keys without an immutable content row.
+                        // Both batched lookups above already ruled out a
+                        // transfer and an immutable S3 publication.
+                        None if legacy && is_content_key(key)
+                            && !narou_rs::platform::split_store::is_large_asset_key(key) =>
+                            self.refs.d1.read_whole_small(key).await?,
+                        // Keep SplitStore routing, including novel.txt.
                         None => self.refs.unmapped_stream(key, 0..u64::MAX).await?,
                     };
                     let bytes = collect_limited(stream, key).await?;

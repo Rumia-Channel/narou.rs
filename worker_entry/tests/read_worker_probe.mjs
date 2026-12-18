@@ -34,14 +34,15 @@ function record(sql) {
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function guardedDatabase(database, reads, delayed) {
-  const instrument = (statement, transfer) => new Proxy(statement, {
+  const instrument = (statement, transfer, inline) => new Proxy(statement, {
     get(target, name) {
       if (name === 'bind') return (...values) => {
         if (transfer) {
           if (values.some(key => /\/(setting\.ini|replace\.txt|converter\.yaml)$/.test(key))) reads.settings++;
           if (values.some(key => String(key).startsWith('.narou-staging/'))) reads.staging++;
         }
-        return instrument(target.bind(...values), false);
+        if (inline && values.some(key => String(key).includes('/本文/'))) reads.inlineSections++;
+        return instrument(target.bind(...values), false, false);
       };
       if (['first', 'all', 'raw', 'run'].includes(name)) return async (...args) => {
         reads.calls++;
@@ -66,7 +67,7 @@ function guardedDatabase(database, reads, delayed) {
       if (single) reads.singleTransfer++;
       if (batch) reads.transferBatches++;
       if (/SELECT \* FROM content_objects WHERE object_key IN/i.test(executable)) reads.contentBatches++;
-      return instrument(statement, single || batch);
+      return instrument(statement, single || batch, /SELECT size,encoding,crc32,CASE WHEN size BETWEEN/i.test(executable));
     }
     return statement;
   };
@@ -130,7 +131,7 @@ export default class ReadWorkerProbe extends worker {
       });
     }
     const reads = delayed || request.headers.get('x-test-epub-reads') === '1'
-      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0, coverBatches: 0, settings: 0, staging: 0, calls: 0 } : null;
+      ? { singleContent: 0, singleTransfer: 0, contentBatches: 0, transferBatches: 0, coverBatches: 0, settings: 0, staging: 0, inlineSections: 0, calls: 0 } : null;
     if (env.DB) env.DB = guardedDatabase(env.DB, reads, delayed);
     const response = await new worker(this.ctx, env).fetch(request);
     if (!reads) return response;
