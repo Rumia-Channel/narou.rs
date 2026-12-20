@@ -159,6 +159,13 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 - パッチ版でも `cargo clippy --workspace --all-targets --all-features -- -D warnings` と `cargo test --workspace` による確認は行う（依存更新を伴わないなら clippy の警告対応は不要だが、既存の警告がないことを確認する）。
 - 依存更新はリリースとは独立した単位でよい。依存更新だけのコミットをリリースのコミットに混在させない。
 
+## 依存関係の脆弱性監査 (2026-12)
+- `cargo audit --deny warnings` をルート `Cargo.lock` と `about-probe/Cargo.lock` に実行し、Platform portability の `audit` ジョブと Release の `audit` ジョブで必須化している。ローカルも同じ `.cargo/audit.toml` を使う。
+- `.cargo/audit.toml` の `ignore` は修正版が存在しない unmaintained 情報勧告だけに使う。現時点は chrono / chrono-tz / chrono-tz-build (`RUSTSEC-2026-0543` / `0555` / `0559`) と serde_yaml 経由の unsafe-libyaml (`RUSTSEC-2024-0449`)。脆弱性・unsound・yank は拒否したままにし、移行が済んだ ignore は削除する。
+- 組み込み Lite の依存は上流 AozoraEpub3_Lite の lockfile で管理する。上流の Platform / Release にも `cargo audit --deny warnings` を置き、2026-12-20 の v0.2.2 で zip 6.0 の脆弱性 7 件と yank された pin-project-lite を解消済み。
+- sccache / WebDAV のフォールバックは通常のログ行にし、警告アノテーションを出さない。GitHub Actions は Node.js 24 対応のメジャー版 (checkout@v5 / upload-artifact@v6 / download-artifact@v7 / actions/cache@v5 など) を使う。
+- ライセンス表は `cargo-about` 0.9.3 で再生成したあと `python3 scripts/normalize-license-notices.py Third-Party-License.md Third-Party-License-non-GPL.md` で同一ライセンス名ブロックの順序と `Used by` 一覧を正規化する。cargo-about は同じライセンス名のブロック順が実行ごとに変わるため、正規化しないと license CI が偶発的に失敗する (2026-12-21)。
+
 ## Git 運用ルール
 - 通常の修正・軽微な機能追加・ドキュメント更新は `develop` 上で行う。作業開始前に現在ブランチと作業ツリーを確認し、`main` 上で直接作業しない。
 - 作業開始時に対象ブランチが `origin` より遅れている場合は、`git pull` で最新へ追従してから作業を始める。
@@ -503,7 +510,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **変換の future は `Send`** (2026-10 修正): 調査ログ用に `NovelConverter` が保持する `Inspector` は `Arc<parking_lot::Mutex<Inspector>>` で共有する。`Rc<RefCell<_>>` のままだと `ConvertService::convert_and_store` / `convert_only` の future が非 `Send` になり、並列実行へ渡すと実行時 panic する (clippy `future_not_send` で検出)。非 `Send` の future があるときは `clippy::future_not_send` を ignore するのではなく、型を `Send` にして解消する。
 
 ### AozoraEpub3_Lite 組み込みエンジン (lite feature, 2026-09)
-- pin: `aozora_epub3_lite` = `4ad439cd08acbdbb73f5b3a9fccd1989648af518` (v0.2.0)。immutable source・エントリ逐次書き出し・有界画像変換に対応。更新時は Cargo 経由で git revision を指定し、`cargo update -p aozora_epub3_lite` と native / Worker の実出力を検証する。v0.2.0 は標準外字フォント (濁点・半濁点の GlyphWiki 1 文字フォント 222 個) をクレートに内蔵し (`embedded-gaiji` feature、既定有効)、使用したフォントだけを `item/gaiji/` に埋め込む。解決順はメモリ登録 (`register_gaiji_font_bytes`) → `gaiji/` ファイル → 内蔵で、同梱のフォントは Java 版の `gaiji/dakuten/*.ttf` とバイト同一。破壊的変更は `EpubAsset::data` の `Option<EpubEntryData>` 化 (構造体リテラルのみ影響。`EpubAsset::new` / `lazy` と `as_deref()` は不変) と `append_gaiji_assets` のエラー型 (`std::io::Error`) で、narou の利用形 (new/lazy のみ) には触れない。v0.1.7 の画像圧縮 (`ImageCompress`) と `jpeg-encoder` 化は narou の設定 (`convert.image-compress`) で制御し、既定 OFF で byte パリティを維持する。
+- pin: `aozora_epub3_lite` = `3a6cb54dfc97b8fbac17ea8bfd25600b1e456a0c` (v0.2.2)。immutable source・エントリ逐次書き出し・有界画像変換に対応。更新時は Cargo 経由で git revision を指定し、`cargo update -p aozora_epub3_lite` と native / Worker の実出力を検証する。v0.2.2 は `zip` を 6.0 から 9.10 へ更新して zip の RUSTSEC 脆弱性 7 件を解消し、yank された `pin-project-lite` も更新、`cargo fmt` と CI アクションの Node.js 24 対応・`cargo audit --deny warnings` ジョブ追加を含む。公開 API の変更はない。v0.2.1 は manifest の ID 重複を修正した: 数値名の画像は従来どおり `imgNNNN` のまま、CSS・フォントなど非画像の補助資産は `assetNNNN` に分離し、非数値名の画像も数値名画像が使う `imgNNNN` を避ける。画像の連番に欠番があると `style/vertical_font.css` が画像と同じ `imgNNNN` を名乗り、kindlegen が E27012 で失敗していた (issue #73 / 上流 issue #3)。API 変更はない。v0.2.0 は標準外字フォント (濁点・半濁点の GlyphWiki 1 文字フォント 222 個) をクレートに内蔵し (`embedded-gaiji` feature、既定有効)、使用したフォントだけを `item/gaiji/` に埋め込む。解決順はメモリ登録 (`register_gaiji_font_bytes`) → `gaiji/` ファイル → 内蔵で、同梱のフォントは Java 版の `gaiji/dakuten/*.ttf` とバイト同一。破壊的変更は `EpubAsset::data` の `Option<EpubEntryData>` 化 (構造体リテラルのみ影響。`EpubAsset::new` / `lazy` と `as_deref()` は不変) と `append_gaiji_assets` のエラー型 (`std::io::Error`) で、narou の利用形 (new/lazy のみ) には触れない。v0.1.7 の画像圧縮 (`ImageCompress`) と `jpeg-encoder` 化は narou の設定 (`convert.image-compress`) で制御し、既定 OFF で byte パリティを維持する。
 - Worker の `download.epub` は `worker_entry/src/epub_stream.rs` → `src/epub_lite_stream.rs` を通り、変換テキスト・XHTML を stage から読み、完成した EPUB や画像エントリ全体を保持せずチャンクを流す。Lite の文法・画像計画を Native と共有し、画像の透過・16 bit・アニメーションの全フレームと表示時間を維持する。画像 codec の作業領域は事前に見積もり、巨大 PNG は行単位で処理する。
 - 組み立ては Lite CLI (`main.rs::convert_input`) と同じ公開 API を使う。独自実装 (挿絵の連番化・外字フォント収集・UUID 生成) は持たない。
   - `config_for(aozoraepub3dir)` = `AozoraConfig::load_from_dirs([dir], <dir>/AozoraEpub3.ini)`。Java 版と同じ注記表・外字フォント・INI を読む。INI が無ければ `preset/AozoraEpub3.ini.default` 相当のフラグ。

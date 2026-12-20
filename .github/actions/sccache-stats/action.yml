@@ -9,7 +9,7 @@ runs:
           $_ -match '^(Cache hits|Cache misses|Cache errors|Cache writes|Cache write errors)\s+\d+\s*$'
         }
         if (!$counts) {
-          Write-Output '::warning::No sccache statistics available.'
+          Write-Output 'No sccache statistics available.'
           exit 0
         }
         $counts

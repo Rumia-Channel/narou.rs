@@ -10,14 +10,11 @@ development.
 If dependency versions change, regenerate both notices:
 
 ```sh
-# Regenerate on Linux (or WSL), matching CI exactly — cargo-about's license
-# block ordering is platform-dependent, and output generated on Windows does
-# NOT match the file the Ubuntu CI job produces. Run `cargo fetch --locked`
+# Regenerate on Linux (or WSL), matching CI. Run `cargo fetch --locked`
 # first (exactly like CI) and do NOT add `--offline`: without the freshly
-# extracted crate sources the scan silently degrades into a different
-# grouping/order, producing a diff that can never pass CI. If even that
-# still differs, take the CI job's regenerated files as authoritative
-# instead of fighting the local environment.
+# extracted crate sources the scan can silently omit license files.
+# cargo-about emits same-license blocks in a nondeterministic order, so always
+# run the normalizer afterward before committing or comparing with CI.
 
 # GPL side: explicitly enable Lite for native binaries. about.toml also scans
 # the wasm32 Worker. Both AozoraEpub3_Lite and the Worker are GPL-3.0-only.
@@ -26,11 +23,14 @@ cargo-about generate --workspace --features narou_rs/lite --locked -c about.toml
 # Non-GPL binaries: accepts no GPL at all, so the scan fails if copyleft reaches
 # the non-GPL graph. Produces the notice shipped with the standard archives.
 cargo-about generate -m about-probe/Cargo.toml -c about-non-gpl.toml --locked -o Third-Party-License-non-GPL.md about.hbs
+
+# Sort license blocks and their Used by lists into canonical order.
+python3 scripts/normalize-license-notices.py Third-Party-License.md Third-Party-License-non-GPL.md
 ```
 
-CI regenerates both and fails on any difference (the `license` job in
-`.github/workflows/platform.yml`), pinning `cargo-about` 0.9.2. Use the same
-version when regenerating locally, or the output will differ.
+CI regenerates both, normalizes them, and fails on any difference (the
+`license` job in `.github/workflows/platform.yml`), pinning `cargo-about` 0.9.3.
+Use the same version when regenerating locally, or the output will differ.
 
 Section 3 below is written by hand. `scripts/check-license-table.py` (also run
 in CI) compares it with `Cargo.toml`, because regeneration alone would keep a
@@ -71,7 +71,7 @@ the time of this audit.
 
 | Dependency | Version req | License |
 | --- | --- | --- |
-| aozora_epub3_lite (`lite` feature only) | ^0.2.0 | GPL-3.0-only |
+| aozora_epub3_lite (`lite` feature only) | ^0.2.2 | GPL-3.0-only |
 | argon2 | ^0.6 | MIT OR Apache-2.0 |
 | async-compression | ^0.4 | MIT OR Apache-2.0 |
 | async_zip | ^0.0.19 | MIT |

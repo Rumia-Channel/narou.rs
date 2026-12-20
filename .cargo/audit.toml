@@ -1,0 +1,28 @@
+# cargo-audit configuration for narou.rs and about-probe.
+# CI runs `cargo audit --deny warnings` on both lockfiles.
+#
+# Only unmaintained informational advisories with no fixed release and no
+# known vulnerability are accepted here. Every accepted advisory must keep
+# its rationale and a removal condition; all vulnerability, unsound, and
+# yanked-crate findings stay denied.
+[advisories]
+ignore = [
+    # chrono 0.4.45: unmaintained informational advisory (all versions).
+    # Used for narou.rb-compatible date parsing/formatting; migration is
+    # tracked separately. Remove this ignore once chrono is replaced.
+    "RUSTSEC-2026-0543",
+    # chrono-tz / chrono-tz-build: transitive of chrono-tz-based timezone
+    # handling, same migration as above.
+    "RUSTSEC-2026-0555",
+    "RUSTSEC-2026-0559",
+    # unsafe-libyaml: transitive through deprecated serde_yaml; no known
+    # vulnerability in the pinned advisory. Remove when YAML parsing moves
+    # off serde_yaml to the safe parser.
+    "RUSTSEC-2024-0449",
+]
+
+[output]
+deny = ["warnings"]
+format = "terminal"
+quiet = false
+show_tree = true

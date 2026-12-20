@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "narou_rs"
-version = "0.7.3"
+version = "0.7.4"
 edition = "2024"
 license = "BSD-2-Clause"
 readme = "README.md"
@@ -137,7 +137,7 @@ fs2 = { version = "0.4", optional = true }
 libc = { version = "0.2", optional = true }
 url = { version = "2", optional = true }
 rusqlite = { version = "0.43", features = ["bundled"], optional = true }
-aozora_epub3_lite = { optional = true, version = "0.2.0", git = "https://github.com/Rumia-Channel/AozoraEpub3_Lite", rev = "4ad439cd08acbdbb73f5b3a9fccd1989648af518" }
+aozora_epub3_lite = { optional = true, version = "0.2.2", git = "https://github.com/Rumia-Channel/AozoraEpub3_Lite", rev = "3a6cb54dfc97b8fbac17ea8bfd25600b1e456a0c" }
 base64 = { version = "0.23", optional = true }
 miniz_oxide = { version = "0.9", optional = true }
 brotli = { version = "9.0", optional = true }

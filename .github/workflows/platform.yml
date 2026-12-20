@@ -28,6 +28,8 @@ env:
   CARGO_HTTP_MULTIPLEXING: "false"
   # worker-build のピン。キャッシュのキーにも使う。
   WORKER_BUILD_VERSION: 0.9.0
+  # 依存関係の脆弱性監査 (RustSec advisories) のツール版。
+  CARGO_AUDIT_VERSION: "0.22.1"
 
 jobs:
   # These tests consume source only. Do not put them behind a Rust build.
@@ -66,6 +68,20 @@ jobs:
         run: node --test tests/web_dialogs.test.mjs tests/virtual_novel_ui.test.mjs
       - name: Web UI console rendering regressions
         run: node --test tests/console_history.test.mjs tests/console_history_poll.test.mjs tests/websocket_fallback.test.mjs
+
+  audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
+      - name: Audit workspace lockfile
+        run: cargo audit --deny warnings
+      - name: Audit about-probe lockfile
+        run: cargo audit --file about-probe/Cargo.lock --no-fetch --deny warnings
 
   # build.rs embeds the codec in Native and its identity in the Worker.
   codec:
@@ -556,6 +572,7 @@ jobs:
         run: |
           cargo-about generate --workspace --features narou_rs/lite --locked -c about.toml -o Third-Party-License.md about.hbs
           cargo-about generate -m about-probe/Cargo.toml -c about-non-gpl.toml --locked -o Third-Party-License-non-GPL.md about.hbs
+          python3 scripts/normalize-license-notices.py Third-Party-License.md Third-Party-License-non-GPL.md
       - name: Committed notices are current
         run: git diff --exit-code -- Third-Party-License.md Third-Party-License-non-GPL.md
       # Section 3 is written by hand; regenerating the notices would not notice

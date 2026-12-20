@@ -10,14 +10,11 @@ development.
 If dependency versions change, regenerate both notices:
 
 ```sh
-# Regenerate on Linux (or WSL), matching CI exactly — cargo-about's license
-# block ordering is platform-dependent, and output generated on Windows does
-# NOT match the file the Ubuntu CI job produces. Run `cargo fetch --locked`
+# Regenerate on Linux (or WSL), matching CI. Run `cargo fetch --locked`
 # first (exactly like CI) and do NOT add `--offline`: without the freshly
-# extracted crate sources the scan silently degrades into a different
-# grouping/order, producing a diff that can never pass CI. If even that
-# still differs, take the CI job's regenerated files as authoritative
-# instead of fighting the local environment.
+# extracted crate sources the scan can silently omit license files.
+# cargo-about emits same-license blocks in a nondeterministic order, so always
+# run the normalizer afterward before committing or comparing with CI.
 
 # GPL side: explicitly enable Lite for native binaries. about.toml also scans
 # the wasm32 Worker. Both AozoraEpub3_Lite and the Worker are GPL-3.0-only.
@@ -26,11 +23,14 @@ cargo-about generate --workspace --features narou_rs/lite --locked -c about.toml
 # Non-GPL binaries: accepts no GPL at all, so the scan fails if copyleft reaches
 # the non-GPL graph. Produces the notice shipped with the standard archives.
 cargo-about generate -m about-probe/Cargo.toml -c about-non-gpl.toml --locked -o Third-Party-License-non-GPL.md about.hbs
+
+# Sort license blocks and their Used by lists into canonical order.
+python3 scripts/normalize-license-notices.py Third-Party-License.md Third-Party-License-non-GPL.md
 ```
 
-CI regenerates both and fails on any difference (the `license` job in
-`.github/workflows/platform.yml`), pinning `cargo-about` 0.9.2. Use the same
-version when regenerating locally, or the output will differ.
+CI regenerates both, normalizes them, and fails on any difference (the
+`license` job in `.github/workflows/platform.yml`), pinning `cargo-about` 0.9.3.
+Use the same version when regenerating locally, or the output will differ.
 
 Section 3 below is written by hand. `scripts/check-license-table.py` (also run
 in CI) compares it with `Cargo.toml`, because regeneration alone would keep a
@@ -71,7 +71,7 @@ the time of this audit.
 
 | Dependency | Version req | License |
 | --- | --- | --- |
-| aozora_epub3_lite (`lite` feature only) | ^0.2.0 | GPL-3.0-only |
+| aozora_epub3_lite (`lite` feature only) | ^0.2.2 | GPL-3.0-only |
 | argon2 | ^0.6 | MIT OR Apache-2.0 |
 | async-compression | ^0.4 | MIT OR Apache-2.0 |
 | async_zip | ^0.0.19 | MIT |
@@ -150,7 +150,7 @@ dependency).
 
 | License | Used by |
 | --- | ---: |
-| MIT License | 341 |
+| MIT License | 346 |
 | Unicode License v3 | 20 |
 | Apache License 2.0 | 9 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 7 |
@@ -160,28 +160,6 @@ dependency).
 
 
 ## 5. Cargo dependency license texts
-
-### BSD Zero Clause License (`0BSD`)
-
-Used by:
-- quoted_printable 0.5.2
-
-```text
-Copyright (C) 2019 by Kartikaya Gupta
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
-REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
-AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
-INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
-LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
-OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
-PERFORMANCE OF THIS SOFTWARE.
-
-
-```
 
 ### Apache License 2.0 (`Apache-2.0`)
 
@@ -1339,7 +1317,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.7.3
+- narou_rs 0.7.4
 
 ```text
 BSD 2-Clause License
@@ -1585,6 +1563,28 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ```
 
+### BSD Zero Clause License (`0BSD`)
+
+Used by:
+- quoted_printable 0.5.2
+
+```text
+Copyright (C) 2019 by Kartikaya Gupta
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+
+```
+
 ### MIT License (`MIT`)
 
 Used by:
@@ -1742,9 +1742,9 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- core-foundation-sys 0.8.7
 - core-foundation 0.10.1
 - core-foundation 0.9.4
+- core-foundation-sys 0.8.7
 
 ```text
 Copyright (c) 2012-2013 Mozilla Foundation
@@ -1888,11 +1888,11 @@ Used by:
 - pkg-config 0.3.34
 - socket2 0.6.5
 - stacker 0.1.25
-- wasm-bindgen-futures 0.4.80
-- wasm-bindgen-macro-support 0.2.130
-- wasm-bindgen-macro 0.2.130
-- wasm-bindgen-shared 0.2.130
 - wasm-bindgen 0.2.130
+- wasm-bindgen-futures 0.4.80
+- wasm-bindgen-macro 0.2.130
+- wasm-bindgen-macro-support 0.2.130
+- wasm-bindgen-shared 0.2.130
 
 ```text
 Copyright (c) 2014 Alex Crichton
@@ -1961,8 +1961,8 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- curl-sys 0.4.91+curl-8.22.0
 - curl 0.4.51
+- curl-sys 0.4.91+curl-8.22.0
 
 ```text
 Copyright (c) 2014 Carl Lerche
@@ -2119,9 +2119,9 @@ Used by:
 - bitflags 2.13.2
 - log 0.4.35
 - num-traits 0.2.19
+- regex 1.13.2
 - regex-automata 0.4.19
 - regex-syntax 0.8.12
-- regex 1.13.2
 
 ```text
 Copyright (c) 2014 The Rust Project Developers
@@ -2248,7 +2248,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- lettre 0.11.24
+- lettre 0.11.26
 
 ```text
 Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
@@ -2654,6 +2654,7 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
+- futures 0.3.34
 - futures-channel 0.3.34
 - futures-core 0.3.34
 - futures-executor 0.3.34
@@ -2662,7 +2663,6 @@ Used by:
 - futures-sink 0.3.34
 - futures-task 0.3.34
 - futures-util 0.3.34
-- futures 0.3.34
 
 ```text
 Copyright (c) 2016 Alex Crichton
@@ -3413,7 +3413,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- cookie 0.18.3
+- cookie 0.18.4
 
 ```text
 Copyright (c) 2017 Sergio Benitez
@@ -3448,8 +3448,8 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- foreign-types-shared 0.1.1
 - foreign-types 0.3.2
+- foreign-types-shared 0.1.1
 
 ```text
 Copyright (c) 2017 The foreign-types Developers
@@ -4217,11 +4217,11 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - tokio-native-tls 0.3.1
+- tracing 0.1.44
 - tracing-attributes 0.1.31
 - tracing-core 0.1.36
 - tracing-log 0.2.0
 - tracing-subscriber 0.3.23
-- tracing 0.1.44
 
 ```text
 Copyright (c) 2019 Tokio Contributors
@@ -4255,9 +4255,9 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
+- tower 0.5.3
 - tower-layer 0.3.3
 - tower-service 0.3.3
-- tower 0.5.3
 
 ```text
 Copyright (c) 2019 Tower Contributors
@@ -4393,8 +4393,8 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- http-body-util 0.1.5
 - http-body 1.1.0
+- http-body-util 0.1.5
 
 ```text
 Copyright (c) 2019-2026 Sean McArthur & Hyper Contributors
@@ -5090,8 +5090,8 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- system-configuration-sys 0.6.0
 - system-configuration 0.7.0
+- system-configuration-sys 0.6.0
 
 ```text
 Copyright (c) 2024 Mullvad VPN AB
@@ -5194,10 +5194,10 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - anstream 1.0.0
+- anstyle 1.0.14
 - anstyle-parse 1.0.0
 - anstyle-query 1.1.5
 - anstyle-wincon 3.0.11
-- anstyle 1.0.14
 - clap 4.6.10
 - clap_builder 4.6.10
 - clap_derive 4.6.9
@@ -5260,9 +5260,9 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
+- time 0.3.55
 - time-core 0.1.9
 - time-macros 0.2.32
-- time 0.3.55
 
 ```text
 Copyright (c) Jacob Pratt et al.
@@ -5883,7 +5883,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- email-encoding 0.4.3
+- email-encoding 0.4.4
 
 ```text
 MIT License
@@ -6035,23 +6035,23 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- ua_generator 0.5.92
 - binrw 0.15.2
 - binrw_derive 0.15.2
 - block2 0.6.2
 - brotli-decompressor 6.4.1
-- chrono-tz-build 0.5.0
 - chrono-tz 0.10.4
+- chrono-tz-build 0.5.0
 - dispatch2 0.3.1
 - dpi 0.1.2
+- objc2 0.6.5
 - objc2-app-kit 0.3.2
 - objc2-core-foundation 0.3.2
 - objc2-core-graphics 0.3.2
 - objc2-encode 4.1.0
 - objc2-foundation 0.3.2
-- objc2 0.6.5
 - parse-zoneinfo 0.4.1
 - saphyr-parser 0.4.1
+- ua_generator 0.5.92
 - windows-core 0.62.2
 - windows-implement 0.60.2
 - windows-interface 0.59.3
@@ -6061,7 +6061,12 @@ Used by:
 - windows-result 0.4.1
 - windows-strings 0.5.1
 - windows-sys 0.101.0
+- windows-sys 0.52.0
 - windows-sys 0.61.2
+- windows-targets 0.52.6
+- windows_aarch64_msvc 0.52.6
+- windows_x86_64_gnu 0.52.6
+- windows_x86_64_msvc 0.52.6
 
 ```text
 MIT License
@@ -6088,8 +6093,8 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- tokio-util 0.7.20
 - tokio 1.54.1
+- tokio-util 0.7.20
 
 ```text
 MIT License
@@ -6327,24 +6332,24 @@ Used by:
 - pest_generator 2.9.7
 - pest_meta 2.9.7
 - pest_stack_guard 1.0.1
-- pin-project-internal 1.2.0
-- pin-project-lite 0.2.18
 - pin-project 1.2.0
+- pin-project-internal 1.2.0
+- pin-project-lite 0.2.19
 - portable-atomic 1.15.0
 - proc-macro2 1.0.107
 - quote 1.0.47
 - rustix 1.1.6
 - rustversion 1.0.23
-- serde 1.0.229
-- serde_core 1.0.229
-- serde_derive 1.0.229
-- serde_json 1.0.154
+- serde 1.0.230
+- serde_core 1.0.230
+- serde_derive 1.0.230
+- serde_json 1.0.157
 - serde_path_to_error 0.1.20
 - serde_yaml 0.9.34+deprecated
 - syn 2.0.119
 - syn 3.0.10
-- thiserror-impl 2.0.21
 - thiserror 2.0.21
+- thiserror-impl 2.0.21
 - typed-path 0.13.0
 - unicode-ident 1.0.27
 - unsafe-libyaml 0.2.11
@@ -6470,6 +6475,37 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+```
+
+### MIT License (`MIT`)
+
+Used by:
+- nu-ansi-term 0.50.3
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2014 Benjamin Sago
+Copyright (c) 2021-2022 The Nushell Project Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ```
 
@@ -6630,8 +6666,8 @@ THE SOFTWARE.
 Used by:
 - aho-corasick 1.1.5
 - byteorder-lite 0.1.0
-- csv-core 0.1.13
 - csv 1.4.0
+- csv-core 0.1.13
 - memchr 2.8.3
 - ucd-trie 0.1.8
 
@@ -6658,6 +6694,35 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+```
+
+### MIT License (`MIT`)
+
+Used by:
+- generic-array 0.14.7
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2015 Bartłomiej Kamiński
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ### MIT License (`MIT`)
@@ -6755,8 +6820,8 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- security-framework-sys 2.17.0
 - security-framework 3.7.0
+- security-framework-sys 2.17.0
 
 ```text
 The MIT License (MIT)
@@ -7067,66 +7132,6 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- nu-ansi-term 0.50.3
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2014 Benjamin Sago
-Copyright (c) 2021-2022 The Nushell Project Developers
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License (`MIT`)
-
-Used by:
-- generic-array 0.14.7
-
-```text
-The MIT License (MIT)
-
-Copyright (c) 2015 Bartłomiej Kamiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-### MIT License (`MIT`)
-
-Used by:
 - hashlink 0.12.2
 
 ```text
@@ -7221,13 +7226,13 @@ Used by:
 - potential_utf 0.1.6
 - tinystr 0.8.5
 - writeable 0.6.4
-- yoke-derive 0.8.4
 - yoke 0.8.4
-- zerofrom-derive 0.1.8
+- yoke-derive 0.8.4
 - zerofrom 0.1.8
+- zerofrom-derive 0.1.8
 - zerotrie 0.2.5
-- zerovec-derive 0.11.7
 - zerovec 0.11.9
+- zerovec-derive 0.11.7
 
 ```text
 UNICODE LICENSE V3
