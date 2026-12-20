@@ -38,14 +38,15 @@ runs:
           # Diagnostics can contain the private endpoint.
           sccache --start-server *> $null
           $started = $LASTEXITCODE -eq 0
-          if (!$started) { Write-Output '::warning::WebDAV unavailable; trying GitHub Actions cache.' }
+          # Cache fallback is an expected degraded mode, not a CI warning annotation.
+          if (!$started) { Write-Output 'WebDAV cache unavailable; using GitHub Actions cache.' }
         }
         if (!$started) {
           Remove-Item Env:SCCACHE_WEBDAV_*
           $env:SCCACHE_GHA_ENABLED = 'true'
           sccache --start-server *> $null
           if ($LASTEXITCODE -ne 0) {
-            Write-Output '::warning::sccache unavailable; using the Cargo cache only.'
+            Write-Output 'sccache unavailable; using the Cargo cache only.'
             exit 0
           }
           Write-Output 'Using GitHub Actions compilation cache.'

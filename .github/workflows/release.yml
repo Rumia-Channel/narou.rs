@@ -23,6 +23,8 @@ env:
   CARGO_NET_RETRY: "10"
   # curl 8.x の HTTP/2 多重化で "transfer too slow" の偽発生が多発するため無効化。
   CARGO_HTTP_MULTIPLEXING: "false"
+  # 依存関係の脆弱性監査 (RustSec advisories) のツール版。
+  CARGO_AUDIT_VERSION: "0.22.1"
 
 jobs:
   validate:
@@ -58,12 +60,26 @@ jobs:
           $isPrerelease = ("${{ github.ref_type }}" -eq "tag") -and ($tag -match "^[^+]*-")
           "prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
+  audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
+      - name: Audit workspace lockfile
+        run: cargo audit --deny warnings
+      - name: Audit about-probe lockfile
+        run: cargo audit --file about-probe/Cargo.lock --no-fetch --deny warnings
+
   build-helpers:
     name: Build helper binaries (${{ matrix.name }})
     environment: &cache-environment
       name: SharedCompilationCache
       deployment: false
-    needs: validate
+    needs: [validate, audit]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -134,7 +150,7 @@ jobs:
 
   # Browser assets are independent of host, CPU, variant and Authenticode.
   codec:
-    needs: validate
+    needs: [validate, audit]
     environment: *cache-environment
     runs-on: ubuntu-latest
     steps:
@@ -247,6 +263,7 @@ jobs:
       NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
     needs:
       - validate
+      - audit
       - codec
       - sign-helpers
     runs-on: ${{ matrix.os }}
@@ -432,7 +449,7 @@ jobs:
   build-unix:
     environment: *cache-environment
     env: *require-codec
-    needs: [validate, codec]
+    needs: [validate, audit, codec]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -661,6 +678,7 @@ jobs:
     name: Create GitHub Release
     needs:
       - validate
+      - audit
       - build-unix
       - sign-windows
     if: github.ref_type == 'tag'

@@ -30,3 +30,7 @@ license = "BSD-2-Clause"
 [dependencies]
 narou_rs = { path = "..", default-features = false, features = ["native-runtime"] }
 narou_transfer_wasm = { version = "0.7.0", path = "../transfer_wasm" }
+
+# This manifest has no Rust source; the dependencies exist only for the license scan.
+[lints.cargo]
+unused_dependencies = "allow"
