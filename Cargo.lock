@@ -103,8 +103,8 @@ dependencies = [
 
 [[package]]
 name = "aozora_epub3_lite"
-version = "0.2.0"
-source = "git+https://github.com/Rumia-Channel/AozoraEpub3_Lite?rev=4ad439cd08acbdbb73f5b3a9fccd1989648af518#4ad439cd08acbdbb73f5b3a9fccd1989648af518"
+version = "0.2.1"
+source = "git+https://github.com/Rumia-Channel/AozoraEpub3_Lite?rev=6e9a7824a9a5e4e21172b0b8ca43b76ab9eb669a#6e9a7824a9a5e4e21172b0b8ca43b76ab9eb669a"
 dependencies = [
  "encoding_rs",
  "image",

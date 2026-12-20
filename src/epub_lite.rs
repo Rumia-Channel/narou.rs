@@ -1166,6 +1166,76 @@ mod tests {
         assert!(bytes.windows(needle.len()).any(|window| window == needle));
     }
 
+    /// issue #73 (AozoraEpub3_Lite #3): 同じ挿絵を複数回参照すると画像の連番に
+    /// 欠番ができる。そのとき narou が追加する補助資産 (`style/vertical_font.css`
+    /// や、必要に応じて `fonts/DMincho.ttf`) の manifest ID が、欠番の後の画像
+    /// (`imgNNNN`) と衝突しうる。この再現では CSS の `img0003` が
+    /// `image/0003.png` と重複して kindlegen が E27012 で失敗していた。画像の ID は
+    /// 変えず、補助資産に別の ID を振って manifest 全体で一意になることを固定する。
+    #[test]
+    fn supplementary_assets_do_not_reuse_gap_numbered_image_manifest_ids() {
+        let png = test_png(8, 8);
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path();
+        std::fs::create_dir_all(dir.join("挿絵")).unwrap();
+        std::fs::write(dir.join("挿絵/i1.png"), &png).unwrap();
+        std::fs::write(dir.join("挿絵/i2.png"), &png).unwrap();
+        // 1 枚目を 2 回参照すると連番を 2 つ消費するので、2 枚目は 0003 になる。
+        let text = format!(
+            "{SAMPLE}\n　挿絵。［＃挿絵（挿絵/i1.png）入る］\n［＃挿絵（挿絵/i1.png）入る］\n［＃挿絵（挿絵/i2.png）入る］\n"
+        );
+        let path = dir.join("novel.txt");
+        std::fs::write(&path, text).unwrap();
+        let mut options = options();
+        options.extra_assets = narou_font_assets(true, false, 1.8);
+        let build = build_book(&path, &options).unwrap();
+
+        let image_paths: Vec<_> = build.images.iter().map(|image| image.epub_path.as_str()).collect();
+        assert_eq!(image_paths, ["image/0001.png", "image/0003.png"]);
+
+        let mut bytes = Vec::new();
+        stream_epub(&build.book, &mut bytes, |path| build.resolve(path)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+        let mut package = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("item/standard.opf").unwrap(),
+            &mut package,
+        )
+        .unwrap();
+        let mut items = Vec::new();
+        for line in package.lines() {
+            let tag = line.trim();
+            if !tag.starts_with("<item ") {
+                continue;
+            }
+            let attribute = |name: &str| {
+                let needle = format!(" {name}=\"");
+                let start = tag.find(&needle).unwrap_or_else(|| panic!("missing {name}: {tag}")) + needle.len();
+                let rest = &tag[start..];
+                rest[..rest.find('"').unwrap()].to_string()
+            };
+            items.push((attribute("id"), attribute("href")));
+        }
+        let id_for = |href: &str| {
+            items
+                .iter()
+                .find(|(_, item_href)| item_href == href)
+                .map(|(id, _)| id.as_str())
+                .unwrap_or_else(|| panic!("manifest item for {href} is missing: {items:?}"))
+        };
+        assert_eq!(id_for("image/0001.png"), "img0001");
+        assert_eq!(id_for("image/0003.png"), "img0003");
+        assert_eq!(id_for("style/vertical_font.css"), "asset0003");
+        assert_eq!(id_for("fonts/DMincho.ttf"), "asset0004");
+        let mut ids = std::collections::HashSet::new();
+        for (id, href) in &items {
+            assert!(
+                ids.insert(id.as_str()),
+                "duplicate manifest id {id} for {href}: {items:?}"
+            );
+        }
+    }
+
     /// ローカル入力の挿絵は小説フォルダ (入力テキストの親) の中だけを読む。
     /// 上流 HTML 由来の `../`・絶対パス・ドライブ/UNC 接頭辞は、実在しても
     /// 読まない (EPUB へ小説フォルダ外のファイルを取り込ませない)。
