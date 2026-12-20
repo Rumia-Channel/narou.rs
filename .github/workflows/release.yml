@@ -99,6 +99,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-updater-${{ matrix.os }}-${{ matrix.target }}
+          save-if: false
       - &shared-cache
         uses: ./.github/actions/setup-sccache
         with:
@@ -159,6 +160,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - *shared-cache
       - uses: actions/setup-node@v5
         with:
@@ -315,6 +319,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.variant }}
+          save-if: false
       - *shared-cache
 
       - name: Add Rust target

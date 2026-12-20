@@ -45,6 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-release
+          save-if: false
       - uses: ./.github/actions/setup-sccache
         with:
           url: ${{ secrets.WEBDAV_URL }}
