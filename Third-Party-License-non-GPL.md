@@ -71,7 +71,7 @@ the time of this audit.
 
 | Dependency | Version req | License |
 | --- | --- | --- |
-| aozora_epub3_lite (`lite` feature only) | ^0.2.1 | GPL-3.0-only |
+| aozora_epub3_lite (`lite` feature only) | ^0.2.2 | GPL-3.0-only |
 | argon2 | ^0.6 | MIT OR Apache-2.0 |
 | async-compression | ^0.4 | MIT OR Apache-2.0 |
 | async_zip | ^0.0.19 | MIT |
@@ -150,7 +150,7 @@ dependency).
 
 | License | Used by |
 | --- | ---: |
-| MIT License | 341 |
+| MIT License | 346 |
 | Unicode License v3 | 20 |
 | Apache License 2.0 | 9 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 7 |
@@ -1339,7 +1339,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.7.3
+- narou_rs 0.7.4
 
 ```text
 BSD 2-Clause License
@@ -2248,7 +2248,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- lettre 0.11.24
+- lettre 0.11.26
 
 ```text
 Copyright (c) 2014-2024 Alexis Mousset <contact@amousset.me>
@@ -3413,7 +3413,7 @@ THE SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- cookie 0.18.3
+- cookie 0.18.4
 
 ```text
 Copyright (c) 2017 Sergio Benitez
@@ -5822,37 +5822,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### MIT License (`MIT`)
 
 Used by:
-- async_zip 0.0.19
-
-```text
-MIT License
-
-Copyright (c) 2021 Harry
-Copyright (c) 2023 Cognite AS
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License (`MIT`)
-
-Used by:
 - psl-types 2.0.11
 
 ```text
@@ -5883,7 +5852,7 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
-- email-encoding 0.4.3
+- email-encoding 0.4.4
 
 ```text
 MIT License
@@ -6061,7 +6030,12 @@ Used by:
 - windows-result 0.4.1
 - windows-strings 0.5.1
 - windows-sys 0.101.0
+- windows-sys 0.52.0
 - windows-sys 0.61.2
+- windows-targets 0.52.6
+- windows_aarch64_msvc 0.52.6
+- windows_x86_64_gnu 0.52.6
+- windows_x86_64_msvc 0.52.6
 
 ```text
 MIT License
@@ -6311,6 +6285,37 @@ SOFTWARE.
 ### MIT License (`MIT`)
 
 Used by:
+- async_zip 0.0.19
+
+```text
+MIT License
+
+Copyright (c) 2021 Harry
+Copyright (c) 2023 Cognite AS
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+```
+
+### MIT License (`MIT`)
+
+Used by:
 - adler2 2.0.1
 - atomic-waker 1.1.2
 - ctrlc 3.5.3
@@ -6328,17 +6333,17 @@ Used by:
 - pest_meta 2.9.7
 - pest_stack_guard 1.0.1
 - pin-project-internal 1.2.0
-- pin-project-lite 0.2.18
+- pin-project-lite 0.2.19
 - pin-project 1.2.0
 - portable-atomic 1.15.0
 - proc-macro2 1.0.107
 - quote 1.0.47
 - rustix 1.1.6
 - rustversion 1.0.23
-- serde 1.0.229
-- serde_core 1.0.229
-- serde_derive 1.0.229
-- serde_json 1.0.154
+- serde 1.0.230
+- serde_core 1.0.230
+- serde_derive 1.0.230
+- serde_json 1.0.157
 - serde_path_to_error 0.1.20
 - serde_yaml 0.9.34+deprecated
 - syn 2.0.119
