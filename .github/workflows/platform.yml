@@ -96,6 +96,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - &shared-cache
         uses: ./.github/actions/setup-sccache
         with:
@@ -145,6 +148,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.task }}
+          save-if: false
       - *shared-cache
       - if: matrix.task == 'check'
         run: cargo check --workspace --all-targets
@@ -170,6 +174,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - *shared-cache
       - &get-codec
         uses: actions/download-artifact@v7
@@ -200,6 +207,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - *shared-cache
       - *get-codec
       - uses: actions/setup-node@v5
@@ -244,6 +254,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: gpl
+          save-if: false
       - *shared-cache
       - *get-codec
       - run: cargo test -p narou_rs --lib --test virtual_novel --features lite
@@ -264,6 +275,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - *shared-cache
       - run: cargo check -p narou_rs --target wasm32-unknown-unknown --no-default-features --features worker-runtime
       - run: cargo check --locked -p narou_worker --target wasm32-unknown-unknown
@@ -277,6 +291,9 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - *shared-cache
       - run: |
           cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
@@ -297,6 +314,9 @@ jobs:
       - uses: actions/checkout@v5
       - *wasm-toolchain
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - *shared-cache
       - *node
       - *get-codec
@@ -558,6 +578,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cargo-about
+          save-if: false
       - *shared-cache
       - run: cargo install cargo-about --locked --features cli --version "$CARGO_ABOUT_VERSION"
         env:

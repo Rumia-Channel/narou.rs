@@ -47,6 +47,9 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Saves run in parallel and trigger cache API rate-limit annotations.
+          save-if: false
       - uses: actions/setup-node@v5
         with:
           node-version: "24"
