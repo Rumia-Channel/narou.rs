@@ -33,7 +33,7 @@ pub(super) enum RecordMutation<'a> {
         candidate: &'a str,
     },
     VirtualFences(&'a [WriteFence]),
-    ExistingRow { fence: &'a WriteFence, id: NovelId },
+    ExistingRow { fence: &'a WriteFence },
     UpdateChecked { fence: &'a WriteFence, id: NovelId },
 }
 

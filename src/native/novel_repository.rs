@@ -42,6 +42,28 @@ fn require_record_origin(record:&NovelRecord,fences:&[crate::platform::WriteFenc
     if !fences.iter().any(|fence|keys.prefix().as_ref()==fence.prefix.as_ref().trim_end_matches('/')){return Err(NarouError::Platform("record origin outside captured fence".into()));}Ok(())
 }
 
+/// Run a read-only native SQLite query on a pooled WAL reader. Returns
+/// `Ok(None)` when the fast path does not apply (YAML mode, compat mode,
+/// pending transfer metadata, no read pool, or pool failure) so the caller
+/// falls back to the compatibility-locked writer path.
+fn with_native_sqlite_reader<T>(operation: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<Option<T>> {
+    let Ok(inventory) = crate::db::inventory::Inventory::with_default_root() else { return Ok(None); };
+    let narou_dir = inventory.root_dir().join(".narou");
+    if narou_dir.join("transfer").join("metadata-pending").try_exists().unwrap_or(true) {
+        return Ok(None);
+    }
+    if crate::native::sqlite::state::read_mode(&narou_dir) != crate::native::sqlite::state::StorageMode::Sqlite {
+        return Ok(None);
+    }
+    let Some(state) = crate::native::sqlite::state::active_for(&narou_dir) else { return Ok(None); };
+    let Some(pool) = state.read_pool() else { return Ok(None); };
+    let Some(reader) = pool.try_checkout() else { return Ok(None); };
+    if state.compat_now_with_connection(&reader) {
+        return Ok(None);
+    }
+    operation(&reader).map(Some)
+}
+
 #[path="novel_repository_creation.rs"]
 mod creation;
 
@@ -61,9 +83,10 @@ impl NativeNovelRepository {
     pub fn new() -> Self {
         Self
     }
-    pub fn get_current_sync(&self,id:NovelId)->Result<Option<NovelRecord>>{crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::point_snapshot_conn(connection,id),None=>Ok(inventory.read_novel_records()?.get(&id.0).cloned())}))}
-    pub fn get_many_current_sync(&self,ids:&[NovelId])->Result<Vec<Option<NovelRecord>>>{if ids.is_empty(){return Ok(Vec::new());}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::many_snapshot_conn(connection,ids),None=>{let records=inventory.read_novel_records()?;Ok(ids.iter().map(|id|records.get(&id.0).cloned()).collect())}}))}
-    pub fn query_current_sync(&self,query:&NovelQuery)->Result<Vec<NovelRecord>>{crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::query_snapshot_conn(connection,query),None=>Ok(crate::platform::repository::query_records(inventory.read_novel_records()?.values(),query))}))}
+    pub fn get_current_sync(&self,id:NovelId)->Result<Option<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::point_snapshot_conn(conn,id))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::point_snapshot_conn(connection,id),None=>Ok(inventory.read_novel_records()?.get(&id.0).cloned())}))}
+    pub fn get_many_current_sync(&self,ids:&[NovelId])->Result<Vec<Option<NovelRecord>>>{if ids.is_empty(){return Ok(Vec::new());}
+        if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::many_snapshot_conn(conn,ids))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::many_snapshot_conn(connection,ids),None=>{let records=inventory.read_novel_records()?;Ok(ids.iter().map(|id|records.get(&id.0).cloned()).collect())}}))}
+    pub fn query_current_sync(&self,query:&NovelQuery)->Result<Vec<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::query_snapshot_conn(conn,query))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::query_snapshot_conn(connection,query),None=>Ok(crate::platform::repository::query_records(inventory.read_novel_records()?.values(),query))}))}
 
     /// Metadata-only list snapshots share the publication/compatibility lock
     /// order so neither SQLite nor YAML/compat mode needs per-novel reader
@@ -72,6 +95,31 @@ impl NativeNovelRepository {
         &self,
         query: &NovelQuery,
     ) -> Result<Option<crate::platform::repository::NovelMetadataPage>> {
+        // Native SQLite fast path: a WAL read-only snapshot on the read pool,
+        // bypassing the writer mutex and the compatibility file-lock ritual
+        // once the database is confirmed to be the non-compat authority.
+        if let Some(page) = with_native_sqlite_reader(|connection| {
+            let transaction = rusqlite::Transaction::new_unchecked(
+                connection, rusqlite::TransactionBehavior::Deferred,
+            ).map_err(crate::native::sqlite::sqlite_error)?;
+            use rusqlite::OptionalExtension;
+            let raw: String = transaction.query_row(
+                "SELECT value_yaml FROM app_state WHERE scope='inv' AND key='freeze'",
+                [], |row| row.get(0),
+            ).optional().map_err(crate::native::sqlite::sqlite_error)?.unwrap_or_default();
+            let frozen: std::collections::HashMap<i64, serde_yaml::Value> = if raw.is_empty() {
+                Default::default()
+            } else {
+                serde_yaml::from_str(&raw)?
+            };
+            let page = crate::native::sqlite::SqliteNovelRepository::metadata_page_snapshot_conn(
+                &transaction, query, frozen.into_keys().collect(),
+            )?;
+            transaction.commit().map_err(crate::native::sqlite::sqlite_error)?;
+            Ok(page)
+        })? {
+            return Ok(Some(page));
+        }
         crate::db::with_database(|db| db.with_library_metadata_snapshot(|inventory, connection| {
             if let Some(connection) = connection && !db.metadata_is_yaml_in_snapshot(Some(connection)) {
                 let transaction = rusqlite::Transaction::new_unchecked(
@@ -154,10 +202,10 @@ impl NativeNovelRepository {
             }))
         }))
     }
-    pub fn find_by_toc_url_current_sync(&self,url:&str)->Result<Option<NovelRecord>>{crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::url_snapshot_conn(connection,url);}let folded=crate::db::novel_codec::fold(url);Ok(inventory.read_novel_records()?.values().find(|record|crate::db::novel_codec::fold(&record.toc_url)==folded).cloned())}))}
-    pub fn find_by_storage_prefix_current_sync(&self,prefix:&crate::platform::ObjectKey)->Result<Option<NovelRecord>>{crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::prefix_snapshot_conn(connection,prefix);}for record in inventory.read_novel_records()?.values(){let keys=crate::platform::NovelObjectKeys::new(&record.sitename,&record.file_title,record.use_subdirectory)?;if keys.prefix()==prefix{return Ok(Some(record.clone()));}}Ok(None)}))}
-    pub fn find_by_title_current_sync(&self,title:&str)->Result<Option<NovelRecord>>{crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::title_snapshot_conn(connection,title);}let folded=crate::db::novel_codec::fold(title);Ok(inventory.read_novel_records()?.values().find(|record|crate::db::novel_codec::fold(&record.title)==folded).cloned())}))}
-    pub fn find_by_ncode_current_sync(&self,ncode:&str)->Result<Option<NovelRecord>>{crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::ncode_snapshot_conn(connection,ncode);}let folded=crate::db::novel_codec::fold(ncode);let suffix=format!("/{folded}");Ok(inventory.read_novel_records()?.values().find(|record|record.ncode.as_deref().is_some_and(|value|crate::db::novel_codec::fold(value)==folded)||crate::db::novel_codec::fold(&record.toc_url).trim_end_matches('/').ends_with(&suffix)).cloned())}))}
+    pub fn find_by_toc_url_current_sync(&self,url:&str)->Result<Option<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::url_snapshot_conn(conn,url))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::url_snapshot_conn(connection,url);}let folded=crate::db::novel_codec::fold(url);Ok(inventory.read_novel_records()?.values().find(|record|crate::db::novel_codec::fold(&record.toc_url)==folded).cloned())}))}
+    pub fn find_by_storage_prefix_current_sync(&self,prefix:&crate::platform::ObjectKey)->Result<Option<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::prefix_snapshot_conn(conn,prefix))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::prefix_snapshot_conn(connection,prefix);}for record in inventory.read_novel_records()?.values(){let keys=crate::platform::NovelObjectKeys::new(&record.sitename,&record.file_title,record.use_subdirectory)?;if keys.prefix()==prefix{return Ok(Some(record.clone()));}}Ok(None)}))}
+    pub fn find_by_title_current_sync(&self,title:&str)->Result<Option<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::title_snapshot_conn(conn,title))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::title_snapshot_conn(connection,title);}let folded=crate::db::novel_codec::fold(title);Ok(inventory.read_novel_records()?.values().find(|record|crate::db::novel_codec::fold(&record.title)==folded).cloned())}))}
+    pub fn find_by_ncode_current_sync(&self,ncode:&str)->Result<Option<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::ncode_snapshot_conn(conn,ncode))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|{if let Some(connection)=connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){return crate::native::sqlite::SqliteNovelRepository::ncode_snapshot_conn(connection,ncode);}let folded=crate::db::novel_codec::fold(ncode);let suffix=format!("/{folded}");Ok(inventory.read_novel_records()?.values().find(|record|record.ncode.as_deref().is_some_and(|value|crate::db::novel_codec::fold(value)==folded)||crate::db::novel_codec::fold(&record.toc_url).trim_end_matches('/').ends_with(&suffix)).cloned())}))}
 
     /// Synchronous entry points for native-only callers (CLI commands).
     /// These never spawn blocking work — they lock the shared database
@@ -234,6 +282,7 @@ impl NativeNovelRepository {
         after_id: Option<NovelId>,
         limit: usize,
     ) -> Result<Vec<NovelId>> {
+        if let Some(result) = with_native_sqlite_reader(|conn| crate::native::sqlite::SqliteNovelRepository::scan_snapshot_conn(conn, filter, after_id, limit))? { return Ok(result); }
         crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){
             Some(connection)=>crate::native::sqlite::SqliteNovelRepository::scan_snapshot_conn(connection,filter,after_id,limit),
             None=>{let after=after_id.map_or(i64::MIN,|id|id.0);Ok(inventory.read_novel_records()?.values().filter(|record|record.id>after&&record_matches_filter(record,filter)).take(limit).map(|record|NovelId(record.id)).collect())}
@@ -241,6 +290,7 @@ impl NativeNovelRepository {
     }
 
     pub fn count_sync(&self, filter: &NovelFilter) -> Result<u64> {
+        if let Some(result) = with_native_sqlite_reader(|conn| crate::native::sqlite::SqliteNovelRepository::count_snapshot_conn(conn, filter))? { return Ok(result); }
         crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::count_snapshot_conn(connection,filter),None=>Ok(inventory.read_novel_records()?.values().filter(|record|record_matches_filter(record,filter)).count() as u64)}))
     }
 
@@ -781,5 +831,50 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(records.len(), 32);
+    }
+
+    #[test]
+    fn native_sqlite_reads_use_wal_pool_while_writer_is_uncommitted() {
+        let _global = crate::test_support::global_state_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::set_current_dir_for_test(temp.path());
+        crate::native::sqlite::state::write_mode(
+            &temp.path().join(".narou"),
+            crate::native::sqlite::state::StorageMode::Sqlite,
+        ).unwrap();
+        let mut slot = db::DATABASE.lock();
+        let previous = slot.take();
+        drop(slot);
+        let _guard = DatabaseGuard(previous);
+        db::init_database().unwrap();
+        db::with_database_mut(|db| {
+            db.update_records(|mut records| {
+                records.insert(1, sample_record(1));
+                Ok((records, ()))
+            })
+        }).unwrap();
+        let state = crate::native::sqlite::state::active_for(&temp.path().join(".narou")).unwrap();
+        let conn = state.conn_ref().clone();
+        let mut writer = conn.lock();
+        let transaction = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        transaction.execute("UPDATE novels SET title = 'uncommitted' WHERE id = 1", []).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = NativeNovelRepository::new().get_current_sync(crate::platform::NovelId(1));
+            let _ = done_tx.send(result.map(|record| record.map(|record| record.title)));
+        });
+        let result = done_rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("native SQLite read must use the WAL reader pool instead of waiting for the writer mutex");
+        assert_eq!(result.unwrap().as_deref(), Some("title-1"));
+        drop(transaction);
+        drop(writer);
+        reader.join().unwrap();
+        let page = NativeNovelRepository::new().metadata_page_snapshot_sync(
+            &NovelQuery::page(NovelFilter::all(), Default::default(), 0, 10),
+        ).unwrap().unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].title, "title-1");
+        assert_eq!(page.records_total, 1);
+        assert_eq!(page.records_filtered, 1);
     }
 }

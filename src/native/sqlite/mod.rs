@@ -1,15 +1,18 @@
 //! Native SQLite storage engine (P1 of the SQLite migration plan).
 //!
-//! Statements come from `crate::db::novel_query` and the record codec from
-//! `crate::db::novel_codec` — both shared with the Worker D1 adapter, so the
-//! WHERE/sort/status/sequence rules cannot drift; this module supplies the
-//! connection handling and the driver bind conversions.
+//! Native SQLite owns its connection profiles, WAL read-only pool, direct
+//! positional row codec and prepared-statement fast paths. The Worker D1
+//! adapter keeps its own column-name codec and runtime; only the semantic
+//! query builder (`db::novel_query`) and schema contracts are shared.
 //!
-//! Connection policy: WAL journal, bounded `busy_timeout` (30s), `foreign_keys = ON`.
-//! Every trait call runs on a blocking thread (`tokio::task::spawn_blocking`)
-//! because the trait is async only for D1 symmetry.
+//! Connection policy lives in `config`: one WAL writer with bounded
+//! `busy_timeout` (30s), `synchronous=NORMAL`, `temp_store=MEMORY`, a larger
+//! page cache, best-effort `mmap_size` and a 128-entry prepared-statement
+//! cache. Native reads borrow pooled read-only WAL connections so they never
+//! wait behind the writer mutex; any pool failure falls back to the writer.
 
 pub mod bulk;
+pub(crate) mod config;
 pub mod content;
 pub mod export_yaml;
 pub mod freeze_repair;
@@ -18,9 +21,11 @@ pub mod object_store;
 mod migrations;
 pub mod state;
 mod record_map;
+mod read_pool;
 mod repository;
 
 pub use repository::{SqliteFreezeStore, SqliteNovelRepository};
+pub(crate) use read_pool::{ReadPool, READ_POOL_SIZE};
 
 use std::sync::Arc;
 
@@ -30,7 +35,9 @@ use rusqlite::Connection;
 use crate::error::{NarouError, Result};
 
 pub(crate) const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
-pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = -16384;
+pub(crate) const SQLITE_CACHE_SIZE_KIB: i64 = -32768;
+pub(crate) const SQLITE_READER_CACHE_SIZE_KIB: i64 = -16384;
+pub(crate) const SQLITE_STATEMENT_CACHE_CAPACITY: usize = 128;
 /// How long native connections wait for another process to release a write
 /// lock. Web jobs and the server keep independent connections to the same
 /// library, and a slow disk (exFAT HDD) can hold a transaction for seconds.
@@ -41,20 +48,7 @@ pub(crate) const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration:
 pub fn open(path: &std::path::Path) -> Result<Arc<Mutex<Connection>>> {
     let mut conn = Connection::open(path)
         .map_err(|error| NarouError::Platform(format!("sqlite open: {error}")))?;
-    // Configure the wait budget first: journal/migration pragmas below are
-    // writes too and must not fail immediately under a concurrent writer.
-    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)
-        .map_err(sqlite_error)?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(sqlite_error)?;
-    conn.pragma_update(None, "journal_size_limit", SQLITE_JOURNAL_SIZE_LIMIT_BYTES)
-        .map_err(sqlite_error)?;
-    conn.pragma_update(None, "cache_size", SQLITE_CACHE_SIZE_KIB)
-        .map_err(sqlite_error)?;
-    conn.pragma_update(None, "synchronous", "NORMAL")
-        .map_err(sqlite_error)?;
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(sqlite_error)?;
+    config::configure_writer(&mut conn)?;
     migrations::apply(&mut conn)?;
     Ok(Arc::new(Mutex::new(conn)))
 }
@@ -63,8 +57,7 @@ pub fn open(path: &std::path::Path) -> Result<Arc<Mutex<Connection>>> {
 /// tests and dual-run comparisons.
 pub fn open_in_memory() -> Result<Arc<Mutex<Connection>>> {
     let mut conn = Connection::open_in_memory().map_err(sqlite_error)?;
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(sqlite_error)?;
+    config::configure_in_memory(&conn)?;
     migrations::apply(&mut conn)?;
     Ok(Arc::new(Mutex::new(conn)))
 }

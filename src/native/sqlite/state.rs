@@ -35,7 +35,7 @@ pub(crate) fn transfer_commit_receipt_before_open(narou_dir:&Path,key:&str)->Res
     let path=narou_dir.join(DB_FILE_NAME);
     match std::fs::metadata(&path){Ok(_)=>{},Err(error)if error.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(error)=>return Err(error.into())}
     let connection=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(super::sqlite_error)?;
-    connection.busy_timeout(super::SQLITE_BUSY_TIMEOUT).map_err(super::sqlite_error)?;
+    super::config::configure_reader(&connection)?;
     let present:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='transfer_backend_marks')",[],|row|row.get(0)).map_err(super::sqlite_error)?;
     if !present{return Ok(None);}
     connection.query_row("SELECT value FROM transfer_backend_marks WHERE key=?1",[key],|row|row.get(0)).optional().map_err(super::sqlite_error)
@@ -44,6 +44,10 @@ pub(crate) fn transfer_commit_receipt_before_open(narou_dir:&Path,key:&str)->Res
 #[derive(Clone)]
 pub struct StateDb {
     conn: Arc<Mutex<Connection>>,
+    /// Native read-only pool over the same database file. WAL readers run
+    /// concurrently with the single writer connection; `None` only for
+    /// handles whose database is not poolable.
+    readers: Option<Arc<super::ReadPool>>,
     /// The `.narou` directory this handle owns.
     pub(crate) narou_dir: PathBuf,
 }
@@ -103,7 +107,7 @@ impl StateDb {
         Self::compat_database_flag(&self.conn.lock())
     }
     fn compat_file_flag(&self)->Option<bool>{self.legacy_path("inv","local_setting").and_then(|path|std::fs::read_to_string(path).ok()).and_then(|content|compat_flag_in_yaml(&content))}
-    fn compat_database_flag(connection:&Connection)->bool{connection.query_row("SELECT value_yaml FROM app_state WHERE scope='inv' AND key='local_setting'",[],|row|row.get::<_,String>(0)).ok().and_then(|yaml|compat_flag_in_yaml(&yaml)).unwrap_or(false)}
+    fn compat_database_flag(connection:&Connection)->bool{connection.prepare_cached("SELECT value_yaml FROM app_state WHERE scope='inv' AND key='local_setting'").ok().and_then(|mut statement|statement.query_row([],|row|row.get::<_,String>(0)).ok()).and_then(|yaml|compat_flag_in_yaml(&yaml)).unwrap_or(false)}
     /// Same authority while the caller already holds the primary connection.
     pub(crate) fn compat_now_with_connection(&self,connection:&Connection)->bool{self.compat_file_flag().unwrap_or_else(||Self::compat_database_flag(connection))}
 
@@ -112,7 +116,7 @@ impl StateDb {
     pub(crate) fn get_raw_db(&self, scope: &str, key: &str) -> Result<Option<String>> {
         let conn = self.conn.lock();
         let mut statement = conn
-            .prepare("SELECT value_yaml FROM app_state WHERE scope = ? AND key = ?")
+            .prepare_cached("SELECT value_yaml FROM app_state WHERE scope = ? AND key = ?")
             .map_err(super::sqlite_error)?;
         let mut rows = statement
             .query(rusqlite::params![scope, key])
@@ -483,7 +487,7 @@ impl StateDb {
     pub fn scope_entries(&self, scope: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock();
         let mut statement = conn
-            .prepare("SELECT key, value_yaml FROM app_state WHERE scope = ? ORDER BY key")
+            .prepare_cached("SELECT key, value_yaml FROM app_state WHERE scope = ? ORDER BY key")
             .map_err(super::sqlite_error)?;
         let rows = statement
             .query_map([scope], |row| {
@@ -500,10 +504,12 @@ impl StateDb {
     pub fn is_fresh(&self) -> Result<bool> {
         let conn = self.conn.lock();
         let novels: i64 = conn
-            .query_row("SELECT COUNT(*) FROM novels", [], |row| row.get(0))
+            .prepare_cached("SELECT COUNT(*) FROM novels").map_err(super::sqlite_error)?
+            .query_row([], |row| row.get(0))
             .map_err(super::sqlite_error)?;
         let states: i64 = conn
-            .query_row("SELECT COUNT(*) FROM app_state", [], |row| row.get(0))
+            .prepare_cached("SELECT COUNT(*) FROM app_state").map_err(super::sqlite_error)?
+            .query_row([], |row| row.get(0))
             .map_err(super::sqlite_error)?;
         Ok(novels == 0 && states == 0)
     }
@@ -520,6 +526,12 @@ impl StateDb {
 
     pub fn conn_ref(&self) -> &Arc<Mutex<Connection>> {
         &self.conn
+    }
+
+    /// Native read-only pool for WAL snapshot reads. Callers fall back to the
+    /// writer connection when this is absent or a checkout fails.
+    pub(crate) fn read_pool(&self) -> Option<Arc<super::ReadPool>> {
+        self.readers.clone()
     }
 
     /// 呼び出し側のトランザクション内で管理状態を読む。
@@ -590,8 +602,9 @@ fn read_legacy_file(path: &Path) -> Result<Option<String>> {
 
 fn read_state_row(conn: &Connection, scope: &str, key: &str) -> Result<Option<String>> {
     use rusqlite::OptionalExtension;
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT value_yaml FROM app_state WHERE scope = ? AND key = ?",
+    ).map_err(super::sqlite_error)?.query_row(
         rusqlite::params![scope, key], |row| row.get(0),
     ).optional().map_err(super::sqlite_error)
 }
@@ -843,22 +856,12 @@ pub fn configure(narou_dir: &Path) -> Result<StateDb> {
     restrict_sqlite_permissions(&database);
     // Busy budget first: the journal and migration pragmas below can hit a
     // concurrent writer while another Web job is finishing its transaction.
-    conn.busy_timeout(super::SQLITE_BUSY_TIMEOUT)
-        .map_err(super::sqlite_error)?;
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .map_err(super::sqlite_error)?;
-    conn.pragma_update(None, "journal_size_limit", super::SQLITE_JOURNAL_SIZE_LIMIT_BYTES)
-        .map_err(super::sqlite_error)?;
-    conn.pragma_update(None, "cache_size", super::SQLITE_CACHE_SIZE_KIB)
-        .map_err(super::sqlite_error)?;
-    conn.pragma_update(None, "synchronous", "NORMAL")
-        .map_err(super::sqlite_error)?;
-    conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(super::sqlite_error)?;
+    super::config::configure_writer(&mut conn)?;
     super::migrations::apply(&mut conn)?;
 
     let state = StateDb {
         conn: Arc::new(Mutex::new(conn)),
+        readers: Some(super::ReadPool::new(database.clone(), super::READ_POOL_SIZE)),
         narou_dir: narou_dir.to_path_buf(),
     };
     state.with_compat_lock(|| {

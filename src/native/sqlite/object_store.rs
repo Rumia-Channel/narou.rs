@@ -51,6 +51,8 @@ pub(crate) const OBJECT_CHUNK_BYTES: usize = 512 * 1024;
 #[derive(Debug, Clone)]
 pub struct SqliteObjectStore {
     conn: Arc<Mutex<Connection>>,
+    /// Native WAL read-only pool; `None` in tests/in-memory stores.
+    readers: Option<Arc<super::ReadPool>>,
     mirror: NativeObjectStore,
     /// 実ファイルのミラーを書くか (`sqlite.mirror-files=false` で無効)。
     /// 無効時は読み書きが SQLite だけで完結する。
@@ -64,6 +66,25 @@ impl SqliteObjectStore {
     pub(crate) fn namespace_state_locked(&self,prefix:&ObjectPrefix)->Result<(GateInfo,String)>{let connection=self.conn.lock();let info=Self::gate_info_conn(&connection,prefix)?;let origin=connection.query_row("SELECT origin_url_fold FROM novel_access_gates WHERE prefix=?",[prefix.as_ref().trim_end_matches('/')],|row|row.get(0)).map_err(super::sqlite_error)?;Ok((info,origin))}
     pub fn new(conn: Arc<Mutex<Connection>>, mirror: NativeObjectStore) -> Self {
         Self::with_mirror_files(conn, mirror, crate::native::sqlite::state::mirror_files_enabled())
+    }
+
+    /// Attach the native read-only pool for metadata/content reads. Writes
+    /// always use the single writer connection.
+    pub(crate) fn with_read_pool(mut self, readers: Option<Arc<super::ReadPool>>) -> Self {
+        self.readers = readers;
+        self
+    }
+
+    /// Run a read-only SQLite operation on a pooled WAL reader, falling back
+    /// to the writer connection when the pool is absent or saturated.
+    pub(crate) fn with_read_connection<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        if let Some(pool) = &self.readers
+            && let Some(reader) = pool.try_checkout()
+        {
+            return operation(&reader);
+        }
+        let conn = self.conn.lock();
+        operation(&conn)
     }
 
     /// 実ファイルのミラーが置かれるルート (`小説データ/`)。
@@ -85,13 +106,14 @@ impl SqliteObjectStore {
     ) -> Self {
         Self {
             conn,
+            readers: None,
             mirror,
             mirror_files,
             stage_leases: Arc::new(crate::platform::staging::StageLeaseCache::default()),
         }
     }
 
-    fn has_promoted_reference(conn:&Connection,key:&ObjectKey)->Result<bool>{conn.query_row("SELECT EXISTS(SELECT 1 FROM transfer_object_refs WHERE object_key=?)",[key.as_ref()],|row|row.get(0)).map_err(super::sqlite_error)}
+    fn has_promoted_reference(conn:&Connection,key:&ObjectKey)->Result<bool>{conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM transfer_object_refs WHERE object_key=?)").map_err(super::sqlite_error)?.query_row([key.as_ref()],|row|row.get(0)).map_err(super::sqlite_error)}
     pub fn open_leased_asset<'a>(&'a self,prefix:&'a ObjectPrefix,lease:&'a GateLease,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<(ObjectMetadata,AssetStream)>>>{Box::pin(async move{
         if !prefix.matches(key){return Err(NarouError::Platform("reader key outside novel".into()));}
         run_scoped_blocking(||self.with_reader_transaction(prefix,lease,|conn|self.open_asset_in_connection(conn,key,range)))
@@ -110,7 +132,7 @@ impl SqliteObjectStore {
     })}
     /// Whether `key` is backed by a canonical reference. Cheap existence probe;
     /// an existence answer is correct even without the caller's lock.
-    pub fn has_remote_reference(&self,key:&ObjectKey)->Result<bool>{Self::has_promoted_reference(&self.conn.lock(),key)}
+    pub fn has_remote_reference(&self,key:&ObjectKey)->Result<bool>{self.with_read_connection(|conn|Self::has_promoted_reference(conn,key))}
 
     fn now_rfc3339() -> String {
         chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
@@ -144,10 +166,10 @@ impl SqliteObjectStore {
     }
 
     fn stat_blocking(&self, key: &ObjectKey) -> Result<Option<ObjectMetadata>> {
-        let conn = self.conn.lock();
-        let physical=resolve_payload_key(&conn,key)?;
+        self.with_read_connection(|conn| {
+        let physical=resolve_payload_key(conn,key)?;
         let mut statement = conn
-            .prepare("SELECT size, content_type, updated_at FROM objects WHERE object_key = ?")
+            .prepare_cached("SELECT size, content_type, updated_at FROM objects WHERE object_key = ?")
             .map_err(super::sqlite_error)?;
         let mut rows = statement
             .query(rusqlite::params![physical.as_ref()])
@@ -169,6 +191,7 @@ impl SqliteObjectStore {
             }
             None => Ok(None),
         }
+        })
     }
 
     /// Read the full payload from SQLite. Returns `Ok(None)` when the key is
@@ -179,10 +202,7 @@ impl SqliteObjectStore {
     /// and CRC verification of (potentially large) payloads happen after it is
     /// released, so a read never blocks writers on CPU work.
     fn read_blocking(&self, key: &ObjectKey, limit: Option<u64>) -> Result<Option<Vec<u8>>> {
-        let payload = {
-            let conn = self.conn.lock();
-            read_stored_payload(&conn, key, limit)?
-        };
+        let payload = self.with_read_connection(|conn| read_stored_payload(conn, key, limit))?;
         payload.map(|payload| decode_stored_payload(payload, key, limit)).transpose()
     }
 
@@ -368,8 +388,8 @@ impl SqliteObjectStore {
         let end = prefix_upper_bound(&start);
         let mut keys = Vec::new();
         {
-            let conn = self.conn.lock();
-            let mut statement = conn.prepare(
+            self.with_read_connection(|conn| {
+            let mut statement = conn.prepare_cached(
                 "SELECT object_key FROM native_logical_objects
                  WHERE object_key >= ?1 AND object_key < ?2
                    AND instr(substr(object_key, length(?1) + 1), '/') = 0
@@ -380,6 +400,8 @@ impl SqliteObjectStore {
             for row in rows {
                 keys.push(ObjectKey::try_new(row.map_err(super::sqlite_error)?)?);
             }
+            Ok::<(), NarouError>(())
+            })?;
         }
         keys.extend(self.mirror.list_direct_files(prefix)?);
         keys.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
@@ -398,9 +420,9 @@ impl SqliteObjectStore {
         // SQLite LIMIT -1 means no row limit for a Native-only listing.
         let cap = if paged { (limit + 1) as i64 } else { -1 };
         {
-            let conn = self.conn.lock();
+            self.with_read_connection(|conn| {
             let mut statement = conn
-                .prepare(NATIVE_LIST_PAGE_SQL)
+                .prepare_cached(NATIVE_LIST_PAGE_SQL)
                 .map_err(super::sqlite_error)?;
             let mut rows = statement
                 .query(rusqlite::params![base, lower, upper, request.cursor.as_deref().unwrap_or(""), cap])
@@ -429,6 +451,8 @@ impl SqliteObjectStore {
                     },
                 );
             }
+            Ok::<(), NarouError>(())
+            })?;
         }
         // Filesystem union for keys the database does not know, in *both*
         // mirror modes: that is the same fallback `stat`/`read_small`/
@@ -616,7 +640,7 @@ struct StoredPayload {
 
 fn resolve_payload_key(conn:&Connection,key:&ObjectKey)->Result<ObjectKey>{
     let alias=crate::native::object_store::legacy_flat_key(key)?;
-    let logical=if let Some(alias)=alias{let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM native_logical_objects WHERE object_key=?)",[key.as_ref()],|row|row.get(0)).map_err(super::sqlite_error)?;if exists{key.clone()}else{alias}}else{key.clone()};let key=&logical;
+    let logical=if let Some(alias)=alias{let exists:bool=conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM native_logical_objects WHERE object_key=?)").map_err(super::sqlite_error)?.query_row([key.as_ref()],|row|row.get(0)).map_err(super::sqlite_error)?;if exists{key.clone()}else{alias}}else{key.clone()};let key=&logical;
     // Existing narou.rb layouts sometimes changed only the subtitle part of a
     // section filename. Keep that fallback native-only; normal core paths
     // always use the canonical ObjectKey generated from the TOC. Mirrors
@@ -624,9 +648,9 @@ fn resolve_payload_key(conn:&Connection,key:&ObjectKey)->Result<ObjectKey>{
     // `.../本文/<index> <subtitle>.yaml` resolve to the first stored section
     // that carries the same index.
     let logical=resolve_legacy_section_key(conn,key)?;let key=&logical;
-    let reference:Option<(String,String)>=conn.query_row("SELECT blob_key,blob_generation FROM transfer_object_refs WHERE object_key=? AND backend='d1'",[key.as_ref()],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(super::sqlite_error)?;
+    let reference:Option<(String,String)>=conn.prepare_cached("SELECT blob_key,blob_generation FROM transfer_object_refs WHERE object_key=? AND backend='d1'").map_err(super::sqlite_error)?.query_row([key.as_ref()],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(super::sqlite_error)?;
     let Some((physical,generation))=reference else{return Ok(key.clone());};
-    let current:Option<String>=conn.query_row("SELECT generation FROM objects WHERE object_key=?",[&physical],|row|row.get(0)).optional().map_err(super::sqlite_error)?;
+    let current:Option<String>=conn.prepare_cached("SELECT generation FROM objects WHERE object_key=?").map_err(super::sqlite_error)?.query_row([&physical],|row|row.get(0)).optional().map_err(super::sqlite_error)?;
     if current.as_deref()!=Some(generation.as_str()){return Err(NarouError::Platform("canonical transfer object generation changed".into()));}ObjectKey::try_new(physical)
 }
 
@@ -634,7 +658,7 @@ fn resolve_payload_key(conn:&Connection,key:&ObjectKey)->Result<ObjectKey>{
 /// に正確なキーが無いときだけ、同じ `本文/` 直下の `<index>.yaml` /
 /// `<index> *.yaml` を B-tree 範囲条件で引く。
 fn resolve_legacy_section_key(conn:&Connection,key:&ObjectKey)->Result<ObjectKey>{
-    let exists:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM native_logical_objects WHERE object_key=?)",[key.as_ref()],|row|row.get(0)).map_err(super::sqlite_error)?;
+    let exists:bool=conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM native_logical_objects WHERE object_key=?)").map_err(super::sqlite_error)?.query_row([key.as_ref()],|row|row.get(0)).map_err(super::sqlite_error)?;
     if exists{return Ok(key.clone());}
     let Some((dir,file_name))=key.as_ref().rsplit_once('/')else{return Ok(key.clone());};
     if dir.rsplit('/').next()!=Some("本文"){return Ok(key.clone());}
@@ -644,13 +668,14 @@ fn resolve_legacy_section_key(conn:&Connection,key:&ObjectKey)->Result<ObjectKey
     let exact=format!("{dir}/{index}.yaml");
     let lower=format!("{dir}/{index} ");
     let upper=format!("{dir}/{index}!");
-    let resolved:Option<String>=conn.query_row(
+    let resolved:Option<String>=conn.prepare_cached(
         "SELECT object_key FROM native_logical_objects
          WHERE object_key = ?1
             OR (object_key >= ?2 AND object_key < ?3
                 AND instr(substr(object_key, length(?2) + 1), '/') = 0
                 AND substr(object_key, -5) = '.yaml')
          ORDER BY object_key LIMIT 1",
+    ).map_err(super::sqlite_error)?.query_row(
         rusqlite::params![exact,lower,upper],
         |row|row.get(0),
     ).optional().map_err(super::sqlite_error)?;
@@ -663,7 +688,7 @@ fn read_stored_payload(
     limit: Option<u64>,
 ) -> Result<Option<StoredPayload>> {
     let resolved=resolve_payload_key(conn,key)?;let key=&resolved;
-    let mut statement = conn.prepare(
+    let mut statement = conn.prepare_cached(
         "SELECT data, size, encoding, crc32 FROM objects WHERE object_key = ?",
     ).map_err(super::sqlite_error)?;
     let mut rows = statement.query([key.as_ref()]).map_err(super::sqlite_error)?;
@@ -683,11 +708,11 @@ fn read_stored_payload(
     } else {
         drop(rows);
         drop(statement);
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT data FROM object_chunks WHERE object_key = ? ORDER BY seq",
         ).map_err(super::sqlite_error)?;
         let mut rows = statement.query([key.as_ref()]).map_err(super::sqlite_error)?;
-        let mut data = Vec::new();
+        let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(64 * 1024 * 1024));
         while let Some(row) = rows.next().map_err(super::sqlite_error)? {
             let chunk = row.get_ref(0).map_err(super::sqlite_error)?.as_blob()
                 .map_err(|error| NarouError::Platform(error.to_string()))?;

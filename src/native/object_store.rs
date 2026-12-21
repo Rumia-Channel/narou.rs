@@ -1235,11 +1235,12 @@ impl NativeStore {
         // store variant is chosen.
         crate::native::sqlite::export_yaml::reconcile_cutover_intent(&narou_dir)?;
         if let Some(state) = crate::native::sqlite::state::active_for(&narou_dir) {
+            let readers = state.read_pool();
             return Ok(Self::Sqlite(
                 crate::native::sqlite::object_store::SqliteObjectStore::new(
                     state.conn_ref().clone(),
                     mirror,
-                ),
+                ).with_read_pool(readers),
             ));
         }
         Ok(Self::Fs(mirror))
@@ -1961,7 +1962,7 @@ fn native_db_gate_connection(narou_dir:&Path)->Result<Option<rusqlite::Connectio
     let Some(connection)=connection.take()else{return Ok(None);};
     // Same wait budget as `StateDb::configure`: a short checkpoint or VACUUM
     // must not turn this consult into SQLITE_BUSY.
-    connection.busy_timeout(crate::native::sqlite::SQLITE_BUSY_TIMEOUT).map_err(crate::native::sqlite::sqlite_error)?;
+    crate::native::sqlite::config::configure_aux(&connection)?;
     Ok(Some(connection))
 }
 
@@ -4101,4 +4102,3 @@ mod tests {
         assert!(err.to_string().contains("cyclic native namespace link"), "{err}");
     }
 }
-
