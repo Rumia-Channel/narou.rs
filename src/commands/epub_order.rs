@@ -21,7 +21,7 @@ use narou_rs::error::{NarouError, Result};
 /// 付けて楽観排他する (ずれていればサービス側が競合エラーを返す)。
 pub async fn cmd_epub_order(target: &str, order: Option<&str>, reset: bool) -> Result<()> {
     db::init_database()?;
-    let id = super::resolve_target_to_id(target)
+    let id = super::resolve_target_to_id(target)?
         .ok_or_else(|| NarouError::Database(format!("作品が見つかりません: {target}")))?;
     let inventory = Inventory::with_default_root()?;
     let services =

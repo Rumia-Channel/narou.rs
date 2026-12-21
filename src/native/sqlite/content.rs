@@ -106,7 +106,7 @@ pub type SectionMap = BTreeMap<String, (Option<String>, String)>;
 
 /// Store (or replace) the mirrored section set of one novel.
 pub fn store_sections(conn: &mut Connection, novel_id: i64, sections: &SectionMap) -> Result<()> {
-    let tx = conn.transaction().map_err(sqlite_error)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;
     store_sections_in_tx(&tx, novel_id, sections)?;
     tx.commit().map_err(sqlite_error)
 }

@@ -6,9 +6,8 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
-use fs2::FileExt;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -19,7 +18,6 @@ use crate::error::{NarouError, Result};
 const CACHE_MAX_SIZE: usize = 200;
 const CACHE_TARGET_SIZE: usize = 160;
 pub(crate) const MAX_YAML_SIZE_BYTES: u64 = 256 * 1024 * 1024;
-const STALE_LOCK_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 const PROTECTED_KEYS: &[&str] = &[
     "local_setting",
@@ -432,14 +430,30 @@ where
     if let Some(parent) = lock_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    prune_stale_lock_file(&lock_path)?;
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&lock_path)?;
-    lock_file.lock_exclusive()?;
+    // Never unlink a lock file here: another process may already hold the
+    // old inode while a new opener creates a second file at the same path,
+    // which would let two writers enter this critical section at once.
+    crate::native::fs_retry::lock_with_retry(
+        &lock_file,
+        true,
+        crate::native::fs_retry::OS_LOCK_RETRY_TIMEOUT,
+    )
+    .map_err(|error| {
+        if crate::native::fs_retry::is_lock_contention(&error) {
+            NarouError::Platform(format!(
+                "novel_busy: OS file lock is held: {}",
+                lock_path.display()
+            ))
+        } else {
+            error.into()
+        }
+    })?;
     let result = operation();
     let _ = lock_file.unlock();
     result
@@ -555,41 +569,6 @@ fn lock_file_path(path: &Path) -> PathBuf {
         .join(format!("{filename}.lock"))
 }
 
-fn prune_stale_lock_file(lock_path: &Path) -> Result<()> {
-    let metadata = match fs::metadata(lock_path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(NarouError::Io(e)),
-    };
-    let Ok(modified) = metadata.modified() else {
-        return Ok(());
-    };
-    let Ok(age) = SystemTime::now().duration_since(modified) else {
-        return Ok(());
-    };
-    if age < STALE_LOCK_MAX_AGE {
-        return Ok(());
-    }
-
-    let lock_file = match OpenOptions::new().read(true).write(true).open(lock_path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(NarouError::Io(e)),
-    };
-
-    if lock_file.try_lock_exclusive().is_ok() {
-        let _ = lock_file.unlock();
-        drop(lock_file);
-        match fs::remove_file(lock_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(NarouError::Io(e)),
-        }
-    }
-
-    Ok(())
-}
-
 fn process_write_lock_for(path: &Path) -> Arc<StdMutex<()>> {
     let key = if path.is_absolute() {
         path.to_path_buf()
@@ -653,7 +632,7 @@ mod tests {
 
     use super::{
         CACHE_MAX_SIZE, CACHE_TARGET_SIZE, Inventory, InventoryScope, MAX_YAML_SIZE_BYTES,
-        NarouError, STALE_LOCK_MAX_AGE,
+        NarouError,
     };
 
     fn env_lock() -> &'static Mutex<()> {
@@ -800,18 +779,21 @@ mod tests {
     }
 
     #[test]
-    fn stale_lock_file_is_pruned_before_reuse() {
+    fn stale_lock_file_is_reused_without_unlinking() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
         let narou_dir = root.join(".narou");
         std::fs::create_dir_all(&narou_dir).unwrap();
         let lock_path = narou_dir.join("freeze.yaml.lock");
-        std::fs::write(&lock_path, "").unwrap();
+        // The sentinel proves this exact file stayed in place: unlinking a
+        // lock file that another process may already hold lets a new opener
+        // create a second inode and breaks mutual exclusion.
+        std::fs::write(&lock_path, "sentinel").unwrap();
         let lock_file = OpenOptions::new().write(true).open(&lock_path).unwrap();
         lock_file
             .set_times(
                 std::fs::FileTimes::new()
-                    .set_modified(SystemTime::now() - STALE_LOCK_MAX_AGE - Duration::from_secs(1)),
+                    .set_modified(SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60)),
             )
             .unwrap();
         drop(lock_file);
@@ -829,6 +811,7 @@ mod tests {
             .unwrap();
 
         assert!(lock_path.exists());
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), "sentinel");
         let raw = std::fs::read_to_string(narou_dir.join("freeze.yaml")).unwrap();
         assert!(raw.contains("1: true"));
     }

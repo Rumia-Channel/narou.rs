@@ -416,7 +416,7 @@ impl NovelRepository for SqliteNovelRepository {
 
     fn allocate_id(&self) -> crate::platform::PlatformFuture<'_, Result<crate::platform::NovelIdReservation>> {
         Box::pin(blocking(self.conn.clone(), |conn| {
-            let tx = conn.transaction().map_err(super::sqlite_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
             tx.execute(novel_query::ALLOCATE_STEP_SQL, [])
                 .map_err(super::sqlite_error)?;
             tx.execute(novel_query::ALLOCATE_BUMP_SQL, [])
@@ -445,7 +445,7 @@ impl NovelRepository for SqliteNovelRepository {
             if mutations.is_empty() {
                 return Ok(());
             }
-            let tx = conn.transaction().map_err(super::sqlite_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
             for mutation in mutations {
                 match mutation {
                     NovelMutation::Upsert(record) => upsert_record_conn(&tx, &record)?,
@@ -515,7 +515,7 @@ impl crate::application::novel_actions::FreezeMutationStore for SqliteFreezeStor
             if ids.is_empty() {
                 return Ok(());
             }
-            let tx = conn.transaction().map_err(super::sqlite_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
             for id in &ids {
                 if frozen {
                     tx.execute(

@@ -35,6 +35,7 @@ pub(crate) fn transfer_commit_receipt_before_open(narou_dir:&Path,key:&str)->Res
     let path=narou_dir.join(DB_FILE_NAME);
     match std::fs::metadata(&path){Ok(_)=>{},Err(error)if error.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(error)=>return Err(error.into())}
     let connection=Connection::open_with_flags(&path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(super::sqlite_error)?;
+    connection.busy_timeout(super::SQLITE_BUSY_TIMEOUT).map_err(super::sqlite_error)?;
     let present:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='transfer_backend_marks')",[],|row|row.get(0)).map_err(super::sqlite_error)?;
     if !present{return Ok(None);}
     connection.query_row("SELECT value FROM transfer_backend_marks WHERE key=?1",[key],|row|row.get(0)).optional().map_err(super::sqlite_error)
@@ -757,6 +758,14 @@ pub fn configured_failure(narou_dir: &Path) -> Option<String> {
     OPEN_FAILURES.lock().get(narou_dir).cloned()
 }
 
+/// Configured-SQLite failure for the current library, if its last open
+/// attempt failed. Used by read/write admission to report the real storage
+/// error instead of an empty YAML fallback's "not found".
+pub fn current_configured_failure() -> Option<String> {
+    let inventory = crate::db::inventory::Inventory::with_default_root().ok()?;
+    configured_failure(&inventory.root_dir().join(".narou"))
+}
+
 /// Established handle for this narou root, or `None` when the database was
 /// never configured this process. Unlike `active_for` this never lazily
 /// opens the database, so FS-side gate code can consult live SQL authority
@@ -832,6 +841,10 @@ pub fn configure(narou_dir: &Path) -> Result<StateDb> {
         .map_err(|error| NarouError::Platform(format!("sqlite open: {error}")))?;
     // 既存 DB (と前回の WAL/SHM) は開いた直後に締める。
     restrict_sqlite_permissions(&database);
+    // Busy budget first: the journal and migration pragmas below can hit a
+    // concurrent writer while another Web job is finishing its transaction.
+    conn.busy_timeout(super::SQLITE_BUSY_TIMEOUT)
+        .map_err(super::sqlite_error)?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(super::sqlite_error)?;
     conn.pragma_update(None, "journal_size_limit", super::SQLITE_JOURNAL_SIZE_LIMIT_BYTES)
@@ -841,8 +854,6 @@ pub fn configure(narou_dir: &Path) -> Result<StateDb> {
     conn.pragma_update(None, "synchronous", "NORMAL")
         .map_err(super::sqlite_error)?;
     conn.pragma_update(None, "foreign_keys", "ON")
-        .map_err(super::sqlite_error)?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(super::sqlite_error)?;
     super::migrations::apply(&mut conn)?;
 

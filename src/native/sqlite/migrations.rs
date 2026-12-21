@@ -72,7 +72,7 @@ pub(crate) fn apply(conn: &mut Connection) -> Result<()> {
 }
 
 fn apply_one(conn: &mut Connection, version: i64, sql: &str) -> Result<()> {
-    let tx = conn.transaction().map_err(|error| {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|error| {
         NarouError::Platform(format!("sqlite begin migration {version}: {error}"))
     })?;
     if version == 9 {

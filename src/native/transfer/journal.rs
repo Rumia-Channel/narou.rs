@@ -176,7 +176,7 @@ impl TransferJournal for NativeTransferJournal {
         let mut locks=self.active_locks.lock();if locks.contains_key(&row.session_id.0){return Err(TransferError::Busy{code:"operation_busy",message:"another invocation holds this transfer session".into()});}
         let directory=self.root.join("invocations");fs::create_dir_all(&directory).map_err(TransferError::platform)?;
         let file=fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(directory.join(format!("{}.lock",sha256_hex(row.session_id.0.as_bytes())))).map_err(TransferError::platform)?;
-        fs2::FileExt::try_lock_exclusive(&file).map_err(|error|if error.kind()==std::io::ErrorKind::WouldBlock||error.raw_os_error()==fs2::lock_contended_error().raw_os_error(){TransferError::Busy{code:"operation_busy",message:"another process holds this transfer session".into()}}else{TransferError::platform(error)})?;
+        fs2::FileExt::try_lock_exclusive(&file).map_err(|error|if crate::native::fs_retry::is_lock_contention(&error){TransferError::Busy{code:"operation_busy",message:"another process holds this transfer session".into()}}else{TransferError::platform(error)})?;
         let inserted=self.put("operation",&row.session_id.0,&row.operation_id.0,row,true)?;locks.insert(row.session_id.0.clone(),(file,row.operation_id.clone()));Ok(inserted)
     })}
     fn finish_operation<'a>(&'a self,row:&'a OperationRow)->PlatformFuture<'a,TR<()>>{Box::pin(async move{let result=self.put("operation",&row.session_id.0,&row.operation_id.0,row,false).map(|_|());let mut locks=self.active_locks.lock();if locks.get(&row.session_id.0).is_some_and(|(_,operation)|operation==&row.operation_id){locks.remove(&row.session_id.0);}result})}
@@ -251,4 +251,3 @@ pub(crate) fn sanitize_control_snapshot(connection:&mut Connection)->crate::erro
 #[cfg(test)]
 #[path="journal_tests.rs"]
 mod tests;
-

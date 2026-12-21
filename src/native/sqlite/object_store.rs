@@ -243,7 +243,7 @@ impl SqliteObjectStore {
         let (stored, encoding) = crate::platform::compress_object_payload(data);
         let crc32 = crate::platform::object_crc32(data) as i64;
         let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(super::sqlite_error)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
         let updated_at = Self::now_rfc3339();
         insert_stored_object(
             &tx,
@@ -294,7 +294,7 @@ impl SqliteObjectStore {
         }
 
         let mut conn = self.conn.lock();
-        let tx = conn.transaction().map_err(super::sqlite_error)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
         if base.is_empty() {
             tx.execute("DELETE FROM transfer_object_refs",[]).map_err(super::sqlite_error)?;
             tx.execute("DELETE FROM object_chunks", [])
@@ -1448,7 +1448,7 @@ fn flush_import_batch(
     }
     let updated_at = SqliteObjectStore::now_rfc3339();
     let mut guard = conn.lock();
-    let tx = guard.transaction().map_err(super::sqlite_error)?;
+    let tx = guard.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
     for object in batch.iter() {
         insert_stored_object(
             &tx,
@@ -1474,7 +1474,7 @@ fn flush_import_batch(
 /// `body_yaml`). Idempotent: rows already carrying a hash are skipped, and
 /// the insert-if-absent body batch keeps reruns cheap.
 pub(crate) fn migrate_section_bodies(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction().map_err(super::sqlite_error)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
     // Both tables are WITHOUT ROWID: identify rows by their primary key.
     for (table, pk1, pk2) in [
         ("novel_sections", "novel_id", "idx"),

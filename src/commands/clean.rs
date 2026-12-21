@@ -72,7 +72,7 @@ fn clean_all(remove: bool) -> Result<(), String> {
 }
 
 fn resolve_novel_origin(target: &str) -> Result<Option<NovelWriteGuard>, String> {
-    let Some(id) = super::resolve_target_to_id(target) else { return Ok(None); };
+    let Some(id) = super::resolve_target_to_id(target).map_err(|error| error.to_string())? else { return Ok(None); };
     narou_rs::native::materialization::capture_write_for_id(id).map(Some).map_err(|error| error.to_string())
 }
 

@@ -44,7 +44,7 @@ pub fn cmd_export(targets: &[String], output: Option<&str>) -> Result<()> {
     let mut ids = Vec::with_capacity(targets.len());
     let mut missing = Vec::new();
     for target in targets {
-        match resolve_target_to_id(target) {
+        match resolve_target_to_id(target)? {
             Some(id) => ids.push(id),
             None => missing.push(target.clone()),
         }

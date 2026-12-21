@@ -45,7 +45,7 @@ fn cmd_browser_inner(targets: &[String], vote: bool) -> Result<(), String> {
 }
 
 fn resolve_target_urls(target: &str) -> Result<Option<(narou_rs::db::NovelRecord, narou_rs::application::novel_access::NovelWriteGuard)>, String> {
-    let Some(id) = super::resolve_target_to_id(target) else { return Ok(None); };
+    let Some(id) = super::resolve_target_to_id(target).map_err(|error| error.to_string())? else { return Ok(None); };
     let record = narou_rs::native::novel_repository::NativeNovelRepository::new().get_current_sync(id.into()).map_err(|error| error.to_string())?;
     let Some(record) = record else { return Ok(None); };
     let write = narou_rs::native::materialization::capture_write_for_record(&record).map_err(|error| error.to_string())?;

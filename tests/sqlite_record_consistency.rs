@@ -128,6 +128,34 @@ fn mutation_holds_sqlite_write_transaction_before_invoking_closure_and_rolls_bac
 }
 
 #[test]
+fn write_waits_for_a_competing_writer_beyond_the_old_five_second_budget() {
+    let temp = library();
+    let mut db = seed(temp.path());
+    let outsider = rusqlite::Connection::open(temp.path().join(".narou/db.sqlite")).unwrap();
+    outsider.busy_timeout(std::time::Duration::ZERO).unwrap();
+    outsider.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        // Longer than the old 5s busy_timeout; the write must keep waiting
+        // for a Web job/server transaction to finish instead of failing as
+        // "database is locked".
+        std::thread::sleep(std::time::Duration::from_millis(6200));
+        outsider.execute_batch("COMMIT").unwrap();
+    });
+    started_rx.recv().unwrap();
+    let started = std::time::Instant::now();
+    db.update_records(|mut records| {
+        records.get_mut(&1).unwrap().title = "waited for writer".into();
+        Ok((records, ()))
+    }).unwrap();
+    let elapsed = started.elapsed();
+    holder.join().unwrap();
+    assert!(elapsed >= std::time::Duration::from_millis(5000), "the update must have waited for the holder: {elapsed:?}");
+    assert_eq!(db.get(1).unwrap().title, "waited for writer");
+}
+
+#[test]
 fn save_applies_only_local_field_and_record_deltas() {
     for mode in [StorageMode::Sqlite, StorageMode::Yaml] {
         let temp = library_mode(mode);

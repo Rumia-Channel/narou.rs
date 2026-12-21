@@ -3,6 +3,9 @@ use std::collections::HashMap;
 use narou_rs::application::target_lookup::{TargetLookupPlan, UrlSource};
 use narou_rs::compat::yaml_value_to_string;
 use narou_rs::db::inventory::{Inventory, InventoryScope};
+use narou_rs::downloader::site_setting::SiteSetting;
+use narou_rs::error::NarouError;
+use narou_rs::platform::repository::NovelLookup;
 use narou_rs::queue::{JobType, PersistentQueue};
 
 pub mod alias;
@@ -52,20 +55,40 @@ fn load_alias_map() -> HashMap<String, String> {
 /// convert / clean / folder / illust / inspect / browser の共通ターゲット解決。
 /// 探索順・URL fallback・title→ncode の規則は
 /// `application::target_lookup::TargetLookupPlan::CONVERT` が唯一の定義。
-fn resolve_target_to_id(target: &str) -> Option<i64> {
-    let aliases = load_alias_map();
+fn resolve_target_to_id(target: &str) -> narou_rs::error::Result<Option<i64>> {
     let site_settings = narou_rs::downloader::site_setting::effective_site_settings();
     let lookup = narou_rs::native::novel_repository::NativeNovelRepository::new();
-    narou_rs::application::target_lookup::resolve_target_record_sync(
-        TargetLookupPlan::CONVERT,
+    resolve_target_to_id_with(target, TargetLookupPlan::CONVERT, &site_settings, &lookup)
+}
+
+/// Resolve a CLI target without turning storage failures into "not found".
+/// `Ok(None)` means the lookup really returned no record; a busy/locked or
+/// otherwise failing database is propagated to the caller's error output.
+pub(crate) fn resolve_target_to_id_with(
+    target: &str,
+    plan: TargetLookupPlan,
+    site_settings: &[SiteSetting],
+    lookup: &dyn NovelLookup,
+) -> narou_rs::error::Result<Option<i64>> {
+    let aliases = load_alias_map();
+    let record = narou_rs::application::target_lookup::resolve_target_record_sync(
+        plan,
         &aliases,
-        UrlSource::Settings(&site_settings),
+        UrlSource::Settings(site_settings),
         target,
-        &lookup,
-    )
-    .ok()
-    .flatten()
-    .map(|record| record.id)
+        lookup,
+    )?;
+    if record.is_none() {
+        // A configured SQLite library whose open failed currently falls back
+        // to an empty YAML database for diagnostics. Never present that empty
+        // fallback as the novel having disappeared.
+        if let Some(reason) = narou_rs::native::sqlite::state::current_configured_failure() {
+            return Err(NarouError::Platform(format!(
+                "sqlite storage unavailable: {reason}"
+            )));
+        }
+    }
+    Ok(record.map(|record| record.id))
 }
 
 fn latest_convert_target() -> Option<String> {
@@ -91,10 +114,13 @@ pub(crate) fn enqueue_web_convert_job(write: &narou_rs::application::novel_acces
 
 #[cfg(test)]
 mod tests {
-    use super::{latest_convert_target, resolve_target_to_id};
+    use super::{latest_convert_target, resolve_target_to_id, resolve_target_to_id_with};
+    use narou_rs::application::target_lookup::TargetLookupPlan;
     use chrono::{TimeZone, Utc};
     use narou_rs::db::{self, NovelRecord};
     use narou_rs::error::NarouError;
+    use narou_rs::platform::repository::NovelLookup;
+    use narou_rs::platform::{NovelFilter, NovelId};
 
     fn sample_record(id: i64, toc_url: &str, ncode: Option<&str>, title: &str) -> NovelRecord {
         NovelRecord {
@@ -166,12 +192,60 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(resolve_target_to_id("0"), Some(0));
-        assert_eq!(resolve_target_to_id("n9669bk"), Some(0));
+        assert_eq!(resolve_target_to_id("0").unwrap(), Some(0));
+        assert_eq!(resolve_target_to_id("n9669bk").unwrap(), Some(0));
         assert_eq!(
-            resolve_target_to_id("https://ncode.syosetu.com/n9669bk/"),
+            resolve_target_to_id("https://ncode.syosetu.com/n9669bk/").unwrap(),
             Some(0)
         );
-        assert_eq!(resolve_target_to_id("sample"), Some(0));
+        assert_eq!(resolve_target_to_id("sample").unwrap(), Some(0));
+    }
+
+    struct FailingLookup;
+
+    impl NovelLookup for FailingLookup {
+        fn get(&self, _: NovelId) -> narou_rs::error::Result<Option<NovelRecord>> {
+            Err(NarouError::Platform("sqlite: database is locked".to_string()))
+        }
+        fn find_by_toc_url(&self, _: &str) -> narou_rs::error::Result<Option<NovelRecord>> {
+            Err(NarouError::Platform("sqlite: database is locked".to_string()))
+        }
+        fn find_by_ncode(&self, _: &str) -> narou_rs::error::Result<Option<NovelRecord>> {
+            Err(NarouError::Platform("sqlite: database is locked".to_string()))
+        }
+        fn find_by_title(&self, _: &str) -> narou_rs::error::Result<Option<NovelRecord>> {
+            Err(NarouError::Platform("sqlite: database is locked".to_string()))
+        }
+        fn scan_ids(
+            &self,
+            _: &NovelFilter,
+            _: Option<NovelId>,
+            _: usize,
+        ) -> narou_rs::error::Result<Vec<NovelId>> {
+            Err(NarouError::Platform("sqlite: database is locked".to_string()))
+        }
+    }
+
+    #[test]
+    fn resolve_target_to_id_propagates_storage_errors_instead_of_missing() {
+        let error = resolve_target_to_id_with("16", TargetLookupPlan::CONVERT, &[], &FailingLookup)
+            .expect_err("a locked lookup must not become Ok(None)");
+        assert!(error.to_string().contains("database is locked"), "unexpected: {error}");
+        assert!(
+            resolve_target_to_id_with("16", TargetLookupPlan::UPDATE, &[], &FailingLookup).is_err(),
+            "update target resolution must propagate the same failure"
+        );
+    }
+
+    #[test]
+    fn resolve_target_to_id_reports_unavailable_sqlite_instead_of_missing() {
+        let temp = tempfile::tempdir().unwrap();
+        let _guard = crate::test_support::set_current_dir_for_test(temp.path());
+        let narou_dir = temp.path().join(".narou");
+        std::fs::create_dir_all(narou_dir.join("db.sqlite")).unwrap();
+        std::fs::write(narou_dir.join("storage-backend"), "sqlite\n").unwrap();
+        db::init_database().unwrap();
+        let error = resolve_target_to_id("16").expect_err("empty fallback must not look like a missing novel");
+        assert!(error.to_string().contains("sqlite storage unavailable"), "unexpected: {error}");
     }
 }

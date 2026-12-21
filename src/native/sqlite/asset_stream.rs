@@ -140,7 +140,7 @@ impl SqliteObjectStore {
             let mut input = temporary.as_file_mut();
             input.seek(SeekFrom::Start(0))?;
             let mut conn = this.conn.lock();
-            let tx = conn.transaction().map_err(db_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
             tx.execute("INSERT INTO objects(object_key,size,updated_at,content_type,encoding,crc32,data) VALUES (?,?,?,?,'none',?,NULL) ON CONFLICT(object_key) DO UPDATE SET size=excluded.size,updated_at=excluded.updated_at,content_type=excluded.content_type,encoding='none',crc32=excluded.crc32,data=NULL",
                 rusqlite::params![key.as_ref(), size as i64, Self::now_rfc3339(), content_type_for_path(Path::new(key.as_ref())), crc]).map_err(db_error)?;
             tx.execute("DELETE FROM object_chunks WHERE object_key=?", [key.as_ref()]).map_err(db_error)?;
@@ -164,7 +164,7 @@ impl SqliteObjectStore {
                 input.seek(SeekFrom::Start(0))?;
                 std::io::copy(&mut input, mirror.as_file_mut())?;
                 mirror.as_file().sync_all()?;
-                mirror.persist(path).map_err(|error| NarouError::Io(error.error))?;
+                crate::native::fs_retry::persist_named_with_retry(mirror, &path)?;
             }
             Ok(())
         }).await
@@ -257,7 +257,7 @@ impl SqliteObjectStore {
                 input.seek(SeekFrom::Start(0))?;
                 std::io::copy(&mut input, mirror.as_file_mut())?;
                 mirror.as_file().sync_all()?;
-                mirror.persist(path).map_err(|error| NarouError::Io(error.error))?;
+                crate::native::fs_retry::persist_named_with_retry(mirror, &path)?;
                 this.mirror.save_verified_file(&staged_key, size, &sha256)?;
             }
             Ok(crate::platform::StagedAsset {

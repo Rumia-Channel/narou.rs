@@ -73,7 +73,7 @@ fn change(
     let ids = targets
         .iter()
         .map(|target| {
-            super::resolve_target_to_id(target)
+            super::resolve_target_to_id(target)?
                 .ok_or_else(|| NarouError::Database(format!("作品が見つかりません: {target}")))
         })
         .collect::<Result<Vec<_>>>()?;
