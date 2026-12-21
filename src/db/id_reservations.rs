@@ -69,8 +69,7 @@ pub(crate) fn try_liveness_lock(
     let file = options.open(directory.join(format!("{}-{generation}.lock", id.0)))?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(std::sync::Arc::new(file))),
-        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
-            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
+        Err(error) if crate::native::fs_retry::is_lock_contention(&error) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

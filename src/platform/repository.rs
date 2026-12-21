@@ -17,7 +17,7 @@
 //!   native saves the YAML once per batch
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use super::{PlatformFuture, PlatformService};
 use crate::db::NovelRecord;
@@ -190,6 +190,10 @@ pub struct NovelFilter {
     pub end: Option<bool>,
     /// AND-combined free-text/fielded search terms (Web UI list).
     pub terms: Vec<SearchTerm>,
+    /// Virtual id -> folded member ncodes. Context for `Any` search terms:
+    /// a virtual novel matches when its own columns or one of these member
+    /// ncodes match. Does not restrict rows by itself.
+    pub virtual_member_ncodes: Option<BTreeMap<i64, Vec<String>>>,
     /// Native hint: ids frozen via the freeze inventory, used only for
     /// `Status`/`Any` term matching. D1 backends ignore this and join their
     /// freeze table instead.
@@ -215,7 +219,7 @@ impl NovelFilter {
         let Self {
             ids, keyword, site, domain, tag, tag_groups, ncode, is_narou, suspend, novel_type, end,
             terms, exclude_ids, exclude_tags, exclude_authors, exclude_sites,
-            frozen_ids: _, attribute_tags_enabled: _,
+            frozen_ids: _, attribute_tags_enabled: _, virtual_member_ncodes: _,
         } = self;
         ids.is_none() && keyword.is_none() && site.is_none() && domain.is_none()
             && tag.is_none() && tag_groups.is_empty() && ncode.is_none() && is_narou.is_none() && suspend.is_none()
@@ -612,11 +616,12 @@ pub(crate) fn record_status_text(record: &NovelRecord, frozen: bool) -> String {
 
 /// Match one term against a record (values are OR-combined; negation flips
 /// the result). Mirrors the Web UI's `record_matches_token`.
-pub(crate) fn record_matches_term(
+fn record_matches_term(
     record: &NovelRecord,
     term: &SearchTerm,
     frozen: bool,
     attribute_tags_enabled: bool,
+    virtual_member_ncodes: Option<&BTreeMap<i64, Vec<String>>>,
 ) -> bool {
     let title = record.title.to_lowercase();
     let author = record.author.to_lowercase();
@@ -647,6 +652,9 @@ pub(crate) fn record_matches_term(
                 || record.toc_url.trim_end_matches('/').rsplit('/').next()
                     .is_some_and(|segment| segment.eq_ignore_ascii_case(value))
                 || record.id.to_string() == value.as_str()
+                || (virtual_member_ncodes
+                    .and_then(|groups| groups.get(&record.id))
+                    .is_some_and(|ncodes| ncodes.iter().any(|ncode| ncode.to_lowercase().contains(value))))
         }),
     };
 
@@ -658,15 +666,26 @@ pub(crate) fn record_matches_term(
 }
 
 /// All terms are AND-combined.
+#[cfg(test)]
 pub(crate) fn record_matches_terms(
     record: &NovelRecord,
     terms: &[SearchTerm],
     frozen: bool,
     attribute_tags_enabled: bool,
 ) -> bool {
+    record_matches_terms_with_virtual(record, terms, frozen, attribute_tags_enabled, None)
+}
+
+fn record_matches_terms_with_virtual(
+    record: &NovelRecord,
+    terms: &[SearchTerm],
+    frozen: bool,
+    attribute_tags_enabled: bool,
+    virtual_member_ncodes: Option<&BTreeMap<i64, Vec<String>>>,
+) -> bool {
     terms
         .iter()
-        .all(|term| record_matches_term(record, term, frozen, attribute_tags_enabled))
+        .all(|term| record_matches_term(record, term, frozen, attribute_tags_enabled, virtual_member_ncodes))
 }
 
 /// Typed-filter match. Every branch maps to a D1 WHERE clause.
@@ -734,11 +753,12 @@ pub(crate) fn record_matches_filter(record: &NovelRecord, filter: &NovelFilter) 
         return false;
     }
     if !filter.terms.is_empty()
-        && !record_matches_terms(
+        && !record_matches_terms_with_virtual(
             record,
             &filter.terms,
             record_is_frozen_for_search(record, filter.frozen_ids.as_ref()),
             filter.attribute_tags_enabled,
+            filter.virtual_member_ncodes.as_ref(),
         )
     {
         return false;
@@ -1017,6 +1037,48 @@ mod tests {
                 ncode: Some("n9999zz".into()),
                 ..Default::default()
             }
+        ));
+    }
+
+    #[test]
+    fn any_search_matches_virtual_parent_through_member_ncodes() {
+        let mut member = sample_record(5);
+        member.ncode = Some("N9669BK".into());
+        let mut parent = sample_record(10);
+        parent.ncode = Some("vs_10".into());
+        parent.title = "合本".into();
+        parent.author = "作者".into();
+        parent.toc_url = "https://narou.rs/virtual/10".into();
+
+        let mut groups = crate::virtual_novel::VirtualNovelMembers::default();
+        groups.insert(10, vec![5]).unwrap();
+        let ncodes = groups.member_ncodes(|id| (id == 5).then_some("N9669BK"));
+        let with = |term: SearchTerm| NovelFilter {
+            terms: vec![term],
+            virtual_member_ncodes: Some(ncodes.clone()),
+            ..Default::default()
+        };
+
+        let any = with(SearchTerm::new(SearchField::Any, false, vec!["n9669bk".into()]));
+        assert!(record_matches_filter(&parent, &any));
+        assert!(record_matches_filter(&member, &any), "the member itself still matches");
+        let or_values = with(SearchTerm::new(
+            SearchField::Any,
+            false,
+            vec!["missing".into(), "9669".into()],
+        ));
+        assert!(record_matches_filter(&parent, &or_values));
+        assert!(!record_matches_filter(
+            &parent,
+            &with(SearchTerm::new(SearchField::Title, false, vec!["n9669bk".into()])),
+        ));
+        assert!(!record_matches_filter(
+            &parent,
+            &with(SearchTerm::new(SearchField::Any, false, vec!["n000000".into()])),
+        ));
+        assert!(!record_matches_filter(
+            &parent,
+            &with(SearchTerm::new(SearchField::Any, true, vec!["n9669bk".into()])),
         ));
     }
 }

@@ -69,6 +69,10 @@ pub struct NovelListItem {
     pub display_url: String,
     pub ncode: Option<String>,
     pub general_all_no: Option<i64>,
+    /// Virtual novel id -> folded member ncodes, so the Web UI's client-side
+    /// search can match a virtual row when a member's ncode is entered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub virtual_member_ncodes: Vec<String>,
 }
 
 /// `/api/list` の `length` に許すページ長上限。

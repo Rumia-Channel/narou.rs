@@ -211,7 +211,7 @@ fn cmd_repair_sections(targets: &[String], dry_run: bool) -> narou_rs::error::Re
         })?;
     } else {
         for target in targets {
-            let Some(id) = super::resolve_target_to_id(target) else {
+            let Some(id) = super::resolve_target_to_id(target)? else {
                 return Err(NarouError::InvalidTarget(format!("{target} は存在しません")));
             };
             let record = narou_rs::native::novel_repository::NativeNovelRepository::new()

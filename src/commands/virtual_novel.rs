@@ -94,7 +94,7 @@ fn add(
 ) -> Result<()> {
     let mut member_ids = Vec::with_capacity(members.len());
     for target in members {
-        let id = super::resolve_target_to_id(target)
+        let id = super::resolve_target_to_id(target)?
             .ok_or_else(|| NarouError::Database(format!("作品が見つかりません: {target}")))?;
         if !member_ids.contains(&id) {
             member_ids.push(id);
@@ -187,7 +187,7 @@ fn append(target: &str, members: &[String]) -> Result<()> {
     let virtual_id = resolve_virtual_id(target)?;
     let mut member_ids = Vec::with_capacity(members.len());
     for member in members {
-        let id = super::resolve_target_to_id(member)
+        let id = super::resolve_target_to_id(member)?
             .ok_or_else(|| NarouError::Database(format!("作品が見つかりません: {member}")))?;
         if !member_ids.contains(&id) {
             member_ids.push(id);
@@ -220,7 +220,7 @@ fn resolve_virtual_id(target: &str) -> Result<i64> {
             return Ok(id);
         }
     }
-    if let Some(id) = super::resolve_target_to_id(target) {
+    if let Some(id) = super::resolve_target_to_id(target)? {
         return Ok(id);
     }
     Err(NarouError::Database(format!(

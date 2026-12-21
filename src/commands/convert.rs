@@ -162,9 +162,16 @@ pub fn cmd_convert(options: ConvertOptions<'_>) {
                 continue;
             }
 
-            let Some(id) = resolve_target_to_id(target) else {
-                sink.emit(Stream::Stdout, &messages::target_missing(target));
-                continue;
+            let id = match resolve_target_to_id(target) {
+                Ok(Some(id)) => id,
+                Ok(None) => {
+                    sink.emit(Stream::Stdout, &messages::target_missing(target));
+                    continue;
+                }
+                Err(error) => {
+                    sink.emit(Stream::Stdout, &messages::indented_error(error));
+                    continue;
+                }
             };
             let write = match conversion_origin(id) {
                 Ok(write) => write,

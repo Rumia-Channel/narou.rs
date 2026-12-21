@@ -1647,8 +1647,13 @@ li.enable-selected.disabled a {
   display: flex;
   width: 100%;
 }
+#virtual-order-list .hidden-item > button {
+  flex-shrink: 0;
+}
 .virtual-order-title {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .epub-order-list {
   display: flex;

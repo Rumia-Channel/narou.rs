@@ -42,8 +42,15 @@ pub fn capture_write_for_record(record: &crate::db::NovelRecord) -> Result<crate
 }
 
 pub fn capture_write_for_id(id: i64) -> Result<crate::application::novel_access::NovelWriteGuard> {
-    let record = crate::native::novel_repository::NativeNovelRepository::new().get_current_sync(id.into())?
-        .ok_or_else(|| NarouError::NotFound(format!("ID: {id}")))?;
+    let record = match crate::native::novel_repository::NativeNovelRepository::new().get_current_sync(id.into())? {
+        Some(record) => record,
+        None => {
+            if let Some(reason) = crate::native::sqlite::state::current_configured_failure() {
+                return Err(NarouError::Platform(format!("sqlite storage unavailable: {reason}")));
+            }
+            return Err(NarouError::NotFound(format!("ID: {id}")));
+        }
+    };
     capture_write_for_record(&record)
 }
 
@@ -386,7 +393,7 @@ pub fn publish_file(
         primary.with_open_write(write.fence(), || {
             let parent = destination.parent().ok_or_else(|| NarouError::Platform("output has no parent".into()))?;
             std::fs::create_dir_all(parent)?;
-            stage.persist(destination).map_err(|error| NarouError::Io(error.error))?;
+            crate::native::fs_retry::persist_named_with_retry(stage, destination)?;
             Ok(())
         })?;
     }

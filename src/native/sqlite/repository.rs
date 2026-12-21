@@ -1,9 +1,9 @@
 //! rusqlite-backed [`NovelRepository`] and freeze stores.
 //!
-//! Every statement comes from `crate::db::novel_query`, the same builder the
-//! Worker D1 adapter uses, so both backends stay behaviorally identical; this
-//! file only supplies the connection handling and the `NovelBind` → driver
-//! conversion.
+//! Native SQLite owns its fast paths here: fixed point-query SQL, cached
+//! prepared statements, direct row decoding and borrowed UPSERT binds. The
+//! worker D1 adapter keeps its own column-name codec and query conversion;
+//! dynamic filters still share the semantics builder in `db::novel_query`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -12,13 +12,10 @@ use parking_lot::Mutex;
 use rusqlite::{params_from_iter, Connection, Row};
 
 use crate::db::NovelRecord;
-use crate::db::novel_codec::{dedup_tags, fold, NOVEL_UPSERT_SQL};
-use crate::db::novel_query::{
-    self, select_by_id_sql, select_by_ncode_sql, select_by_title_sql, select_by_toc_url_sql,
-    SqlQuery,
-};
+use crate::db::novel_codec::{dedup_tags, fold, NOVEL_SELECT_SQL, NOVEL_UPSERT_SQL};
+use crate::db::novel_query::{self, SqlQuery};
 use crate::error::{NarouError, Result};
-use crate::native::sqlite::record_map::{query_bind, record_from_row, record_params};
+use crate::native::sqlite::record_map::{query_bind, record_from_row, UpsertParams};
 use crate::platform::{NovelFilter, NovelId, NovelMutation, NovelQuery, NovelRepository};
 
 // Drive both primary-key probes from the selected namespaces, never from the
@@ -38,13 +35,45 @@ const UNAVAILABLE_METADATA_PREFIX_SQL: &str = "
 #[derive(Clone)]
 pub struct SqliteNovelRepository {
     conn: Arc<Mutex<Connection>>,
+    /// Native read-only WAL pool; `None` for in-memory/test repositories.
+    readers: Option<Arc<super::ReadPool>>,
 }
 
 impl SqliteNovelRepository {
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+        Self { conn, readers: None }
+    }
+
+    /// Attach the native read pool. Reads may use a WAL reader connection;
+    /// writes always stay on the single writer connection.
+    pub(crate) fn with_readers(mut self, readers: Option<Arc<super::ReadPool>>) -> Self {
+        self.readers = readers;
+        self
+    }
+
+    pub(crate) fn read_pool(&self) -> Option<Arc<super::ReadPool>> {
+        self.readers.clone()
     }
 }
+
+static SELECT_BY_ID_NATIVE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{NOVEL_SELECT_SQL} WHERE n.id = ? LIMIT 1"));
+static SELECT_BY_TOC_URL_NATIVE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{NOVEL_SELECT_SQL} WHERE n.toc_url_fold = ? ORDER BY n.id LIMIT 1"));
+static SELECT_BY_TITLE_NATIVE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{NOVEL_SELECT_SQL} WHERE n.title_fold = ? ORDER BY n.id LIMIT 1"));
+static SELECT_BY_NCODE_NATIVE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("{NOVEL_SELECT_SQL} WHERE n.ncode_fold = ? OR substr(rtrim(n.toc_url_fold, '/'), -(length(?) + 1)) = '/' || ? ORDER BY n.id LIMIT 1")
+});
+static SELECT_BY_IDS_NATIVE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{NOVEL_SELECT_SQL} WHERE n.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))"));
+static SELECT_BY_GATE_PREFIX_NATIVE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{NOVEL_SELECT_SQL} WHERE n.id IN (SELECT novel_id FROM novel_gate_bindings WHERE prefix=?1) ORDER BY n.id LIMIT 1"));
+pub(crate) static SELECT_ALL_NATIVE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("{NOVEL_SELECT_SQL} ORDER BY n.id"));
+static REFRESH_STATUS_SORT_NATIVE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("UPDATE novels AS n SET status_sort = {} WHERE n.id = ?", novel_query::STATUS_SORT_EXPRESSION)
+});
 
 async fn blocking<T, F>(conn: Arc<Mutex<Connection>>, f: F) -> T
 where
@@ -66,25 +95,26 @@ fn column<T: rusqlite::types::FromSql>(row: &Row<'_>, index: usize) -> Result<T>
 
 impl SqliteNovelRepository {
     pub(crate) fn query_snapshot_sql(conn:&Connection,sql:&str,binds:&[rusqlite::types::Value])->Result<Vec<NovelRecord>>{
-        let mut statement=conn.prepare(sql).map_err(super::sqlite_error)?;let mut rows=statement.query(params_from_iter(binds.iter())).map_err(super::sqlite_error)?;let mut records=Vec::new();while let Some(row)=rows.next().map_err(super::sqlite_error)?{records.push(record_from_row(row)?);}Ok(records)
+        let mut statement=conn.prepare_cached(sql).map_err(super::sqlite_error)?;let mut rows=statement.query(params_from_iter(binds.iter())).map_err(super::sqlite_error)?;let mut records=Vec::new();while let Some(row)=rows.next().map_err(super::sqlite_error)?{records.push(record_from_row(row)?);}Ok(records)
     }
     pub(crate) fn point_snapshot_conn(conn:&Connection,id:NovelId)->Result<Option<NovelRecord>>{
-        let mut statement=conn.prepare(&select_by_id_sql()).map_err(super::sqlite_error)?;let mut rows=statement.query([id.0]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()
+        let mut statement=conn.prepare_cached(&SELECT_BY_ID_NATIVE_SQL).map_err(super::sqlite_error)?;let mut rows=statement.query([id.0]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()
     }
     pub(crate) fn query_snapshot_conn(conn:&Connection,query:&NovelQuery)->Result<Vec<NovelRecord>>{let SqlQuery{sql,binds}=novel_query::query_sql(query,query_bind);Self::query_snapshot_sql(conn,&sql,&binds)}
     pub(crate) fn many_snapshot_conn(conn:&Connection,ids:&[NovelId])->Result<Vec<Option<NovelRecord>>>{
-        if ids.is_empty(){return Ok(Vec::new());}let sql=format!("{} WHERE n.id IN (SELECT CAST(value AS INTEGER) FROM json_each(?1))",crate::db::novel_codec::NOVEL_SELECT_SQL);let ids_json=serde_json::to_string(ids).map_err(|error|NarouError::Platform(error.to_string()))?;
-        Ok(crate::platform::repository::align_current_records(ids,Self::query_snapshot_sql(conn,&sql,&[rusqlite::types::Value::Text(ids_json)])?))
+        if ids.is_empty(){return Ok(Vec::new());}let ids_json=serde_json::to_string(ids).map_err(|error|NarouError::Platform(error.to_string()))?;
+        let mut statement=conn.prepare_cached(&SELECT_BY_IDS_NATIVE_SQL).map_err(super::sqlite_error)?;let mut rows=statement.query([ids_json.as_str()]).map_err(super::sqlite_error)?;let mut records=Vec::new();while let Some(row)=rows.next().map_err(super::sqlite_error)?{records.push(record_from_row(row)?);}
+        Ok(crate::platform::repository::align_current_records(ids,records))
     }
-    pub(crate) fn prefix_snapshot_conn(conn:&Connection,prefix:&crate::platform::ObjectKey)->Result<Option<NovelRecord>>{let sql=format!("{} WHERE n.id IN (SELECT novel_id FROM novel_gate_bindings WHERE prefix=?1) ORDER BY n.id LIMIT 1",crate::db::novel_codec::NOVEL_SELECT_SQL);Ok(Self::query_snapshot_sql(conn,&sql,&[rusqlite::types::Value::Text(prefix.to_string())])?.pop())}
-    pub(crate) fn url_snapshot_conn(conn:&Connection,url:&str)->Result<Option<NovelRecord>>{Ok(Self::query_snapshot_sql(conn,&select_by_toc_url_sql(),&[rusqlite::types::Value::Text(crate::db::novel_codec::fold(url))])?.pop())}
-    pub(crate) fn title_snapshot_conn(conn:&Connection,title:&str)->Result<Option<NovelRecord>>{Ok(Self::query_snapshot_sql(conn,&select_by_title_sql(),&[rusqlite::types::Value::Text(fold(title))])?.pop())}
-    pub(crate) fn ncode_snapshot_conn(conn:&Connection,ncode:&str)->Result<Option<NovelRecord>>{let folded=fold(ncode);let mut statement=conn.prepare(&select_by_ncode_sql()).map_err(super::sqlite_error)?;let mut rows=statement.query([folded.as_str();3]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()}
-    pub(crate) fn count_snapshot_conn(conn:&Connection,filter:&NovelFilter)->Result<u64>{let SqlQuery{sql,binds}=novel_query::count_sql(filter,query_bind);let count:i64=conn.query_row(&sql,params_from_iter(binds.iter()),|row|row.get(0)).map_err(super::sqlite_error)?;u64::try_from(count).map_err(|_|NarouError::Platform("negative record count".into()))}
-    pub(crate) fn scan_snapshot_conn(conn:&Connection,filter:&NovelFilter,after:Option<NovelId>,limit:usize)->Result<Vec<NovelId>>{let SqlQuery{sql,binds}=novel_query::scan_ids_sql(filter,after,limit,query_bind);let mut statement=conn.prepare(&sql).map_err(super::sqlite_error)?;statement.query_map(params_from_iter(binds.iter()),|row|row.get::<_,i64>(0).map(NovelId)).map_err(super::sqlite_error)?.collect::<std::result::Result<_,_>>().map_err(super::sqlite_error)}
+    pub(crate) fn prefix_snapshot_conn(conn:&Connection,prefix:&crate::platform::ObjectKey)->Result<Option<NovelRecord>>{let mut statement=conn.prepare_cached(&SELECT_BY_GATE_PREFIX_NATIVE_SQL).map_err(super::sqlite_error)?;let mut rows=statement.query([prefix.as_ref()]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()}
+    pub(crate) fn url_snapshot_conn(conn:&Connection,url:&str)->Result<Option<NovelRecord>>{let folded=crate::db::novel_codec::fold(url);let mut statement=conn.prepare_cached(&SELECT_BY_TOC_URL_NATIVE_SQL).map_err(super::sqlite_error)?;let mut rows=statement.query([folded.as_str()]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()}
+    pub(crate) fn title_snapshot_conn(conn:&Connection,title:&str)->Result<Option<NovelRecord>>{let folded=fold(title);let mut statement=conn.prepare_cached(&SELECT_BY_TITLE_NATIVE_SQL).map_err(super::sqlite_error)?;let mut rows=statement.query([folded.as_str()]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()}
+    pub(crate) fn ncode_snapshot_conn(conn:&Connection,ncode:&str)->Result<Option<NovelRecord>>{let folded=fold(ncode);let mut statement=conn.prepare_cached(&SELECT_BY_NCODE_NATIVE_SQL).map_err(super::sqlite_error)?;let mut rows=statement.query([folded.as_str();3]).map_err(super::sqlite_error)?;rows.next().map_err(super::sqlite_error)?.map(record_from_row).transpose()}
+    pub(crate) fn count_snapshot_conn(conn:&Connection,filter:&NovelFilter)->Result<u64>{let SqlQuery{sql,binds}=novel_query::count_sql(filter,query_bind);let mut statement=conn.prepare_cached(&sql).map_err(super::sqlite_error)?;let count:i64=statement.query_row(params_from_iter(binds.iter()),|row|row.get(0)).map_err(super::sqlite_error)?;u64::try_from(count).map_err(|_|NarouError::Platform("negative record count".into()))}
+    pub(crate) fn scan_snapshot_conn(conn:&Connection,filter:&NovelFilter,after:Option<NovelId>,limit:usize)->Result<Vec<NovelId>>{let SqlQuery{sql,binds}=novel_query::scan_ids_sql(filter,after,limit,query_bind);let mut statement=conn.prepare_cached(&sql).map_err(super::sqlite_error)?;statement.query_map(params_from_iter(binds.iter()),|row|row.get::<_,i64>(0).map(NovelId)).map_err(super::sqlite_error)?.collect::<std::result::Result<_,_>>().map_err(super::sqlite_error)}
 
     fn frozen_snapshot_conn(conn: &Connection) -> Result<HashSet<i64>> {
-        let mut statement = conn.prepare("SELECT novel_id FROM frozen_novels")
+        let mut statement = conn.prepare_cached("SELECT novel_id FROM frozen_novels")
             .map_err(super::sqlite_error)?;
         statement.query_map([], |row| row.get::<_, i64>(0))
             .map_err(super::sqlite_error)?
@@ -155,7 +185,7 @@ impl SqliteNovelRepository {
     fn one(&self, sql: String, params: Vec<rusqlite::types::Value>) -> impl Future<Output = Result<Option<NovelRecord>>> + Send {
         let sql_clone = sql;
         blocking(self.conn.clone(), move |conn| {
-            let mut statement = conn.prepare(&sql_clone).map_err(super::sqlite_error)?;
+            let mut statement = conn.prepare_cached(&sql_clone).map_err(super::sqlite_error)?;
             let mut rows = statement
                 .query(params_from_iter(params.iter()))
                 .map_err(super::sqlite_error)?;
@@ -169,7 +199,7 @@ impl SqliteNovelRepository {
     fn many(&self, sql: String, params: Vec<rusqlite::types::Value>) -> impl Future<Output = Result<Vec<NovelRecord>>> + Send {
         let sql_clone = sql;
         blocking(self.conn.clone(), move |conn| {
-            let mut statement = conn.prepare(&sql_clone).map_err(super::sqlite_error)?;
+            let mut statement = conn.prepare_cached(&sql_clone).map_err(super::sqlite_error)?;
             let mut rows = statement
                 .query(params_from_iter(params.iter()))
                 .map_err(super::sqlite_error)?;
@@ -194,43 +224,47 @@ static UPSERT_CHANGED_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
 });
 
 pub(crate) fn bind_existing_record_origin(conn:&Connection,id:i64)->Result<()>{
-    use rusqlite::OptionalExtension;let old:Option<(String,String,bool)>=conn.query_row("SELECT sitename,file_title,use_subdirectory FROM novels WHERE id=?",[id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional().map_err(super::sqlite_error)?;
-    if let Some((site,title,subdirectory))=old{let keys=crate::platform::NovelObjectKeys::new(&site,&title,subdirectory)?;conn.execute("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES(?,?) ON CONFLICT(novel_id) DO UPDATE SET prefix=excluded.prefix WHERE novel_gate_bindings.prefix IS NOT excluded.prefix",rusqlite::params![id,keys.prefix().as_ref()]).map_err(super::sqlite_error)?;}Ok(())
+    use rusqlite::OptionalExtension;let old:Option<(String,String,bool)>=conn.prepare_cached("SELECT sitename,file_title,use_subdirectory FROM novels WHERE id=?").map_err(super::sqlite_error)?.query_row([id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?))).optional().map_err(super::sqlite_error)?;
+    if let Some((site,title,subdirectory))=old{let keys=crate::platform::NovelObjectKeys::new(&site,&title,subdirectory)?;conn.prepare_cached("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES(?,?) ON CONFLICT(novel_id) DO UPDATE SET prefix=excluded.prefix WHERE novel_gate_bindings.prefix IS NOT excluded.prefix").map_err(super::sqlite_error)?.execute(rusqlite::params![id,keys.prefix().as_ref()]).map_err(super::sqlite_error)?;}Ok(())
 }
 
 pub(crate) fn upsert_record_conn(conn: &Connection, record: &NovelRecord) -> Result<()> {
+    upsert_record_conn_with_id(conn, record.id, record)
+}
+
+pub(crate) fn upsert_record_conn_with_id(conn: &Connection, id: i64, record: &NovelRecord) -> Result<()> {
     let keys=crate::platform::NovelObjectKeys::new(&record.sitename,&record.file_title,record.use_subdirectory)?;
-    conn.execute("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES (?,?) ON CONFLICT(novel_id) DO UPDATE SET prefix=excluded.prefix WHERE novel_gate_bindings.prefix IS NOT excluded.prefix",rusqlite::params![record.id,keys.prefix().as_ref()]).map_err(super::sqlite_error)?;
+    conn.prepare_cached("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES (?,?) ON CONFLICT(novel_id) DO UPDATE SET prefix=excluded.prefix WHERE novel_gate_bindings.prefix IS NOT excluded.prefix").map_err(super::sqlite_error)?.execute(rusqlite::params![id,keys.prefix().as_ref()]).map_err(super::sqlite_error)?;
     // A re-registered novel can receive the same tag from multiple sources.
     // Normalize before encoding tags_json/tags_sort as well as novel_tags, so
     // the denormalized and indexed representations never disagree.
-    let mut normalized = record.clone();
-    dedup_tags(&mut normalized.tags);
-    let record = &normalized;
-    let params = record_params(record)?;
-    let changed = conn.prepare_cached(&UPSERT_CHANGED_SQL).map_err(super::sqlite_error)?
-        .execute(params_from_iter(params.iter())).map_err(super::sqlite_error)?;
+    let duplicate_tags = { let mut seen = HashSet::with_capacity(record.tags.len()); record.tags.iter().any(|tag| !seen.insert(tag.as_str())) };
+    let normalized;
+    let record = if duplicate_tags { normalized = { let mut cloned = record.clone(); dedup_tags(&mut cloned.tags); cloned }; &normalized } else { record };
+    let params = UpsertParams::new(id, record, &record.tags)?;
+    let changed = { let mut statement = conn.prepare_cached(&UPSERT_CHANGED_SQL).map_err(super::sqlite_error)?; params.execute(&mut statement)? };
     if changed != 0 {
         conn.prepare_cached(novel_query::DELETE_NOVEL_TAGS_SQL).map_err(super::sqlite_error)?
-            .execute([record.id]).map_err(super::sqlite_error)?;
+            .execute([id]).map_err(super::sqlite_error)?;
         let mut insert = conn.prepare_cached(novel_query::INSERT_NOVEL_TAG_SQL)
             .map_err(super::sqlite_error)?;
         for (position, tag) in record.tags.iter().enumerate() {
-            insert.execute(rusqlite::params![record.id, position as i64, tag, fold(tag)])
+            insert.execute(rusqlite::params![id, position as i64, tag, fold(tag)])
                 .map_err(super::sqlite_error)?;
         }
-        refresh_status_sort(conn, record.id)?;
+        refresh_status_sort(conn, id)?;
     }
     conn.prepare_cached(novel_query::BUMP_SEQUENCE_SQL).map_err(super::sqlite_error)?
-        .execute(rusqlite::params![record.id.saturating_add(1), record.id.saturating_add(1)])
+        .execute(rusqlite::params![id.saturating_add(1), id.saturating_add(1)])
         .map_err(super::sqlite_error)?;
     conn.prepare_cached(novel_query::COMMIT_ID_RESERVATION_SQL).map_err(super::sqlite_error)?
-        .execute([record.id]).map_err(super::sqlite_error)?;
+        .execute([id]).map_err(super::sqlite_error)?;
     Ok(())
 }
 
 pub(crate) fn refresh_status_sort(conn: &Connection, id: i64) -> Result<()> {
-    conn.execute(&novel_query::refresh_status_sort_sql(), [id])
+    conn.prepare_cached(&REFRESH_STATUS_SORT_NATIVE_SQL).map_err(super::sqlite_error)?
+        .execute([id])
         .map_err(super::sqlite_error)?;
     Ok(())
 }
@@ -334,7 +368,7 @@ impl NovelRepository for SqliteNovelRepository {
         &'a self,
         id: NovelId,
     ) -> crate::platform::PlatformFuture<'a, Result<Option<NovelRecord>>> {
-        Box::pin(self.one(select_by_id_sql(), vec![rusqlite::types::Value::Integer(id.0)]))
+        Box::pin(self.one(SELECT_BY_ID_NATIVE_SQL.clone(), vec![rusqlite::types::Value::Integer(id.0)]))
     }
 
     fn find_by_toc_url<'a>(
@@ -342,7 +376,7 @@ impl NovelRepository for SqliteNovelRepository {
         url: &'a str,
     ) -> crate::platform::PlatformFuture<'a, Result<Option<NovelRecord>>> {
         Box::pin(self.one(
-            select_by_toc_url_sql(),
+            SELECT_BY_TOC_URL_NATIVE_SQL.clone(),
             vec![rusqlite::types::Value::Text(fold(url))],
         ))
     }
@@ -352,7 +386,7 @@ impl NovelRepository for SqliteNovelRepository {
         title: &'a str,
     ) -> crate::platform::PlatformFuture<'a, Result<Option<NovelRecord>>> {
         Box::pin(self.one(
-            select_by_title_sql(),
+            SELECT_BY_TITLE_NATIVE_SQL.clone(),
             vec![rusqlite::types::Value::Text(fold(title))],
         ))
     }
@@ -363,7 +397,7 @@ impl NovelRepository for SqliteNovelRepository {
     ) -> crate::platform::PlatformFuture<'a, Result<Option<NovelRecord>>> {
         let folded = fold(ncode);
         Box::pin(self.one(
-            select_by_ncode_sql(),
+            SELECT_BY_NCODE_NATIVE_SQL.clone(),
             vec![
                 rusqlite::types::Value::Text(folded.clone()),
                 rusqlite::types::Value::Text(folded.clone()),
@@ -379,7 +413,8 @@ impl NovelRepository for SqliteNovelRepository {
         let SqlQuery { sql, binds } = novel_query::count_sql(filter, query_bind);
         Box::pin(blocking(self.conn.clone(), move |conn| {
             let count: i64 = conn
-                .query_row(&sql, params_from_iter(binds.iter()), |row| row.get(0))
+                .prepare_cached(&sql).map_err(super::sqlite_error)?
+                .query_row(params_from_iter(binds.iter()), |row| row.get(0))
                 .map_err(super::sqlite_error)?;
             u64::try_from(count)
                 .map_err(|_| NarouError::Platform("sqlite count was negative".to_string()))
@@ -416,7 +451,7 @@ impl NovelRepository for SqliteNovelRepository {
 
     fn allocate_id(&self) -> crate::platform::PlatformFuture<'_, Result<crate::platform::NovelIdReservation>> {
         Box::pin(blocking(self.conn.clone(), |conn| {
-            let tx = conn.transaction().map_err(super::sqlite_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
             tx.execute(novel_query::ALLOCATE_STEP_SQL, [])
                 .map_err(super::sqlite_error)?;
             tx.execute(novel_query::ALLOCATE_BUMP_SQL, [])
@@ -445,7 +480,7 @@ impl NovelRepository for SqliteNovelRepository {
             if mutations.is_empty() {
                 return Ok(());
             }
-            let tx = conn.transaction().map_err(super::sqlite_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
             for mutation in mutations {
                 match mutation {
                     NovelMutation::Upsert(record) => upsert_record_conn(&tx, &record)?,
@@ -515,7 +550,7 @@ impl crate::application::novel_actions::FreezeMutationStore for SqliteFreezeStor
             if ids.is_empty() {
                 return Ok(());
             }
-            let tx = conn.transaction().map_err(super::sqlite_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
             for id in &ids {
                 if frozen {
                     tx.execute(
@@ -605,6 +640,68 @@ mod tests {
         sqlite.apply_batch(mutations.clone()).await.unwrap();
         memory.apply_batch(mutations).await.unwrap();
         (sqlite, memory)
+    }
+
+    #[tokio::test]
+    async fn any_search_matches_virtual_parent_through_member_ncodes_on_sqlite_and_memory() {
+        let (sqlite, memory) = seed_both().await;
+        let mut parent = record(10, "合本", "作者合集", "https://narou.rs/virtual/10", &["vs_10"]);
+        parent.ncode = Some("vs_10".into());
+        parent.domain = None;
+        parent.is_narou = false;
+        let parent = NovelMutation::Upsert(parent);
+        sqlite.apply_batch(vec![parent.clone()]).await.unwrap();
+        memory.apply_batch(vec![parent]).await.unwrap();
+
+        let mut groups = crate::virtual_novel::VirtualNovelMembers::default();
+        groups.insert(10, vec![1, 2]).unwrap();
+        let ncodes = groups.member_ncodes(|id| match id {
+            1 => Some("n000001"),
+            2 => Some("n000002"),
+            _ => None,
+        });
+        let filter = |terms: Vec<crate::platform::SearchTerm>| NovelFilter {
+            terms,
+            exclude_ids: vec![1, 2, 3],
+            virtual_member_ncodes: Some(ncodes.clone()),
+            ..Default::default()
+        };
+        let single = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, false, vec!["n000001".into()],
+        )]);
+        let or_values = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, false, vec!["missing".into(), "000002".into()],
+        )]);
+        let both = filter(vec![
+            crate::platform::SearchTerm::new(SearchField::Any, false, vec!["n000001".into()]),
+            crate::platform::SearchTerm::new(SearchField::Any, false, vec!["002".into()]),
+        ]);
+        let negated = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, true, vec!["n000001".into()],
+        )]);
+        let negated_or = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, true, vec!["n000001".into(), "missing".into()],
+        )]);
+        let title_only = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Title, false, vec!["n000001".into()],
+        )]);
+        for (filter, expected) in [
+            (single, vec![10]),
+            (or_values, vec![10]),
+            (both, vec![10]),
+            (negated, vec![]),
+            (negated_or, vec![]),
+            (title_only, vec![]),
+        ] {
+            let query = NovelQuery::page(filter.clone(), NovelSort::default(), 0, 100);
+            let memory_ids: Vec<i64> = memory.query(&query).await.unwrap().iter().map(|r| r.id).collect();
+            assert_eq!(memory_ids, expected, "in-memory Any matching");
+            assert_eq!(memory.count(&filter).await.unwrap(), expected.len() as u64);
+            let page = sqlite.metadata_page_snapshot(&query).await.unwrap().unwrap();
+            let sqlite_ids: Vec<i64> = page.records.iter().map(|r| r.id).collect();
+            assert_eq!(sqlite_ids, expected, "SQLite Any matching");
+            assert_eq!(page.records_filtered, expected.len() as u64);
+        }
     }
 
     #[tokio::test]

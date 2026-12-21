@@ -231,6 +231,18 @@ pub fn build_where<B>(filter: &NovelFilter, mut bind: impl FnMut(NovelBind) -> B
         builder.sql.push_str(" AND n.end = ?");
         builder.binds.push(bind(NovelBind::Int(end as i64)));
     }
+    // Any search also looks through virtual novels' member ncodes. The map is
+    // bound only when at least one positive/negative Any term has values and
+    // the caller supplied membership data, so unrelated SQL stays identical.
+    let virtual_member_ncodes_json = filter
+        .terms
+        .iter()
+        .any(|term| term.field == SearchField::Any && !term.values.is_empty())
+        .then(|| filter.virtual_member_ncodes.as_ref().filter(|groups| !groups.is_empty()))
+        .flatten()
+        .map(|groups| {
+            serde_json::to_string(groups).expect("serializing virtual member ncodes cannot fail")
+        });
     for term in &filter.terms {
         if term.values.is_empty() {
             builder
@@ -240,28 +252,57 @@ pub fn build_where<B>(filter: &NovelFilter, mut bind: impl FnMut(NovelBind) -> B
         }
         let with_attribute = filter.attribute_tags_enabled
             && matches!(term.field, SearchField::Tag | SearchField::Any);
+        let virtual_for_term = term.field == SearchField::Any
+            && virtual_member_ncodes_json.is_some();
         if let [value] = term.values.as_slice() {
             // Refer to one scalar bind even for the multi-column Any predicate.
             // json_each is only needed when a term has several alternatives.
             let placeholder = format!("?{}", builder.binds.len() + 1);
             builder.sql.push_str(" AND (");
             push_term_expression(&mut builder.sql, term.field, &placeholder, with_attribute);
+            if virtual_for_term {
+                let members_placeholder = format!("?{}", builder.binds.len() + 2);
+                write!(
+                    builder.sql,
+                    " OR EXISTS (SELECT 1 FROM json_each({members_placeholder}) AS vm WHERE CAST(vm.key AS INTEGER) = n.id AND EXISTS (SELECT 1 FROM json_each(vm.value) AS mn WHERE instr(mn.value, {placeholder}) > 0))"
+                ).expect("writing to a string cannot fail");
+            }
             builder.sql.push(')');
             if term.negated {
                 // NOT EXISTS also matches when nullable columns make the predicate NULL.
                 builder.sql.push_str(" IS NOT TRUE");
             }
             builder.binds.push(bind(NovelBind::Text(fold(value))));
+            if virtual_for_term {
+                builder.binds.push(bind(NovelBind::Text(
+                    virtual_member_ncodes_json.clone().expect("checked above"),
+                )));
+            }
         } else {
             let values = term.values.iter().map(|value| fold(value)).collect::<Vec<_>>();
+            let values_placeholder = format!("?{}", builder.binds.len() + 1);
             builder.sql.push_str(if term.negated {
-                " AND NOT EXISTS (SELECT 1 FROM json_each(?) WHERE "
+                " AND NOT EXISTS (SELECT 1 FROM json_each("
             } else {
-                " AND EXISTS (SELECT 1 FROM json_each(?) WHERE "
+                " AND EXISTS (SELECT 1 FROM json_each("
             });
+            builder.sql.push_str(&values_placeholder);
+            builder.sql.push_str(") WHERE ");
             push_term_expression(&mut builder.sql, term.field, "value", with_attribute);
+            if virtual_for_term {
+                let members_placeholder = format!("?{}", builder.binds.len() + 2);
+                write!(
+                    builder.sql,
+                    " OR EXISTS (SELECT 1 FROM json_each({members_placeholder}) AS vm WHERE CAST(vm.key AS INTEGER) = n.id AND EXISTS (SELECT 1 FROM json_each(vm.value) AS mn WHERE instr(mn.value, value) > 0))"
+                ).expect("writing to a string cannot fail");
+            }
             builder.sql.push(')');
             builder.binds.push(bind(NovelBind::Text(term_values_json(&values))));
+            if virtual_for_term {
+                builder.binds.push(bind(NovelBind::Text(
+                    virtual_member_ncodes_json.clone().expect("checked above"),
+                )));
+            }
         }
     }
     if !filter.exclude_ids.is_empty() {

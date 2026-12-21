@@ -63,7 +63,7 @@ fn now_rfc3339() -> String {
 /// the unified diff against the previous head. Fails when nothing is
 /// mirrored yet (callers must refresh the mirror first).
 pub fn snapshot_working_set(conn:&mut Connection,novel_id:i64,origin:&str,note:Option<&str>)->Result<i64>{
-    let tx=conn.transaction().map_err(sqlite_error)?;let id=snapshot_working_set_in_tx(&tx,novel_id,origin,note)?;tx.commit().map_err(sqlite_error)?;Ok(id)
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;let id=snapshot_working_set_in_tx(&tx,novel_id,origin,note)?;tx.commit().map_err(sqlite_error)?;Ok(id)
 }
 
 /// Caller owns the transaction and its original novel fencing epoch.
@@ -315,7 +315,7 @@ pub fn restore_version(
     let target = version_sections(conn, version_id)?
         .ok_or_else(|| NarouError::Platform(format!("version {version_id} has no sections")))?;
 
-    let tx = conn.transaction().map_err(sqlite_error)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;
     if drop_newer {
         tx.execute(
             "DELETE FROM novel_versions WHERE novel_id = ? AND id > ?",
@@ -377,7 +377,7 @@ pub fn merge_from_version(
     let prev_head = head_id(conn, novel_id)?;
     let (diff_stored, diff_encoding) = prepare_diff(conn, prev_head, &working)?;
 
-    let tx = conn.transaction().map_err(sqlite_error)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;
     super::content::store_sections_in_tx(&tx, novel_id, &working)?;
     tx.execute(
         "INSERT INTO novel_versions (novel_id, parent_id, origin, note, created_at) VALUES (?, ?, 'manual', ?, ?)",
@@ -400,7 +400,7 @@ pub fn merge_from_version(
 pub fn prune_history(conn: &Connection, novel_id: i64, keep: usize) -> Result<usize> {
     // Both statements are one logical prune: detaching a parent without
     // deleting it (or the reverse) must not be observable.
-    let tx = conn.unchecked_transaction().map_err(sqlite_error)?;
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;
     // Detach children first: newer heads may reference a pruned parent.
     tx.execute(
         "UPDATE novel_versions SET parent_id = NULL WHERE novel_id = ? AND parent_id IN (

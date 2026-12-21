@@ -171,15 +171,22 @@ async fn api_list_inner(
     } else {
         LibrarySortOrder::Ascending
     };
-    let (hidden, exclude_ids) = tokio::task::spawn_blocking(|| {
+    let (hidden, members, exclude_ids) = tokio::task::spawn_blocking(|| {
         let hidden = crate::native::hidden::load().unwrap_or_default();
-        let exclude_ids: Vec<i64> = crate::native::virtual_novel::load()
-            .map(|members| members.all_member_ids().into_iter().collect())
-            .unwrap_or_default();
-        (hidden, exclude_ids)
+        let members = crate::native::virtual_novel::load().unwrap_or_default();
+        let exclude_ids: Vec<i64> = members.all_member_ids().into_iter().collect();
+        (hidden, members, exclude_ids)
     })
     .await
     .map_err(|error| map_application_error(ApplicationError::Platform(error.to_string())))?;
+    let virtual_member_ncodes = state
+        .services
+        .library
+        .virtual_member_ncodes(&members)
+        .await
+        .map_err(map_application_error)?;
+    let request_member_ncodes = (!virtual_member_ncodes.is_empty())
+        .then(|| virtual_member_ncodes.clone());
     let mut reads = state.services.content.read_scope("native-library-list");
     let result = async {
     let page = state
@@ -194,6 +201,7 @@ async fn api_list_inner(
             hidden: Some(hidden),
             include_hidden: params.show_hidden.unwrap_or(false),
             exclude_ids,
+            virtual_member_ncodes: request_member_ncodes,
             attribute_tags_enabled: crate::application::attribute_tags::enabled(&state.services.settings).await,
         })
         .await
@@ -222,6 +230,10 @@ async fn api_list_inner(
             toc_url: record.toc_url,
             ncode: record.ncode,
             general_all_no: record.general_all_no,
+            virtual_member_ncodes: virtual_member_ncodes
+                .get(&record.id)
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
 
@@ -903,6 +915,7 @@ mod tests {
             ncode: Some("n1234ab".to_string()),
             display_url: "https://example.com".to_string(),
             general_all_no: Some(99),
+            virtual_member_ncodes: Vec::new(),
         };
 
         let value = serde_json::to_value(item).unwrap();

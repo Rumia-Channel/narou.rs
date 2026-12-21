@@ -32,13 +32,13 @@ impl SqliteObjectStore {
         let conn = self.conn.lock();
         let physical = resolve_payload_key(&conn, key)?;
         if physical == *key {
-            let exists: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM objects WHERE object_key=?)",
+            let exists: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM objects WHERE object_key=?)").map_err(db_error)?.query_row(
                 [key.as_ref()], |row| row.get(0)).map_err(db_error)?;
             if !exists { return Err(NarouError::Platform("stage expired or was deleted".into())); }
         }
         if !self.stage_leases.needs_renewal(key, now.timestamp()) { return Ok(()); }
-        let changed = conn.execute("UPDATE objects SET updated_at=? WHERE object_key=?",
-            rusqlite::params![now.to_rfc3339(), physical.as_ref()]).map_err(db_error)?;
+        let changed = conn.prepare_cached("UPDATE objects SET updated_at=? WHERE object_key=?").map_err(db_error)?
+            .execute(rusqlite::params![now.to_rfc3339(), physical.as_ref()]).map_err(db_error)?;
         if changed == 0 { return Err(NarouError::Platform("stage expired or was deleted".into())); }
         self.stage_leases.renewed(key, now.timestamp());
         Ok(())
@@ -46,7 +46,7 @@ impl SqliteObjectStore {
 
     fn header_in_connection(conn:&Connection,key:&ObjectKey)->Result<Option<Header>>{
         let physical=resolve_payload_key(conn,key)?;
-        conn.query_row("SELECT size,encoding,crc32,generation,data IS NOT NULL,CASE WHEN data IS NOT NULL THEN length(data) WHEN encoding='none' THEN size ELSE COALESCE((SELECT SUM(length(data)) FROM object_chunks WHERE object_key=objects.object_key),0) END FROM objects WHERE object_key=?",[physical.as_ref()],|row|Ok(Header{size:nonnegative_column(row,0)?,encoding:row.get(1)?,crc32:row.get(2)?,generation:row.get(3)?,physical:physical.clone(),inline:row.get(4)?,stored_size:nonnegative_column(row,5)?})).optional().map_err(db_error)
+        conn.prepare_cached("SELECT size,encoding,crc32,generation,data IS NOT NULL,CASE WHEN data IS NOT NULL THEN length(data) WHEN encoding='none' THEN size ELSE COALESCE((SELECT SUM(length(data)) FROM object_chunks WHERE object_key=objects.object_key),0) END FROM objects WHERE object_key=?").map_err(db_error)?.query_row([physical.as_ref()],|row|Ok(Header{size:nonnegative_column(row,0)?,encoding:row.get(1)?,crc32:row.get(2)?,generation:row.get(3)?,physical:physical.clone(),inline:row.get(4)?,stored_size:nonnegative_column(row,5)?})).optional().map_err(db_error)
     }
     pub(super) fn open_asset_in_connection(&self,conn:&Connection,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<(ObjectMetadata,AssetStream)>>{
         let referenced=Self::has_promoted_reference(conn,key)?;let private=crate::platform::is_reserved_key(key);
@@ -93,16 +93,17 @@ impl SqliteObjectStore {
 
     fn raw_slice(&self, key: &ObjectKey, header: &Header, seq: u64, offset: u64, length: usize) -> Result<(Vec<u8>, u64)> {
         self.renew_stage_progress(key)?;
-        let conn = self.conn.lock();
-        if resolve_payload_key(&conn,key)?!=header.physical{return Err(NarouError::Platform("canonical reference changed during read".into()));}
+        self.with_read_connection(|conn| {
+        if resolve_payload_key(conn,key)?!=header.physical{return Err(NarouError::Platform("canonical reference changed during read".into()));}
         let result = if header.inline {
-            conn.query_row("SELECT substr(data,?,?),length(data) FROM objects WHERE object_key=? AND generation=?",
+            conn.prepare_cached("SELECT substr(data,?,?),length(data) FROM objects WHERE object_key=? AND generation=?").map_err(db_error)?.query_row(
                 rusqlite::params![(offset + 1) as i64, length as i64, header.physical.as_ref(), header.generation], |row| Ok((row.get(0)?, nonnegative_column(row, 1)?))).optional()
         } else {
-            conn.query_row("SELECT substr(c.data,?,?),length(c.data) FROM object_chunks c JOIN objects o ON o.object_key=c.object_key WHERE c.object_key=? AND o.generation=? AND c.seq=?",
+            conn.prepare_cached("SELECT substr(c.data,?,?),length(c.data) FROM object_chunks c JOIN objects o ON o.object_key=c.object_key WHERE c.object_key=? AND o.generation=? AND c.seq=?").map_err(db_error)?.query_row(
                 rusqlite::params![(offset + 1) as i64, length as i64, header.physical.as_ref(), header.generation, seq as i64], |row| Ok((row.get(0)?, nonnegative_column(row, 1)?))).optional()
         }.map_err(db_error)?;
         result.ok_or_else(|| NarouError::Platform("asset changed or stored chunk missing".into()))
+        })
     }
 
     pub(super) async fn read_asset(&self,key:&ObjectKey)->Result<Option<AssetStream>>{self.read_asset_stream_range(key,0..u64::MAX).await}
@@ -110,7 +111,7 @@ impl SqliteObjectStore {
         let length=validate_range(&range)?;let Some(stream)=self.read_asset_stream_range(key,range.clone()).await?else{return Ok(None);};range_from_stream(stream,0..length as u64).await.map(Some)
     }
     pub(super) async fn read_asset_stream_range(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{
-        let this=self.clone();let key=key.clone();run_blocking(move||{this.renew_stage_progress(&key)?;let conn=this.conn.lock();Ok(this.open_asset_in_connection(&conn,&key,range)?.map(|(_,stream)|stream))}).await
+        let this=self.clone();let key=key.clone();run_blocking(move||{this.renew_stage_progress(&key)?;this.with_read_connection(|conn|this.open_asset_in_connection(conn,&key,range).map(|opened|opened.map(|(_,stream)|stream)))}).await
     }
 
     pub(super) async fn write_asset(&self, key: &ObjectKey, mut stream: AssetStream) -> Result<()> {
@@ -140,7 +141,7 @@ impl SqliteObjectStore {
             let mut input = temporary.as_file_mut();
             input.seek(SeekFrom::Start(0))?;
             let mut conn = this.conn.lock();
-            let tx = conn.transaction().map_err(db_error)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db_error)?;
             tx.execute("INSERT INTO objects(object_key,size,updated_at,content_type,encoding,crc32,data) VALUES (?,?,?,?,'none',?,NULL) ON CONFLICT(object_key) DO UPDATE SET size=excluded.size,updated_at=excluded.updated_at,content_type=excluded.content_type,encoding='none',crc32=excluded.crc32,data=NULL",
                 rusqlite::params![key.as_ref(), size as i64, Self::now_rfc3339(), content_type_for_path(Path::new(key.as_ref())), crc]).map_err(db_error)?;
             tx.execute("DELETE FROM object_chunks WHERE object_key=?", [key.as_ref()]).map_err(db_error)?;
@@ -164,7 +165,7 @@ impl SqliteObjectStore {
                 input.seek(SeekFrom::Start(0))?;
                 std::io::copy(&mut input, mirror.as_file_mut())?;
                 mirror.as_file().sync_all()?;
-                mirror.persist(path).map_err(|error| NarouError::Io(error.error))?;
+                crate::native::fs_retry::persist_named_with_retry(mirror, &path)?;
             }
             Ok(())
         }).await
@@ -257,7 +258,7 @@ impl SqliteObjectStore {
                 input.seek(SeekFrom::Start(0))?;
                 std::io::copy(&mut input, mirror.as_file_mut())?;
                 mirror.as_file().sync_all()?;
-                mirror.persist(path).map_err(|error| NarouError::Io(error.error))?;
+                crate::native::fs_retry::persist_named_with_retry(mirror, &path)?;
                 this.mirror.save_verified_file(&staged_key, size, &sha256)?;
             }
             Ok(crate::platform::StagedAsset {

@@ -97,6 +97,11 @@ pub fn start_queue_workers(
     concurrency_enabled: bool,
 ) -> Vec<JoinHandle<()>> {
     let job_transition_lock = Arc::new(parking_lot::Mutex::new(()));
+    // Only one idle lane may run SQLite maintenance at a time, and it must
+    // stay out of the way while any job (same or another lane) is running:
+    // maintenance takes an IMMEDIATE write transaction that child jobs would
+    // otherwise wait on behind a busy_timeout.
+    let maintenance_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lanes = if concurrency_enabled {
         // 異なるサイトのダウンロードを同時に走らせる。同一サイトファミリーは
         // pop 時の除外で直列化する (running_jobs の family を参照)。
@@ -112,7 +117,12 @@ pub fn start_queue_workers(
     lanes
         .into_iter()
         .map(|lane| {
-            start_queue_worker_for_lane(workers.clone(), Arc::clone(&job_transition_lock), lane)
+            start_queue_worker_for_lane(
+                workers.clone(),
+                Arc::clone(&job_transition_lock),
+                Arc::clone(&maintenance_running),
+                lane,
+            )
         })
         .collect()
 }
@@ -120,6 +130,7 @@ pub fn start_queue_workers(
 fn start_queue_worker_for_lane(
     workers: QueueWorkerContext,
     job_transition_lock: Arc<parking_lot::Mutex<()>>,
+    maintenance_running: Arc<std::sync::atomic::AtomicBool>,
     lane: WorkerLane,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -138,6 +149,16 @@ fn start_queue_worker_for_lane(
                 tokio::select! {
                     _ = workers.queue.wait_for_change() => {}
                     _ = tokio::time::sleep(Duration::from_secs(IDLE_EXTERNAL_QUEUE_POLL_SECS)) => {
+                        if !workers.running_jobs.lock().is_empty()
+                            || maintenance_running.compare_exchange(
+                                false,
+                                true,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Acquire,
+                            ).is_err()
+                        {
+                            continue;
+                        }
                         match tokio::task::spawn_blocking(move || {
                             let result = crate::native::application::recover_maintenance(&mut recovery);
                             (recovery, result)
@@ -151,6 +172,7 @@ fn start_queue_worker_for_lane(
                                 eprintln!("Native cleanup worker failed: {error}");
                             }
                         }
+                        maintenance_running.store(false, std::sync::atomic::Ordering::Release);
                     }
                 }
                 continue;

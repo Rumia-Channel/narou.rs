@@ -28,9 +28,16 @@ fn cmd_folder_inner(targets: &[String], no_open: bool) -> Result<(), String> {
 
     let expanded = download::tagname_to_ids(targets);
     for target in expanded {
-        let Some(dir) = resolve_novel_dir(&target) else {
-            log::report_error(&format!("{} は存在しません", target));
-            continue;
+        let dir = match resolve_novel_dir(&target) {
+            Ok(Some(dir)) => dir,
+            Ok(None) => {
+                log::report_error(&format!("{} は存在しません", target));
+                continue;
+            }
+            Err(error) => {
+                log::report_error(&error);
+                continue;
+            }
         };
         if !dir.is_dir() {
             log::report_error(&format!(
@@ -50,11 +57,11 @@ fn cmd_folder_inner(targets: &[String], no_open: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_novel_dir(target: &str) -> Option<PathBuf> {
-    let id = super::resolve_target_to_id(target)?;
+fn resolve_novel_dir(target: &str) -> Result<Option<PathBuf>, String> {
+    let Some(id) = super::resolve_target_to_id(target).map_err(|error| error.to_string())? else { return Ok(None); };
     let novels = narou_rs::native::novel_repository::NativeNovelRepository::new();
-    let record = novels.get_current_sync(id.into()).ok().flatten()?;
+    let Some(record) = novels.get_current_sync(id.into()).map_err(|error| error.to_string())? else { return Ok(None); };
     let archive_root = narou_rs::db::with_database(|db| Ok(db.archive_root().to_path_buf()))
         .unwrap_or_else(|_| PathBuf::from(narou_rs::downloader::ARCHIVE_ROOT_DIR));
-    Some(novel_dir_for_record(&archive_root, &record))
+    Ok(Some(novel_dir_for_record(&archive_root, &record)))
 }

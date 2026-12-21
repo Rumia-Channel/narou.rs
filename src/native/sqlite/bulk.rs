@@ -8,12 +8,11 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
-use crate::db::novel_query::select_sql;
 use crate::db::NovelRecord;
 use crate::error::Result;
 
 use super::record_map::record_from_row;
-pub(crate) use super::repository::upsert_record_conn;
+use super::repository::{upsert_record_conn_with_id, SELECT_ALL_NATIVE_SQL};
 use super::sqlite_error;
 
 /// Maximum number of ids bound into one `DELETE ... IN (...)` statement.
@@ -23,8 +22,7 @@ const DELETE_CHUNK: usize = 200;
 pub(crate) fn load_all_records(
     conn: &Connection,
 ) -> Result<BTreeMap<i64, NovelRecord>> {
-    let sql = format!("{} ORDER BY n.id", select_sql());
-    let mut statement = conn.prepare(&sql).map_err(sqlite_error)?;
+    let mut statement = conn.prepare_cached(SELECT_ALL_NATIVE_SQL.as_str()).map_err(sqlite_error)?;
     let mut rows = statement.query([]).map_err(sqlite_error)?;
     let mut map = BTreeMap::new();
     while let Some(row) = rows.next().map_err(sqlite_error)? {
@@ -55,7 +53,7 @@ pub(crate) fn replace_records_conn(
 ) -> Result<()> {
     let existing: Vec<i64> = {
         let mut statement = conn
-            .prepare("SELECT id FROM novels ORDER BY id")
+            .prepare_cached("SELECT id FROM novels ORDER BY id")
             .map_err(sqlite_error)?;
         let rows = statement.query_map([], |row| row.get(0)).map_err(sqlite_error)?;
         let mut ids = Vec::new();
@@ -66,9 +64,7 @@ pub(crate) fn replace_records_conn(
     };
 
     for (&id, record) in records {
-        let mut normalized = record.clone();
-        normalized.id = id;
-        upsert_record_conn(conn, &normalized)?;
+        upsert_record_conn_with_id(conn, id, record)?;
     }
     let stale: Vec<i64> = existing
         .into_iter()
@@ -87,5 +83,42 @@ pub(crate) fn replace_records_conn(
     }
     // upsert_record_conn only advances the sequence. Never rewind it to the
     // maximum published ID: higher IDs may belong to live reservations.
+    Ok(())
+}
+
+/// Persist only the difference between the transaction's `before` snapshot and
+/// the caller's `after` snapshot. Unchanged records issue no SQL at all; this
+/// makes tag/freeze/batch edits proportional to the changed rows instead of
+/// the whole library. All removals keep the gate-origin binding and cascade
+/// semantics of [`replace_records_conn`].
+pub(crate) fn apply_record_diff_conn(
+    conn: &Connection,
+    before: &BTreeMap<i64, NovelRecord>,
+    after: &BTreeMap<i64, NovelRecord>,
+) -> Result<()> {
+    for (&id, record) in after {
+        if before.get(&id) == Some(record) {
+            continue;
+        }
+        upsert_record_conn_with_id(conn, id, record)?;
+    }
+    let stale: Vec<i64> = before
+        .keys()
+        .copied()
+        .filter(|id| !after.contains_key(id))
+        .collect();
+    for id in &stale {
+        super::repository::bind_existing_record_origin(conn, *id)?;
+    }
+    for chunk in stale.chunks(DELETE_CHUNK) {
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("DELETE FROM novels WHERE id IN ({placeholders})");
+        conn.prepare_cached(&sql)
+            .map_err(sqlite_error)?
+            .execute(rusqlite::params_from_iter(chunk.iter()))
+            .map_err(sqlite_error)?;
+    }
     Ok(())
 }

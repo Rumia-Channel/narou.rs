@@ -523,7 +523,7 @@ pub fn recover_maintenance(cursor: &mut NativeRecoveryCursor) -> Result<()> {
                 }) {
                     let _ = guard.busy_timeout(std::time::Duration::from_millis(50));
                     let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                    let _ = guard.busy_timeout(std::time::Duration::from_secs(5));
+                    let _ = guard.busy_timeout(crate::native::sqlite::SQLITE_BUSY_TIMEOUT);
                 }
             }
         }

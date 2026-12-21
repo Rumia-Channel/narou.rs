@@ -885,7 +885,7 @@ pub(crate) fn reconcile_cutover_intent(narou_dir: &Path) -> Result<()> {
         return Ok(());
     }
     let conn = rusqlite::Connection::open(&db_path).map_err(super::sqlite_error)?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    let _ = super::config::configure_aux(&conn);
     let pending_row = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='cutover_meta')",

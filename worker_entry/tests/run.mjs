@@ -183,7 +183,7 @@ dev = spawn(
     });
     exitCode = tagSequence.status ?? 1;
   }
-  for (const name of ["list_snapshot.mjs", "freeze.mjs", "virtual_attributes.mjs", "virtual_membership.mjs", "virtual_updates.mjs", "epub_order.mjs"]) {
+  for (const name of ["list_snapshot.mjs", "freeze.mjs", "virtual_attributes.mjs", "virtual_membership.mjs", "virtual_updates.mjs", "epub_order.mjs", "virtual_ncode_search.mjs"]) {
     if (exitCode !== 0) break;
     if (testPattern && !new RegExp(testPattern).test(name)) continue;
     const virtual = spawnSync(process.execPath, [join(here, name)], {
@@ -192,6 +192,7 @@ dev = spawn(
         ...process.env, BASE_URL: base, NAROU_ADMIN_TOKEN: token,
         NAROU_TEST_CONFIG: testConfig, NAROU_TEST_PERSIST: persist,
         NAROU_WRANGLER_VERSION: WRANGLER_VERSION,
+        CF_ACCESS_CLIENT_ID: accessClientId, CF_ACCESS_CLIENT_SECRET: accessClientSecret,
       },
     });
     exitCode = virtual.status ?? 1;

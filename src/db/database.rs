@@ -51,7 +51,8 @@ impl Database {
                     let yaml_path = inventory.inventory_path("database", InventoryScope::Local);
                     state.with_compat_lock(|| crate::db::inventory::with_exclusive_file_lock(&yaml_path, || {
                     let repo =
-                        crate::native::sqlite::SqliteNovelRepository::new(state.conn_ref().clone());
+                        crate::native::sqlite::SqliteNovelRepository::new(state.conn_ref().clone())
+                            .with_readers(state.read_pool());
                     let index_path =
                         inventory.inventory_path("database_index", InventoryScope::Local);
                     let file_content = match std::fs::read_to_string(&yaml_path) {
@@ -276,10 +277,13 @@ impl Database {
     pub fn refresh(&mut self) -> Result<()> {
         #[cfg(feature = "native-runtime")]
         if let Some(repo) = &self.sqlite {
-            let conn = repo.conn_handle();
-            let loaded = crate::native::sqlite::bulk::load_all_records(
-                &conn.lock(),
-            )?;
+            let loaded = match repo.read_pool().and_then(|pool| pool.try_checkout()) {
+                Some(reader) => crate::native::sqlite::bulk::load_all_records(&reader)?,
+                None => {
+                    let conn = repo.conn_handle();
+                    crate::native::sqlite::bulk::load_all_records(&conn.lock())?
+                }
+            };
             self.replace_record_snapshot(Arc::new(loaded));
             // 索引 (`by_toc_url` / `by_title`) はリレーショナル側の全件から作り直す。
             // `get_by_toc_url` / `find_by_title` は索引しか見ないため、SQLite モードで
@@ -374,14 +378,14 @@ impl Database {
         &mut self, fence: &crate::platform::WriteFence, id: crate::platform::NovelId,
         update: impl FnOnce(&mut NovelRecord) -> Result<()>,
     ) -> Result<bool> {
-        self.update_existing_record(record_mutation::RecordMutation::ExistingRow { fence, id }, id, update)
+        self.update_existing_record(record_mutation::RecordMutation::ExistingRow { fence }, id, update)
     }
 
     pub(crate) fn mark_update_checked_with_fence(
         &mut self, fence: &crate::platform::WriteFence, id: crate::platform::NovelId,
     ) -> Result<bool> {
         let mutation = if self.using_sqlite() {
-            record_mutation::RecordMutation::ExistingRow { fence, id }
+            record_mutation::RecordMutation::ExistingRow { fence }
         } else {
             record_mutation::RecordMutation::UpdateChecked { fence, id }
         };
@@ -608,6 +612,10 @@ impl Database {
                 Option<crate::application::tag_sequence::LibraryTags>,
             > = std::cell::RefCell::new(None);
             let finished_claims = std::cell::RefCell::new(None);
+            // The acknowledged snapshot is a cheap Arc clone and a safe
+            // baseline for diffing: any concurrent change is either already
+            // in `updated` (re-upserted idempotently) or deleted harmlessly.
+            let before_snapshot = Arc::clone(&self.persisted);
             let (updated, result, compat) = state.with_compat_lock(|| {
                 let compat = state.compat_now();
                 let operation = || {
@@ -642,13 +650,7 @@ impl Database {
                     if let Some(marker) = transfer_marker {
                         crate::native::sqlite::content::invalidate_transfer_projection(&tx, marker.novel_id.0)?;
                     }
-                    if !compat && let Some(record_mutation::RecordMutation::ExistingRow { id, .. }) = mutation {
-                        if let Some(record) = updated.get(&id.0) {
-                            crate::native::sqlite::bulk::upsert_record_conn(&tx, record)?;
-                        }
-                    } else {
-                        crate::native::sqlite::bulk::replace_records_conn(&tx, &updated)?;
-                    }
+                    crate::native::sqlite::bulk::apply_record_diff_conn(&tx, &before_snapshot, &updated)?;
                     record_claims.finish_sql(&tx)?;
                     // 連番表を作品と同じトランザクションで確定する。別の
                     // トランザクションにすると「作品を保存した順」と「連番を

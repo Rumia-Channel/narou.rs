@@ -201,13 +201,9 @@ pub async fn storage_mode_set(
 /// certain.
 fn probe_sqlite_database(narou_dir: &std::path::Path) -> std::result::Result<(), String> {
     std::fs::create_dir_all(narou_dir).map_err(|error| error.to_string())?;
-    let connection = rusqlite::Connection::open(narou_dir.join("db.sqlite"))
+    let mut connection = rusqlite::Connection::open(narou_dir.join("db.sqlite"))
         .map_err(|error| error.to_string())?;
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .map_err(|error| format!("journal_mode: {error}"))?;
-    connection
-        .busy_timeout(std::time::Duration::from_secs(5))
+    crate::native::sqlite::config::configure_writer(&mut connection)
         .map_err(|error| error.to_string())?;
     Ok(())
 }

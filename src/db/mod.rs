@@ -40,6 +40,16 @@ pub static DATABASE: Mutex<Option<Database>> = Mutex::new(None);
 
 #[cfg(feature = "native-runtime")]
 pub fn init_database() -> Result<()> {
+    // CLI entry points and individual commands both call this in one process
+    // (as do Web job children). When the initialized database already belongs
+    // to the current library, reuse it instead of re-reading every record and
+    // rebuilding the indexes a second time.
+    if let Ok(root) = crate::db::inventory::find_narou_root()
+        && let Some(db) = DATABASE.lock().as_ref()
+        && db.archive_root().parent() == Some(root.as_path())
+    {
+        return Ok(());
+    }
     let mut db = Database::new()?;
     let sites = crate::downloader::site_setting::effective_site_settings();
     if db.all_records().values().any(|record| crate::application::attribute_tags::needs_initialization(record, &sites)) {

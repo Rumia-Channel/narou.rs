@@ -6,7 +6,7 @@
 //! and the six-hour new-arrival marker. Rendering (DataTables `draw`,
 //! JSON, HTTP) stays in the web layer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -93,6 +93,9 @@ pub struct LibraryListRequest {
     pub include_hidden: bool,
     /// 常に一覧から除外する作品 ID（バーチャル小説のメンバーなど）。
     pub exclude_ids: Vec<i64>,
+    /// Virtual id -> folded member ncodes, used so an Any search term finds
+    /// virtual novels through their members' ncodes as well as their own row.
+    pub virtual_member_ncodes: Option<BTreeMap<i64, Vec<String>>>,
     /// Whether classifications participate in tag search and listing.
     pub attribute_tags_enabled: bool,
 }
@@ -307,6 +310,24 @@ impl LibraryService {
             .map_err(ApplicationError::platform)
     }
 
+    /// Resolve virtual ids to their members' folded ncodes for search.
+    /// Missing members and empty ncodes are skipped.
+    pub async fn virtual_member_ncodes(
+        &self,
+        members: &crate::virtual_novel::VirtualNovelMembers,
+    ) -> Result<BTreeMap<i64, Vec<String>>, ApplicationError> {
+        if members.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let ids: Vec<i64> = members.all_member_ids().into_iter().collect();
+        let records = self.records_by_ids(&ids).await?;
+        let lookup: HashMap<i64, Option<&str>> = records
+            .iter()
+            .map(|record| (record.id, record.ncode.as_deref()))
+            .collect();
+        Ok(members.member_ncodes(|id| lookup.get(&id).copied().flatten()))
+    }
+
 
     /// Build the same typed filter for leased readers and atomic metadata snapshots.
     fn prepare_list(
@@ -322,6 +343,9 @@ impl LibraryService {
             hidden.apply_to_filter(&mut filter);
         }
         filter.exclude_ids.extend(request.exclude_ids.iter().copied());
+        if let Some(ncodes) = &request.virtual_member_ncodes {
+            filter.virtual_member_ncodes = Some(ncodes.clone());
+        }
         let sort = NovelSort {
             key: request.sort_column.sort_key(),
             reverse: request.sort_order == LibrarySortOrder::Descending,
@@ -849,6 +873,7 @@ mod tests {
             hidden: None,
             include_hidden: true,
             exclude_ids: Vec::new(),
+            virtual_member_ncodes: None,
             attribute_tags_enabled: false,
         }
     }

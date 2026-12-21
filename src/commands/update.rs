@@ -14,8 +14,7 @@ use narou_rs::application::convert::{NoConvertScope, needs_convert_after_downloa
 use narou_rs::application::messages::{self, MessageSink, Stream};
 use narou_rs::application::novel_actions::mark_convert_failure;
 use narou_rs::application::target_lookup::{
-    TagExpansionVariant, TargetLookupPlan, UrlSource, expand_tag_targets_sync,
-    resolve_target_record_sync,
+    TagExpansionVariant, TargetLookupPlan, expand_tag_targets_sync,
 };
 use narou_rs::compat::{
     configure_web_subprocess_command, convert_existing_novel, current_device,
@@ -333,16 +332,23 @@ fn resolve_targets(
         let mut unresolved_count = 0usize;
         let site_settings = narou_rs::downloader::site_setting::effective_site_settings();
         for target in expand_tag_targets(targets) {
-            if let Some(id) = resolve_target_to_id(&target, &site_settings) {
-                if !resolved.contains(&id) {
-                    resolved.push(id);
+            match resolve_target_to_id(&target, &site_settings) {
+                Ok(Some(id)) => {
+                    if !resolved.contains(&id) {
+                        resolved.push(id);
+                    }
                 }
-            } else {
-                sink.emit(
-                    Stream::Stderr,
-                    &messages::update::unmanaged_target(bold_colored("[ERROR]", "red"), target),
-                );
-                unresolved_count += 1;
+                Ok(None) => {
+                    sink.emit(
+                        Stream::Stderr,
+                        &messages::update::unmanaged_target(bold_colored("[ERROR]", "red"), target),
+                    );
+                    unresolved_count += 1;
+                }
+                Err(error) => {
+                    sink.emit(Stream::Stderr, &messages::indented_error(error));
+                    unresolved_count += 1;
+                }
             }
         }
 
@@ -436,18 +442,16 @@ fn expand_tag_targets(targets: &[String]) -> Vec<String> {
     )
 }
 
-fn resolve_target_to_id(target: &str, site_settings: &[SiteSetting]) -> Option<i64> {
-    let aliases = super::load_alias_map();
-    resolve_target_record_sync(
-        TargetLookupPlan::UPDATE,
-        &aliases,
-        UrlSource::Settings(site_settings),
+fn resolve_target_to_id(
+    target: &str,
+    site_settings: &[SiteSetting],
+) -> narou_rs::error::Result<Option<i64>> {
+    super::resolve_target_to_id_with(
         target,
+        TargetLookupPlan::UPDATE,
+        site_settings,
         &narou_rs::native::novel_repository::NativeNovelRepository::new(),
     )
-    .ok()
-    .flatten()
-    .map(|record| record.id)
 }
 
 fn sort_update_ids_by_key(ids: &mut [i64], key: &str) {

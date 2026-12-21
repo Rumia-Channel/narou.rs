@@ -52,7 +52,7 @@ struct InspectEntry {
 }
 
 fn resolve_inspect_entry(target: &str) -> Result<Option<InspectEntry>, String> {
-    let Some(id) = super::resolve_target_to_id(target) else { return Ok(None); };
+    let Some(id) = super::resolve_target_to_id(target).map_err(|error| error.to_string())? else { return Ok(None); };
     let record = narou_rs::native::novel_repository::NativeNovelRepository::new().get_current_sync(id.into()).map_err(|error| error.to_string())?;
     let Some(record) = record else { return Ok(None); };
     let keys = narou_rs::platform::NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory).map_err(|error| error.to_string())?;

@@ -279,6 +279,9 @@ function matchFilterToken(novel, token) {
   // N-code or numeric id in it, and the record id itself.
   const pageUrl = target(novel.display_url || novel.toc_url).replace(/\/+$/, '');
   const urlSegment = pageUrl.split('/').pop() || '';
+  const memberNcodes = Array.isArray(novel.virtual_member_ncodes)
+    ? novel.virtual_member_ncodes.map(target)
+    : [];
   const matchIdentity = (value) => {
     if (!value) return false;
     if (value.includes('://')) return pageUrl.includes(value.replace(/\/+$/, ''));
@@ -311,8 +314,14 @@ function matchFilterToken(novel, token) {
       break;
     default:
       matched = values.length > 0
-        ? values.some(v => plainText.includes(v) || matchIdentity(v))
-        : plainText.includes(token.value) || matchIdentity(token.value);
+        ? values.some(v =>
+          plainText.includes(v)
+          || matchIdentity(v)
+          || memberNcodes.some(ncode => ncode.includes(v))
+        )
+        : plainText.includes(token.value)
+          || matchIdentity(token.value)
+          || memberNcodes.some(ncode => ncode.includes(token.value));
       break;
   }
 
