@@ -77,6 +77,46 @@ test('pasted Pixiv display URL filters the same novel as its source link', () =>
   assert.deepEqual(Array.from(context.getFilteredNovels(), item => item.id), [10]);
 });
 
+test('virtual novel rows match free-text search by their members ncodes', () => {
+  const parent = {
+    id: 20,
+    title: '合本',
+    author: '作者',
+    sitename: 'サイト',
+    toc_url: 'https://narou.rs/virtual/20',
+    ncode: 'vs_20',
+    tags: ['vs_20'],
+    virtual_member_ncodes: ['n9669bk', 'n1980en'],
+  };
+  const ordinary = {
+    id: 21,
+    title: '別の作品',
+    author: '別の作者',
+    sitename: 'サイト',
+    toc_url: 'https://ncode.syosetu.com/n1111aa/',
+    ncode: 'n1111aa',
+  };
+  context.State = {
+    novels: [parent, ordinary],
+    selectedIds: new Set(),
+    viewFrozen: true,
+    viewNonfrozen: true,
+    filterText: 'n9669bk',
+  };
+  const ids = () => Array.from(context.getFilteredNovels(), item => item.id);
+  assert.deepEqual(ids(), [20]);
+  for (const query of ['N9669BK', '9669', 'n1980en', 'missing|n9669bk', 'vs_20']) {
+    context.State.filterText = query;
+    assert.deepEqual(ids(), [20], `query ${query}`);
+  }
+  context.State.filterText = '-n9669bk';
+  assert.deepEqual(ids(), [21]);
+  for (const query of ['title:n9669bk', 'author:n9669bk', 'tag:n9669bk', 'n000000']) {
+    context.State.filterText = query;
+    assert.deepEqual(ids(), [], `query ${query}`);
+  }
+});
+
 test('selection survives filtering and is pruned only by authoritative removal', () => {
   context.State = {
     novels: [{ id: 1, tags: ['shown'] }, { id: 2, tags: ['hidden'] }],

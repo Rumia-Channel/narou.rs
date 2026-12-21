@@ -75,6 +75,27 @@ impl VirtualNovelMembers {
             .collect()
     }
 
+    /// Virtual id -> folded member ncodes, using the caller's current record
+    /// lookup. Missing members and empty ncodes are skipped. Used by search so
+    /// an Any term can match a virtual parent through its members' ncodes.
+    pub fn member_ncodes<'a>(
+        &self,
+        lookup: impl Fn(i64) -> Option<&'a str>,
+    ) -> BTreeMap<i64, Vec<String>> {
+        self.groups
+            .iter()
+            .filter_map(|(virtual_id, members)| {
+                let ncodes: Vec<String> = members
+                    .iter()
+                    .filter_map(|member| lookup(*member))
+                    .map(|ncode| ncode.trim().to_lowercase())
+                    .filter(|ncode| !ncode.is_empty())
+                    .collect();
+                (!ncodes.is_empty()).then_some((*virtual_id, ncodes))
+            })
+            .collect()
+    }
+
     /// 仮想小説に既に属しているメンバー ID。
     pub fn owner_of(&self, member_id: i64) -> Option<i64> {
         self.groups.iter().find_map(|(virtual_id, members)| {

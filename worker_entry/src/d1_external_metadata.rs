@@ -31,7 +31,9 @@ impl ExternalMetadataSource for D1NovelRepository {
         Box::pin(async move {
             let mut inputs = self.web_list_inputs(request.include_hidden).await.map_err(ApplicationError::platform)?;
             // D1 evaluates frozen status against the table in the snapshot itself.
-            let query = request.query(inputs.hidden.as_ref(), &HashSet::new(), &inputs.members, inputs.attribute_tags_enabled);
+            let mut query = request.query(inputs.hidden.as_ref(), &HashSet::new(), &inputs.members, inputs.attribute_tags_enabled);
+            query.filter.virtual_member_ncodes = (!inputs.virtual_member_ncodes.is_empty())
+                .then(|| inputs.virtual_member_ncodes.clone());
             let (page, titles) = self.public_snapshot(query, &mut inputs, MetadataView::ExternalList).await?;
             Ok(ExternalList::from_snapshot(request, page, &inputs.members, &titles, inputs.attribute_tags_enabled))
         })

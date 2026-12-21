@@ -669,6 +669,7 @@ mod tests {
                 sort_column: crate::application::LibrarySortColumn::Id,
                 sort_order: crate::application::LibrarySortOrder::Ascending,
                 hidden: None, include_hidden: true, exclude_ids: Vec::new(),
+                virtual_member_ncodes: None,
                 attribute_tags_enabled: false,
             };
             let gate_dir = temp.path().join("小説データ/.objects/.narou-transfer/.gate");

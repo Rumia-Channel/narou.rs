@@ -495,7 +495,16 @@ impl ExternalApiService {
         let frozen_ids = self.library.frozen_ids().await?;
         let attribute_tags_enabled = attribute_tags::enabled(&self.settings).await;
 
-        let query = request.query(hidden.as_ref(), &frozen_ids, &members, attribute_tags_enabled);
+        let mut query = request.query(hidden.as_ref(), &frozen_ids, &members, attribute_tags_enabled);
+        if !members.is_empty()
+            && query.filter.terms.iter().any(|term| {
+                term.field == crate::platform::SearchField::Any && !term.values.is_empty()
+            })
+        {
+            query.filter.virtual_member_ncodes = Some(
+                self.library.virtual_member_ncodes(&members).await?,
+            );
+        }
         // 無制限 (`limit=all` / `limit=0`) は `usize::MAX` を渡す。
         // ページングの切り出しはリポジトリ側の責務 (native は
         // `skip(offset).take(limit)`、D1 は SQL の LIMIT/OFFSET)。

@@ -109,6 +109,9 @@ async fn api_list_inner(env: &Env, params: ListParams) -> worker::Result<Respons
         Err(error) => return json_error(503, "service_unavailable", Some(&error.to_string())),
     };
     let exclude_ids = inputs.members.all_member_ids().into_iter().collect();
+    let virtual_member_ncodes = inputs.virtual_member_ncodes;
+    let request_member_ncodes = (!virtual_member_ncodes.is_empty())
+        .then(|| virtual_member_ncodes.clone());
     let primary_library = narou_rs::application::LibraryService::new(
         repository.clone(),
         std::sync::Arc::new(narou_rs::platform::SystemClock),
@@ -126,6 +129,7 @@ async fn api_list_inner(env: &Env, params: ListParams) -> worker::Result<Respons
             hidden: inputs.hidden,
             include_hidden,
             exclude_ids,
+            virtual_member_ncodes: request_member_ncodes,
             attribute_tags_enabled: inputs.attribute_tags_enabled,
         }, |query| async {
             repository.web_list_snapshot(query, inputs.raw_members).await
@@ -166,6 +170,10 @@ async fn api_list_inner(env: &Env, params: ListParams) -> worker::Result<Respons
             display_url: record.display_url,
             ncode: record.ncode,
             general_all_no: record.general_all_no,
+            virtual_member_ncodes: virtual_member_ncodes
+                .get(&record.id)
+                .cloned()
+                .unwrap_or_default(),
         })
         .collect();
 

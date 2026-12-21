@@ -387,6 +387,15 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
         std::sync::Arc::new(d1_repository::D1FreezeStore::new(db)),
         std::sync::Arc::new(narou_rs::application::site_definitions::SiteSettingsSnapshot::new(sites)),
     );
+    let inputs = match repository.web_list_inputs(true).await {
+        Ok(inputs) => inputs,
+        Err(error) => return webui::application_error_response(
+            &narou_rs::application::ApplicationError::platform(error),
+        ),
+    };
+    let virtual_member_ncodes = inputs.virtual_member_ncodes;
+    let request_member_ncodes = (!virtual_member_ncodes.is_empty())
+        .then(|| virtual_member_ncodes.clone());
     let page = library.list_metadata_snapshot(&narou_rs::application::LibraryListRequest {
         search,
         start,
@@ -396,6 +405,7 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
         hidden: None,
         include_hidden: true,
         exclude_ids: Vec::new(),
+        virtual_member_ncodes: request_member_ncodes,
         attribute_tags_enabled: attributes_enabled,
     }, |query| async {
         repository.raw_list_snapshot(query).await
@@ -424,6 +434,7 @@ async fn api_novels(req: Request, env: Env) -> Result<Response> {
                 "length": row.length,
                 "toc_url": row.toc_url,
                 "general_all_no": row.general_all_no,
+                "virtual_member_ncodes": virtual_member_ncodes.get(&row.id).cloned().unwrap_or_default(),
             })
         })
         .collect::<Vec<_>>();

@@ -85,6 +85,7 @@ pub(crate) struct WebListInputs {
     pub(crate) hidden: Option<narou_rs::hidden::HiddenState>,
     pub(crate) members: narou_rs::virtual_novel::VirtualNovelMembers,
     pub(crate) raw_members: Option<String>,
+    pub(crate) virtual_member_ncodes: BTreeMap<i64, Vec<String>>,
     pub(crate) attribute_tags_enabled: bool,
 }
 
@@ -193,6 +194,7 @@ impl D1NovelRepository {
             hidden: None,
             members: Default::default(),
             raw_members: None,
+            virtual_member_ncodes: BTreeMap::new(),
             attribute_tags_enabled: false,
         };
         for row in state.results::<StateRow>().map_err(worker_error)? {
@@ -209,7 +211,41 @@ impl D1NovelRepository {
                 _ => unreachable!("unexpected list setting"),
             }
         }
+        inputs.virtual_member_ncodes = self.virtual_member_ncodes(&inputs.members).await?;
         Ok(inputs)
+    }
+
+    /// Fold the members' D1 ncodes per virtual novel for Web/API search.
+    async fn virtual_member_ncodes(
+        &self,
+        members: &narou_rs::virtual_novel::VirtualNovelMembers,
+    ) -> Result<BTreeMap<i64, Vec<String>>> {
+        if members.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        #[derive(Deserialize)]
+        struct MemberNcodeRow {
+            id: i64,
+            ncode: Option<String>,
+        }
+        let ids: Vec<i64> = members.all_member_ids().into_iter().collect();
+        let json = serde_json::to_string(&ids).map_err(worker_error)?;
+        let primary = self.primary();
+        let statement = primary.prepare(
+            "SELECT id, ncode FROM novels WHERE id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))",
+            vec![BindValue::Text(json)],
+        )?;
+        let rows = statement
+            .all()
+            .await
+            .map_err(worker_error)?
+            .results::<MemberNcodeRow>()
+            .map_err(worker_error)?;
+        let lookup: HashMap<i64, Option<String>> = rows
+            .into_iter()
+            .map(|row| (row.id, row.ncode))
+            .collect();
+        Ok(members.member_ncodes(|id| lookup.get(&id).and_then(|ncode| ncode.as_deref())))
     }
 
     /// A buffered metadata listing has one commit point: rows, counts and

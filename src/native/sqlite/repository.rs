@@ -643,6 +643,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn any_search_matches_virtual_parent_through_member_ncodes_on_sqlite_and_memory() {
+        let (sqlite, memory) = seed_both().await;
+        let mut parent = record(10, "合本", "作者合集", "https://narou.rs/virtual/10", &["vs_10"]);
+        parent.ncode = Some("vs_10".into());
+        parent.domain = None;
+        parent.is_narou = false;
+        let parent = NovelMutation::Upsert(parent);
+        sqlite.apply_batch(vec![parent.clone()]).await.unwrap();
+        memory.apply_batch(vec![parent]).await.unwrap();
+
+        let mut groups = crate::virtual_novel::VirtualNovelMembers::default();
+        groups.insert(10, vec![1, 2]).unwrap();
+        let ncodes = groups.member_ncodes(|id| match id {
+            1 => Some("n000001"),
+            2 => Some("n000002"),
+            _ => None,
+        });
+        let filter = |terms: Vec<crate::platform::SearchTerm>| NovelFilter {
+            terms,
+            exclude_ids: vec![1, 2, 3],
+            virtual_member_ncodes: Some(ncodes.clone()),
+            ..Default::default()
+        };
+        let single = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, false, vec!["n000001".into()],
+        )]);
+        let or_values = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, false, vec!["missing".into(), "000002".into()],
+        )]);
+        let both = filter(vec![
+            crate::platform::SearchTerm::new(SearchField::Any, false, vec!["n000001".into()]),
+            crate::platform::SearchTerm::new(SearchField::Any, false, vec!["002".into()]),
+        ]);
+        let negated = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, true, vec!["n000001".into()],
+        )]);
+        let negated_or = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Any, true, vec!["n000001".into(), "missing".into()],
+        )]);
+        let title_only = filter(vec![crate::platform::SearchTerm::new(
+            SearchField::Title, false, vec!["n000001".into()],
+        )]);
+        for (filter, expected) in [
+            (single, vec![10]),
+            (or_values, vec![10]),
+            (both, vec![10]),
+            (negated, vec![]),
+            (negated_or, vec![]),
+            (title_only, vec![]),
+        ] {
+            let query = NovelQuery::page(filter.clone(), NovelSort::default(), 0, 100);
+            let memory_ids: Vec<i64> = memory.query(&query).await.unwrap().iter().map(|r| r.id).collect();
+            assert_eq!(memory_ids, expected, "in-memory Any matching");
+            assert_eq!(memory.count(&filter).await.unwrap(), expected.len() as u64);
+            let page = sqlite.metadata_page_snapshot(&query).await.unwrap().unwrap();
+            let sqlite_ids: Vec<i64> = page.records.iter().map(|r| r.id).collect();
+            assert_eq!(sqlite_ids, expected, "SQLite Any matching");
+            assert_eq!(page.records_filtered, expected.len() as u64);
+        }
+    }
+
+    #[tokio::test]
     async fn metadata_page_preserves_filters_counts_pagination_and_freeze_without_writes() {
         let (sqlite, memory) = seed_both().await;
         let freeze = SqliteFreezeStore::new(sqlite.conn.clone());
