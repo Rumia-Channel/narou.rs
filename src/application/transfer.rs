@@ -98,7 +98,8 @@ pub mod decimal_u64_opt {
 // ---------------------------------------------------------------------------
 
 /// HTTP `protocol_version` for `/api/transfer/v2`. Distinct from the archive
-/// `format_version` (which stays 2 and can still read version 1 archives).
+/// `format_version` (latest archive is 3; the NDJSON wire header keeps
+/// `WIRE_FORMAT_VERSION = 2` and readers accept archive versions 1 and 2).
 pub const PROTOCOL_VERSION: u32 = crate::transfer::protocol::PROTOCOL_VERSION;
 /// Maximum HTTP binary body including framing.
 pub const MAX_BINARY_BODY_BYTES: usize =
@@ -3158,7 +3159,7 @@ impl TransferService {
                     let file=self.journal.file(&row.session_id,cursor.file_id).await?.ok_or_else(||TransferError::invalid("snapshot_missing","prepared file row missing"))?;
                     if file.novel_ordinal!=cursor.novel{break;}
                     if !cursor.first_file{output.push(b',');}cursor.first_file=false;
-                    let entry=crate::transfer::ArchiveFile{path:file.logical_path,size:Some(file.size),sha256:Some(file.sha256),bytes:Vec::new()};
+                    let entry=crate::transfer::ArchiveFile{path:file.logical_path,size:Some(file.size),sha256:Some(file.sha256),bytes:Vec::new(),blob:None};
                     output.extend_from_slice(&serde_json::to_vec(&entry).map_err(TransferError::platform)?);cursor.file_id+=1;budget.records+=1;
                 }
                 let next=if cursor.file_id<ext.selected_files_count{self.journal.file(&row.session_id,cursor.file_id).await?}else{None};

@@ -992,3 +992,205 @@ fn large_binary_entry_roundtrips_through_file_streaming_cli() {
     assert_eq!(size, 17 * 1024 * 1024);
     assert_eq!(actual.finalize(), expected.finalize());
 }
+
+// --- shared illustration blobs -------------------------------------------------
+
+const SHARED_ILLUSTRATION: &[u8] = b"shared illustration bytes";
+const UNIQUE_ILLUSTRATION: &[u8] = b"unique illustration bytes";
+
+/// Builds a YAML library with two ordinary works whose illustration bytes
+/// overlap: both own `挿絵/shared.png` with identical bytes, the second work
+/// also carries the same bytes as `挿絵/alias.png`, and the first work adds a
+/// `挿絵/unique.png` that nobody else has.
+fn create_shared_illustration_library(root: &Path) {
+    let narou_dir = root.join(".narou");
+    std::fs::create_dir_all(&narou_dir).unwrap();
+    std::fs::write(
+        narou_dir.join("database.yaml"),
+        r#"---
+1:
+  id: 1
+  author: 作者一
+  title: 作品一
+  file_title: n1111aa
+  toc_url: https://example.test/novel/1/
+  sitename: ExampleSite
+  novel_type: 1
+  end: false
+  last_update: 2026-04-20 00:00:00.000000000 +09:00
+  use_subdirectory: false
+  tags:
+    - タグ
+  ncode: n1111aa
+  domain: example.test
+  general_all_no: 1
+  is_narou: false
+2:
+  id: 2
+  author: 作者二
+  title: 作品二
+  file_title: n2222bb
+  toc_url: https://example.test/novel/2/
+  sitename: ExampleSite
+  novel_type: 1
+  end: false
+  last_update: 2026-04-20 00:00:00.000000000 +09:00
+  use_subdirectory: false
+  tags:
+    - タグ
+  ncode: n2222bb
+  domain: example.test
+  general_all_no: 1
+  is_narou: false
+"#,
+    )
+    .unwrap();
+
+    for (folder, title, author, url) in [
+        ("n1111aa", "作品一", "作者一", MEMBER_ONE_URL),
+        ("n2222bb", "作品二", "作者二", MEMBER_TWO_URL),
+    ] {
+        let dir = root.join("小説データ").join("ExampleSite").join(folder);
+        std::fs::create_dir_all(dir.join("本文")).unwrap();
+        std::fs::create_dir_all(dir.join("挿絵")).unwrap();
+        std::fs::write(
+            dir.join("toc.yaml"),
+            format!(
+                "---\ntitle: {title}\nauthor: {author}\ntoc_url: {url}\nstory: あらすじ\nsubtitles:\n  - index: '1'\n    href: '1'\n    chapter: ''\n    subchapter: ''\n    subtitle: 第一話\n    file_subtitle: 第一話\n    subdate: '2026-04-20'\nnovel_type: 1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(SECTION_FILE),
+            "---\nsubtitle: 第一話\nbody: |\n  本文です\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("挿絵").join("shared.png"), SHARED_ILLUSTRATION).unwrap();
+    }
+    let first = root.join("小説データ").join("ExampleSite").join("n1111aa");
+    std::fs::write(first.join("挿絵").join("unique.png"), UNIQUE_ILLUSTRATION).unwrap();
+    let second = root.join("小説データ").join("ExampleSite").join("n2222bb");
+    std::fs::write(second.join("挿絵").join("alias.png"), SHARED_ILLUSTRATION).unwrap();
+}
+
+fn find_files(root: &Path, name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.extend(find_files(&path, name));
+            } else if path.file_name().and_then(|value| value.to_str()) == Some(name) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Identical illustration bytes are stored once as a shared `blobs/<sha256>`
+/// entry even across novels and file names, every logical file references
+/// that blob in the format-3 manifest, and importing restores each novel's
+/// own `挿絵/` copies byte for byte.
+#[test]
+fn export_deduplicates_identical_illustrations_across_novels() {
+    use std::io::Read;
+    use sha2::{Digest, Sha256};
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    let target = temp.path().join("target");
+    create_shared_illustration_library(&source);
+    std::fs::create_dir_all(target.join(".narou")).unwrap();
+
+    let shared_sha = hex::encode(Sha256::digest(SHARED_ILLUSTRATION));
+    let unique_sha = hex::encode(Sha256::digest(UNIQUE_ILLUSTRATION));
+    let shared_entry = format!("blobs/{shared_sha}");
+    let unique_entry = format!("blobs/{unique_sha}");
+
+    let zip_path = temp.path().join("shared-illustrations.zip");
+    let zip_arg = zip_path.to_string_lossy().to_string();
+    let exported = run(&source, &source, &["export", "1", "2", "-o", zip_arg.as_str()]);
+    assert_success(&exported, "narou export (shared illustrations)");
+
+    let bytes = std::fs::read(&zip_path).unwrap();
+    let parsed = narou_rs::transfer::parse_archive(&bytes).unwrap();
+    assert_eq!(parsed.manifest.format_version, 3);
+    assert_eq!(parsed.manifest.novels.len(), 2);
+
+    // Exactly one physical blob entry per distinct illustration content, and
+    // no per-novel physical copies of any illustration.
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let names: Vec<String> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
+    let blobs: Vec<&String> = names
+        .iter()
+        .filter(|name| name.starts_with("blobs/"))
+        .collect();
+    assert_eq!(blobs.len(), 2, "one blob per distinct content: {names:?}");
+    assert_eq!(
+        names.iter().filter(|name| name.as_str() == shared_entry.as_str()).count(),
+        1,
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|name| name.as_str() == unique_entry.as_str()).count(),
+        1,
+        "{names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| name.contains("/挿絵/")),
+        "illustrations must not be stored per novel: {names:?}"
+    );
+    let mut shared_blob = Vec::new();
+    archive.by_name(&shared_entry).unwrap().read_to_end(&mut shared_blob).unwrap();
+    assert_eq!(shared_blob, SHARED_ILLUSTRATION);
+
+    // Every logical illustration references its content blob; ordinary files
+    // stay per-novel entries without a blob.
+    let file_blob = |url: &str, path: &str| -> &narou_rs::transfer::ArchiveFile {
+        let novel = parsed
+            .manifest
+            .novels
+            .iter()
+            .find(|novel| novel.toc_url == url)
+            .unwrap();
+        novel.files.iter().find(|file| file.path == path).unwrap()
+    };
+    for (url, path) in [
+        (MEMBER_ONE_URL, "挿絵/shared.png"),
+        (MEMBER_TWO_URL, "挿絵/shared.png"),
+        (MEMBER_TWO_URL, "挿絵/alias.png"),
+    ] {
+        let file = file_blob(url, path);
+        assert_eq!(file.blob.as_deref(), Some(shared_sha.as_str()), "{url} {path}");
+        assert_eq!(file.sha256.as_deref(), Some(shared_sha.as_str()), "{url} {path}");
+        assert_eq!(file.size, Some(SHARED_ILLUSTRATION.len() as u64), "{url} {path}");
+    }
+    let unique = file_blob(MEMBER_ONE_URL, "挿絵/unique.png");
+    assert_eq!(unique.blob.as_deref(), Some(unique_sha.as_str()));
+    assert_eq!(unique.sha256.as_deref(), Some(unique_sha.as_str()));
+    assert_eq!(unique.size, Some(UNIQUE_ILLUSTRATION.len() as u64));
+    assert_eq!(file_blob(MEMBER_ONE_URL, "toc.yaml").blob, None);
+    assert_eq!(file_blob(MEMBER_TWO_URL, "toc.yaml").blob, None);
+
+    // Importing restores one logical copy per novel, byte for byte.
+    let imported = run(&target, &target, &["import", zip_arg.as_str()]);
+    assert_success(&imported, "narou import (shared illustrations)");
+    assert!(stdout(&imported).contains("新規: 2 件"), "{}", stdout(&imported));
+    assert_eq!(read_records(&target).len(), 2);
+
+    let archive_root = target.join("小説データ");
+    let shared_restored = find_files(&archive_root, "shared.png");
+    assert_eq!(shared_restored.len(), 2, "both novels restore their own copy: {shared_restored:?}");
+    assert_ne!(shared_restored[0].parent(), shared_restored[1].parent());
+    for path in &shared_restored {
+        assert_eq!(std::fs::read(path).unwrap(), SHARED_ILLUSTRATION, "{}", path.display());
+    }
+    let alias = find_files(&archive_root, "alias.png");
+    assert_eq!(alias.len(), 1, "{alias:?}");
+    assert_eq!(std::fs::read(&alias[0]).unwrap(), SHARED_ILLUSTRATION);
+    let unique_restored = find_files(&archive_root, "unique.png");
+    assert_eq!(unique_restored.len(), 1, "{unique_restored:?}");
+    assert_eq!(std::fs::read(&unique_restored[0]).unwrap(), UNIQUE_ILLUSTRATION);
+}

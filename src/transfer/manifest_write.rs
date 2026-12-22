@@ -36,6 +36,7 @@ pub async fn write<W: AsyncWrite + Unpin>(writer: &mut W, manifest: &ArchiveMani
                 writer.write_all(b",\"size\":").await?;
                 number(writer, size).await?;
             }
+            optional(writer, "blob", file.blob.as_deref()).await?;
             writer.write_all(b"}").await?;
         }
         writer.write_all(b"]").await?;
@@ -385,7 +386,7 @@ mod tests {
                     domain: Some("d".into()), tags: vec!["first".into(), "".into()], attribute_tag: Some("小説".into()),
                     novel_type: u8::MAX, ncode: Some("n".into()), subtitle: Some("s".into()),
                     general_lastup: Some("g".into()), last_update: Some("l".into()),
-                    files: vec![ArchiveFile { path: "toc.yaml".into(), size: Some(u64::MAX), sha256: Some("hash".into()), bytes: vec![1] }],
+                    files: vec![ArchiveFile { path: "toc.yaml".into(), size: Some(u64::MAX), sha256: Some("hash".into()), bytes: vec![1], blob: Some("blob-hash".into()) }],
                     virtual_members: Some(vec!["https://example.test/日本語?x=\"quoted\"".into()]),
                 }, ArchiveNovel::default()], ..Default::default()
             };

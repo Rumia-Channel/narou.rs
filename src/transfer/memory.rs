@@ -96,6 +96,7 @@ impl MetadataBudget {
             self.charge(Self::allocation::<u8>(file.path.capacity())?)?;
             self.charge(Self::allocation::<u8>(file.bytes.capacity())?)?;
             if let Some(hash) = &file.sha256 { self.charge(Self::allocation::<u8>(hash.capacity())?)?; }
+            if let Some(blob) = &file.blob { self.charge(Self::allocation::<u8>(blob.capacity())?)?; }
         }
         Ok(())
     }

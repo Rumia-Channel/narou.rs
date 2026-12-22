@@ -54,7 +54,7 @@ ZIP の中身の仕様は [transfer-archive-format.md](transfer-archive-format.m
 
 ## 4. アーカイブの意味論
 
-- `format_version: 2` を維持し、通常作品の形式 `1` も読む。HTTP の `protocol_version: 2` とは別の版である。
+- ローカル ZIP のアーカイブ形式は `format_version: 3`（旧形式 `1` / `2` も読む）。`挿絵/` は内容 SHA-256 の共有ブロブとして ZIP に 1 回だけ格納し、Web 書き出しの `build_zip` も同じ形式でまとめる。NDJSON wire manifest の `format_version` は `2` のまま（`WIRE_FORMAT_VERSION`）で、HTTP の `protocol_version: 2` とは別の版である。ワイヤ上では各論理ファイルのレコード・バイト列は従来どおり送るため、主に保存される ZIP の重複が減る。
 - 同梱規則は `transfer-archive-format.md` を正とする。Worker に保存されていない raw を新たに取得・生成しない。ここでいう履歴は同梱対象の小説配下の cache 等であり、SQLite/D1 の履歴台帳全体を dump する別機能ではない。
 - 取り込み先のcapabilitiesはfile policyも返す。Workerのraw HTML保存禁止を維持し、Nativeの完全ZIPにある `raw/` を新規保存しない。ブラウザで除外件数・byte・用途を表示して利用者が確認した投影manifestだけを送る。確認しなければ開始しない。本文・挿絵・設定・旧本文履歴を「キャッシュ」と一括して落とさず、対応不能な必須データがあれば作品を拒否する。現行importとの違いも切替時に告知する。
 - 挿絵は prefix の LIST だけで集めない。`.illustration_cache.yaml` と `illustration_key` から共有プールも解決する。画像・APNG は変換せず全バイトを保持する。

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -97,6 +98,13 @@ pub struct ArchiveFile {
     /// Uncompressed size of `bytes`, filled in by [`build_archive`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
+    /// Content-addressed shared blob digest (`format_version >= 3`).
+    ///
+    /// When present, the bytes live in the single ZIP entry
+    /// `blobs/<lowercase sha256>` instead of `novels/<i>/<path>`. The value
+    /// must equal `sha256`, and `size` is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
 }
 
 impl ArchiveFile {
@@ -107,6 +115,7 @@ impl ArchiveFile {
             bytes,
             sha256: None,
             size: None,
+            blob: None,
         }
     }
 }
@@ -179,16 +188,23 @@ pub(crate) fn build_archive_with_limits(
     manifest: &ArchiveManifest,
     limits: Limits,
 ) -> Result<Vec<u8>> {
-    super::structure::validate(manifest)?;
-    if manifest.novels.len() > limits.max_novels {
+    let mut normalized = manifest.clone();
+    // `blob` is recomputed from the file bytes below, so stale caller copies
+    // (or none at all on legacy inputs) must not fail validation.
+    for novel in &mut normalized.novels {
+        for file in &mut novel.files {
+            file.blob = None;
+        }
+    }
+    super::structure::validate(&normalized)?;
+    if normalized.novels.len() > limits.max_novels {
         return Err(TransferError::TooLarge(format!(
             "{} novels, limit {}",
-            manifest.novels.len(),
+            normalized.novels.len(),
             limits.max_novels
         )));
     }
 
-    let mut normalized = manifest.clone();
     // Canonical ordering makes the output independent of the caller's
     // collection order. `sort_by` is stable, so fully equal novels keep their
     // relative order.
@@ -200,6 +216,7 @@ pub(crate) fn build_archive_with_limits(
 
     let mut file_count = 1usize; // manifest.json
     let mut total_uncompressed = 0u64;
+    let mut has_shared_blob = false;
 
     for (novel_index, novel) in normalized.novels.iter_mut().enumerate() {
         // The classification is metadata, not a tag: keep it out of `tags`
@@ -243,12 +260,25 @@ pub(crate) fn build_archive_with_limits(
 
             file.path = path;
             file.size = Some(size);
-            file.sha256 = Some(sha256_hex(&file.bytes));
+            let sha256 = sha256_hex(&file.bytes);
+            file.blob = if super::projection::is_illustration_path(&file.path) {
+                has_shared_blob = true;
+                Some(sha256.clone())
+            } else {
+                None
+            };
+            file.sha256 = Some(sha256);
         }
         reject_file_directory_conflicts(
             novel.files.iter().map(|file| file.path.as_str()),
             novel_index,
         )?;
+    }
+
+    if has_shared_blob {
+        // Shared blobs only exist in format 3; legacy inputs carrying
+        // illustrations are upgraded, the rest keep their version.
+        normalized.format_version = FORMAT_VERSION;
     }
 
     let manifest_bytes = serde_json::to_vec(&normalized)?;
@@ -276,8 +306,25 @@ pub(crate) fn build_archive_with_limits(
     writer.start_file(MANIFEST_PATH, options)?;
     writer.write_all(&manifest_bytes).map_err(zip_io)?;
 
+    // Shared illustration blobs come first, once each, in first-occurrence
+    // order over the sorted manifest; later references reuse the entry.
+    let mut written_blobs: HashSet<&str> = HashSet::new();
+    for novel in &normalized.novels {
+        for file in &novel.files {
+            if let Some(blob) = &file.blob
+                && written_blobs.insert(blob.as_str())
+            {
+                writer.start_file(format!("blobs/{blob}"), options)?;
+                writer.write_all(&file.bytes).map_err(zip_io)?;
+            }
+        }
+    }
+
     for (index, novel) in normalized.novels.iter().enumerate() {
         for file in &novel.files {
+            if file.blob.is_some() {
+                continue;
+            }
             let name = format!("novels/{index}/{}", file.path);
             writer.start_file(name, options)?;
             writer.write_all(&file.bytes).map_err(zip_io)?;
@@ -425,8 +472,10 @@ pub(crate) fn parse_archive_with_limits(bytes: &[u8], limits: Limits) -> Result<
         )));
     }
 
-    let mut expected: HashMap<String, ExpectedFile> = HashMap::new();
+    let mut expected: HashMap<String, Vec<ExpectedFile>> = HashMap::new();
     let mut expected_folded = HashSet::new();
+    let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+    let mut logical_files = 0usize;
     let mut normalized_paths: Vec<Vec<String>> =
         (0..manifest.novels.len()).map(|_| Vec::new()).collect();
 
@@ -455,55 +504,73 @@ pub(crate) fn parse_archive_with_limits(bytes: &[u8], limits: Limits) -> Result<
                 validate_sha256(sha256)?;
             }
 
-            let full_name = format!("novels/{novel_index}/{path}");
-            if !expected_folded.insert(full_name.to_lowercase()) {
+            let blob = super::structure::blob_sha256(file, manifest.format_version)?;
+            let full_name = match &blob {
+                Some(digest) => format!("blobs/{digest}"),
+                None => format!("novels/{novel_index}/{path}"),
+            };
+            if blob.is_none() && !expected_folded.insert(full_name.to_lowercase()) {
                 return Err(TransferError::InvalidArchive(format!(
                     "duplicate normalised archive path {full_name:?}"
                 )));
             }
-            expected.insert(
-                full_name,
-                ExpectedFile {
-                    novel_index,
-                    position,
-                    path: path.clone(),
-                    size: file.size,
-                    sha256: file.sha256.clone(),
-                },
-            );
+            if let (Some(digest), Some(size)) = (&blob, file.size) {
+                match blob_sizes.entry(digest.clone()) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(size);
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) if *slot.get() != size => {
+                        return Err(TransferError::InvalidArchive(format!(
+                            "shared blob {digest:?} is referenced with conflicting sizes"
+                        )));
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                }
+            }
+            logical_files += 1;
+            expected.entry(full_name).or_default().push(ExpectedFile {
+                novel_index,
+                position,
+                path: path.clone(),
+                size: file.size,
+                sha256: file.sha256.clone(),
+                blob,
+            });
             normalized_paths[novel_index].push(path);
         }
         reject_file_directory_conflicts(
             normalized_paths[novel_index].iter().map(String::as_str),
             novel_index,
         )?;
-    }
+     }
 
-    if expected.len().saturating_add(1) > limits.max_entries {
+    if logical_files.saturating_add(1) > limits.max_entries {
         return Err(TransferError::TooLarge(format!(
             "manifest lists {} files, limit {}",
-            expected.len(),
+            logical_files,
             limits.max_entries.saturating_sub(1)
         )));
     }
 
-    let mut matched = Vec::with_capacity(expected.len());
+    let mut matched = Vec::with_capacity(logical_files);
     for entry in file_entries {
-        let Some(expected_file) = expected.remove(&entry.name) else {
+        let Some(references) = expected.remove(&entry.name) else {
             return Err(TransferError::InvalidArchive(format!(
                 "archive entry {:?} is not listed in the manifest",
                 entry.name
             )));
         };
-        if let Some(size) = expected_file.size
-            && size != entry.size
-        {
-            return Err(TransferError::InvalidArchive(format!(
-                "entry {:?} is {size} bytes in the manifest but {} bytes in the zip",
-                entry.name, entry.size
-            )));
+        for expected_file in references {
+            if let Some(size) = expected_file.size
+                && size != entry.size
+            {
+                return Err(TransferError::InvalidArchive(format!(
+                    "entry {:?} is {size} bytes in the manifest but {} bytes in the zip",
+                    entry.name, entry.size
+                )));
+            }
+            matched.push((entry.index, expected_file));
         }
-        matched.push((entry.index, expected_file));
     }
     if let Some(missing) = expected.keys().next() {
         return Err(TransferError::InvalidArchive(format!(
@@ -534,29 +601,29 @@ pub(crate) fn parse_archive_with_limits(bytes: &[u8], limits: Limits) -> Result<
         })
         .collect();
 
+    // A shared blob entry is decoded once and cloned into every referencing
+    // logical file; `total_actual` charges each reference (logical bytes).
+    let mut shared_blobs: HashMap<usize, Arc<Vec<u8>>> = HashMap::new();
     for (entry_index, expected_file) in matched {
-        let file = archive.by_index(entry_index)?;
-        if file.size() > limits.max_file_bytes {
-            return Err(TransferError::TooLarge(format!(
-                "entry {:?} declares {} bytes, limit {}",
-                expected_file.path,
-                file.size(),
-                limits.max_file_bytes
-            )));
-        }
-
-        let mut data = Vec::new();
-        file.take(limits.max_file_bytes.saturating_add(1))
-            .read_to_end(&mut data)
-            .map_err(zip_io)?;
+        let data = if expected_file.blob.is_some() {
+            if let Some(shared) = shared_blobs.get(&entry_index) {
+                (**shared).clone()
+            } else {
+                let shared = Arc::new(read_zip_entry(
+                    &mut archive,
+                    entry_index,
+                    &expected_file.path,
+                    limits,
+                )?);
+                let bytes = (*shared).clone();
+                shared_blobs.insert(entry_index, shared);
+                bytes
+            }
+        } else {
+            read_zip_entry(&mut archive, entry_index, &expected_file.path, limits)?
+        };
 
         let actual_size = data.len() as u64;
-        if actual_size > limits.max_file_bytes {
-            return Err(TransferError::TooLarge(format!(
-                "entry {:?} expands to {actual_size} bytes, limit {}",
-                expected_file.path, limits.max_file_bytes
-            )));
-        }
         total_actual = total_actual
             .checked_add(actual_size)
             .ok_or_else(|| TransferError::TooLarge("uncompressed size overflow".into()))?;
@@ -607,12 +674,43 @@ struct ExpectedFile {
     path: String,
     size: Option<u64>,
     sha256: Option<String>,
+    blob: Option<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+/// Reads one physical ZIP entry under the per-file budget: the declared
+/// size is checked before reading and the expanded bytes after.
+fn read_zip_entry(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+    path: &str,
+    limits: Limits,
+) -> Result<Vec<u8>> {
+    let file = archive.by_index(index)?;
+    if file.size() > limits.max_file_bytes {
+        return Err(TransferError::TooLarge(format!(
+            "entry {path:?} declares {} bytes, limit {}",
+            file.size(),
+            limits.max_file_bytes
+        )));
+    }
+    let mut data = Vec::new();
+    file.take(limits.max_file_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(zip_io)?;
+    let actual_size = data.len() as u64;
+    if actual_size > limits.max_file_bytes {
+        return Err(TransferError::TooLarge(format!(
+            "entry {path:?} expands to {actual_size} bytes, limit {}",
+            limits.max_file_bytes
+        )));
+    }
+    Ok(data)
 }
 
 fn zip_io(error: std::io::Error) -> TransferError {
@@ -1324,6 +1422,258 @@ mod tests {
             ),
             Err(TransferError::TooLarge(_))
         ));
+    }
+
+    const SHARED_IMAGE: &[u8] = b"shared illustration bytes";
+
+    fn make_novel(url: &str, title: &str, files: Vec<ArchiveFile>) -> ArchiveNovel {
+        ArchiveNovel {
+            toc_url: url.into(),
+            title: title.into(),
+            author: "Author".into(),
+            sitename: "Example".into(),
+            novel_type: 1,
+            files,
+            ..ArchiveNovel::default()
+        }
+    }
+
+    fn shared_illustration_manifest() -> ArchiveManifest {
+        ArchiveManifest {
+            format_version: FORMAT_VERSION,
+            novels: vec![
+                make_novel("https://example.com/a/", "A", vec![
+                    file("toc.yaml", b"toc a"),
+                    file("挿絵/first.png", SHARED_IMAGE),
+                ]),
+                make_novel("https://example.com/b/", "B", vec![
+                    file("toc.yaml", b"toc b"),
+                    file("挿絵/second.jpg", SHARED_IMAGE),
+                ]),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn blob_ref_manifest(sha: &str, size: u64) -> ArchiveManifest {
+        let mut illustration = ArchiveFile::new("挿絵/pic.png", Vec::new());
+        illustration.sha256 = Some(sha.to_owned());
+        illustration.size = Some(size);
+        illustration.blob = Some(sha.to_owned());
+        ArchiveManifest {
+            format_version: FORMAT_VERSION,
+            novels: vec![make_novel("https://example.com/a/", "A", vec![
+                file("toc.yaml", b"toc"),
+                illustration,
+            ])],
+            ..Default::default()
+        }
+    }
+
+    fn entry_names(bytes: &[u8]) -> Vec<String> {
+        let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+        (0..archive.len())
+            .map(|index| archive.by_index(index).unwrap().name().unwrap().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn shared_illustrations_are_stored_once_and_roundtrip() {
+        let bytes = build_archive(&shared_illustration_manifest()).unwrap();
+        let sha = sha256_hex(SHARED_IMAGE);
+
+        let names = entry_names(&bytes);
+        assert_eq!(names.iter().filter(|name| name.starts_with("blobs/")).count(), 1);
+        assert!(names.contains(&format!("blobs/{sha}")));
+        assert!(!names.iter().any(|name| name.contains("挿絵")));
+
+        let parsed = parse_archive(&bytes).unwrap();
+        for parsed_novel in &parsed.novels {
+            let illustration = parsed_novel.files.iter().find(|(path, _)| path.starts_with("挿絵/")).unwrap();
+            assert_eq!(illustration.1, SHARED_IMAGE);
+        }
+        // Different novels and logical names share one blob reference.
+        for parsed_novel in &parsed.manifest.novels {
+            let entry = parsed_novel.files.iter().find(|f| f.path.starts_with("挿絵/")).unwrap();
+            assert_eq!(entry.blob.as_deref(), Some(sha.as_str()));
+            assert_eq!(entry.sha256.as_deref(), Some(sha.as_str()));
+            assert_eq!(entry.size, Some(SHARED_IMAGE.len() as u64));
+        }
+    }
+
+    #[test]
+    fn shared_blob_output_is_deterministic() {
+        let first = build_archive(&shared_illustration_manifest()).unwrap();
+        let mut shuffled = shared_illustration_manifest();
+        shuffled.novels.reverse();
+        for novel in &mut shuffled.novels {
+            novel.files.reverse();
+        }
+        assert_eq!(first, build_archive(&shuffled).unwrap());
+    }
+
+    #[test]
+    fn identical_non_illustration_files_stay_separate() {
+        // Identical bytes outside `挿絵/` (and internal names inside it)
+        // are never shared: each logical file keeps its own ZIP entry.
+        let manifest = ArchiveManifest {
+            format_version: FORMAT_VERSION,
+            novels: vec![
+                make_novel("https://example.com/a/", "A", vec![
+                    file("toc.yaml", b"toc a"),
+                    file("本文/shared.txt", b"same body"),
+                    file("挿絵/nested.key", b"same key bytes"),
+                ]),
+                make_novel("https://example.com/b/", "B", vec![
+                    file("toc.yaml", b"toc b"),
+                    file("本文/shared.txt", b"same body"),
+                    file("挿絵/nested.key", b"same key bytes"),
+                ]),
+            ],
+            ..Default::default()
+        };
+        let bytes = build_archive(&manifest).unwrap();
+        let names = entry_names(&bytes);
+        assert!(!names.iter().any(|name| name.starts_with("blobs/")));
+        assert!(names.contains(&"novels/0/本文/shared.txt".to_string()));
+        assert!(names.contains(&"novels/1/本文/shared.txt".to_string()));
+        assert!(names.contains(&"novels/0/挿絵/nested.key".to_string()));
+        assert!(names.contains(&"novels/1/挿絵/nested.key".to_string()));
+        let parsed = parse_archive(&bytes).unwrap();
+        assert!(parsed.manifest.novels.iter().flat_map(|novel| &novel.files).all(|f| f.blob.is_none()));
+        assert!(parsed.novels.iter().flat_map(|novel| &novel.files).all(|(_, data)| !data.is_empty()));
+    }
+
+    #[test]
+    fn legacy_versions_upgrade_only_when_blobs_are_emitted() {
+        for version in [1, 2] {
+            let mut manifest = shared_illustration_manifest();
+            manifest.format_version = version;
+            let parsed = parse_archive(&build_archive(&manifest).unwrap()).unwrap();
+            assert_eq!(parsed.manifest.format_version, FORMAT_VERSION);
+        }
+        let mut legacy = manifest_with_files(vec![file("toc.yaml", b"toc")]);
+        legacy.format_version = 1;
+        let parsed = parse_archive(&build_archive(&legacy).unwrap()).unwrap();
+        assert_eq!(parsed.manifest.format_version, 1);
+        assert!(parsed.manifest.novels[0].files[0].blob.is_none());
+    }
+
+    #[test]
+    fn rejects_invalid_missing_orphan_and_mismatched_blobs() {
+        let sha = sha256_hex(SHARED_IMAGE);
+        let blob_name = format!("blobs/{sha}");
+        let size = SHARED_IMAGE.len() as u64;
+
+        // The blob reference must name the file digest.
+        let mut manifest = blob_ref_manifest(&sha, size);
+        manifest.novels[0].files[1].blob = Some("0".repeat(64));
+        let bytes = craft_with_manifest(&manifest, &[
+            ("novels/0/toc.yaml", b"toc"),
+            (blob_name.as_str(), SHARED_IMAGE),
+        ]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::InvalidArchive(_))));
+
+        // Blob references are format 3 only.
+        let mut manifest = blob_ref_manifest(&sha, size);
+        manifest.format_version = 2;
+        let bytes = craft_with_manifest(&manifest, &[
+            ("novels/0/toc.yaml", b"toc"),
+            (blob_name.as_str(), SHARED_IMAGE),
+        ]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::InvalidArchive(_))));
+
+        // A referenced blob that never arrives is missing.
+        let manifest = blob_ref_manifest(&sha, size);
+        let bytes = craft_with_manifest(&manifest, &[("novels/0/toc.yaml", b"toc")]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::InvalidArchive(_))));
+
+        // An unreferenced blob entry is an orphan.
+        let orphan_name = format!("blobs/{}", sha256_hex(b"orphan"));
+        let bytes = craft_with_manifest(&manifest, &[
+            ("novels/0/toc.yaml", b"toc"),
+            (blob_name.as_str(), SHARED_IMAGE),
+            (orphan_name.as_str(), b"orphan"),
+        ]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::InvalidArchive(_))));
+
+        // References to one blob must agree on size (and with the entry).
+        let mut conflicting = blob_ref_manifest(&sha, size);
+        let mut second = ArchiveFile::new("挿絵/pic.png", Vec::new());
+        second.sha256 = Some(sha.clone());
+        second.size = Some(size + 1);
+        second.blob = Some(sha.clone());
+        conflicting.novels.push(make_novel("https://example.com/b/", "B", vec![
+            file("toc.yaml", b"toc b"),
+            second,
+        ]));
+        let bytes = craft_with_manifest(&conflicting, &[
+            ("novels/0/toc.yaml", b"toc"),
+            ("novels/1/toc.yaml", b"toc b"),
+            (blob_name.as_str(), SHARED_IMAGE),
+        ]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::InvalidArchive(_))));
+
+        // A single reference whose size disagrees with the blob entry.
+        let manifest = blob_ref_manifest(&sha, size + 1);
+        let bytes = craft_with_manifest(&manifest, &[
+            ("novels/0/toc.yaml", b"toc"),
+            (blob_name.as_str(), SHARED_IMAGE),
+        ]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::InvalidArchive(_))));
+
+        // Content that does not hash to the blob name is a digest mismatch.
+        let wrong: &[u8] = b"tampered bytes";
+        let manifest = blob_ref_manifest(&sha, wrong.len() as u64);
+        let bytes = craft_with_manifest(&manifest, &[
+            ("novels/0/toc.yaml", b"toc"),
+            (blob_name.as_str(), wrong),
+        ]);
+        assert!(matches!(parse_archive(&bytes), Err(TransferError::HashMismatch { .. })));
+    }
+
+    #[test]
+    fn legacy_v2_illustrations_remain_per_novel_and_readable() {
+        let mut manifest = shared_illustration_manifest();
+        manifest.format_version = 2;
+        let bytes = craft_with_manifest(&manifest, &[
+            ("novels/0/toc.yaml", b"toc a"),
+            ("novels/0/挿絵/first.png", SHARED_IMAGE),
+            ("novels/1/toc.yaml", b"toc b"),
+            ("novels/1/挿絵/second.jpg", SHARED_IMAGE),
+        ]);
+        let names = entry_names(&bytes);
+        assert!(!names.iter().any(|name| name.starts_with("blobs/")));
+        assert!(names.contains(&"novels/0/挿絵/first.png".to_string()));
+        assert!(names.contains(&"novels/1/挿絵/second.jpg".to_string()));
+        let parsed = parse_archive(&bytes).unwrap();
+        assert_eq!(parsed.manifest.format_version, 2);
+        assert!(parsed.manifest.novels.iter().flat_map(|novel| &novel.files).all(|file| file.blob.is_none()));
+        for novel in &parsed.novels {
+            let illustration = novel.files.iter().find(|(path, _)| path.starts_with("挿絵/")).unwrap();
+            assert_eq!(illustration.1, SHARED_IMAGE);
+        }
+    }
+
+    #[test]
+    fn shared_blobs_charge_logical_bytes_and_files() {
+        let bytes = build_archive(&shared_illustration_manifest()).unwrap();
+        let (physical_bytes, physical_entries) = {
+            let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            let total: u64 = (0..archive.len()).map(|i| archive.by_index(i).unwrap().size()).sum();
+            (total, archive.len())
+        };
+        // Physical totals fit these limits; the logical (expanded) ones
+        // charge both references to the shared blob and do not.
+        assert!(matches!(
+            parse_archive_with_limits(&bytes, Limits { max_total_uncompressed: physical_bytes, ..DEFAULT_LIMITS }),
+            Err(TransferError::TooLarge(_))
+        ));
+        assert!(matches!(
+            parse_archive_with_limits(&bytes, Limits { max_entries: physical_entries, ..DEFAULT_LIMITS }),
+            Err(TransferError::TooLarge(_))
+        ));
+        assert!(parse_archive(&bytes).is_ok());
     }
 
     #[test]

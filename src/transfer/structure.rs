@@ -1,6 +1,6 @@
 //! Virtual grouping is metadata over ordinary archive works, never local IDs.
 use super::memory::{MetadataBudget, default_limit};
-use super::{ArchiveManifest, FORMAT_VERSION, MAX_NOVELS, Result, TransferError};
+use super::{ArchiveFile, ArchiveManifest, FORMAT_VERSION, MAX_NOVELS, Result, TransferError};
 
 /// A virtual parent's complete portable input set; bodies stay with members.
 pub const VIRTUAL_INPUT_FILES: [&str; 6] = [
@@ -12,8 +12,40 @@ pub fn is_virtual_input_file(path: &str) -> bool {
 }
 
 pub(super) fn version(version: u32) -> Result<()> {
-    if version == 1 || version == FORMAT_VERSION { Ok(()) }
+    if (1..=FORMAT_VERSION).contains(&version) { Ok(()) }
     else { Err(TransferError::UnsupportedVersion(version)) }
+}
+
+/// The NDJSON wire manifest stays on protocol format versions 1 and 2 even
+/// though local ZIP archives advanced to version 3.
+pub(super) fn wire_version(version: u32) -> Result<()> {
+    if version == 1 || version == 2 { Ok(()) }
+    else { Err(TransferError::UnsupportedVersion(version)) }
+}
+
+/// Resolve the shared blob entry for one manifest file.
+///
+/// Returns `None` for an ordinary per-novel file, or the lowercase SHA-256
+/// hex identifying `blobs/<sha256>`. A blob reference is only valid in format
+/// 3, must match the file digest, and requires an explicit size.
+pub(super) fn blob_sha256(file: &ArchiveFile, format_version: u32) -> Result<Option<String>> {
+    let Some(blob) = &file.blob else { return Ok(None); };
+    if format_version < 3 {
+        return Err(invalid("blob references require archive format 3"));
+    }
+    if blob.len() != 64 || !blob.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid("invalid blob sha256 digest"));
+    }
+    let Some(sha256) = &file.sha256 else {
+        return Err(invalid("blob reference requires file sha256"));
+    };
+    if !sha256.eq_ignore_ascii_case(blob) {
+        return Err(invalid("blob reference does not match file sha256"));
+    }
+    if file.size.is_none() {
+        return Err(invalid("blob reference requires file size"));
+    }
+    Ok(Some(blob.to_ascii_lowercase()))
 }
 
 pub(super) fn validate(manifest: &ArchiveManifest) -> Result<()> {
@@ -29,6 +61,9 @@ pub(super) fn validate_with_budget(manifest: &ArchiveManifest, memory: &mut Meta
     }
     let mut has_parents = false;
     for novel in &manifest.novels {
+        for file in &novel.files {
+            blob_sha256(file, manifest.format_version)?;
+        }
         if novel.virtual_members.is_some() {
             has_parents = true;
             if manifest.format_version < 2 {

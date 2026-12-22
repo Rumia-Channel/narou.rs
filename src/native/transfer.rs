@@ -102,7 +102,15 @@ fn export_to(ids:&[i64],sink:&mut dyn Write,report:&mut ImportProgress<'_>)->Res
             ensure_exportable(&archive_root,&db::existing_novel_dir_for_record(&archive_root,&record))?;let snapshot=block_on(crate::native::materialization::snapshot_leased(&objects,&mut lease,inventory.root_dir()))?;
             let current=block_on(async{content.read_record(&mut scope,NovelId(id)).await.map_err(|error|NarouError::Platform(error.to_string()))})?.ok_or_else(||NarouError::NotFound(format!("ID:{id}")))?;if current!=record{return Err(NarouError::Platform("novel_busy: metadata changed during archive snapshot".into()));}
             let toc_path=snapshot.path().join(TOC_FILE);if fs::metadata(&toc_path)?.len()>16*1024*1024{return Err(NarouError::Platform("TOC metadata exceeds16MiB".into()));}let story=crate::downloader::persistence::deserialize_toc_story(&fs::read(toc_path)?)?;
-            writer.begin_novel(archive_novel_from_record(&record,Vec::new(),story))?;let mut file_count=0;for(relative,path)in collect_novel_files(snapshot.path())?{writer.add_reader(&relative,&mut fs::File::open(path)?)?;file_count+=1;}
+            writer.begin_novel(archive_novel_from_record(&record,Vec::new(),story))?;let mut file_count=0;for(relative,path)in collect_novel_files(snapshot.path())?{
+                if crate::transfer::projection::is_illustration_path(&relative){
+                    let sha256=file_sha256(&path)?;
+                    writer.add_blob_reader(&relative,&mut fs::File::open(&path)?,&sha256)?;
+                }else{
+                    writer.add_reader(&relative,&mut fs::File::open(&path)?)?;
+                }
+                file_count+=1;
+            }
             info.push(ExportedNovelInfo{id,title:record.title.clone(),file_count});report(info.len(),total,&record.title)?;block_on(scope.refresh_all())?;
         }
         for(id,members)in &parents{
@@ -113,6 +121,27 @@ fn export_to(ids:&[i64],sink:&mut dyn Write,report:&mut ImportProgress<'_>)->Res
         let current=crate::native::virtual_novel::load()?;for(id,members)in &parents{if current.get(*id)!=Some(members.as_slice()){return Err(NarouError::Platform("novel_busy: parent membership changed during export".into()));}}
         writer.finish()?;Ok(info)
     })();let released=block_on(scope.release_all());match result{Ok(value)=>{released?;Ok(value)},Err(error)=>Err(error)}
+}
+
+/// Streams a snapshot file through SHA-256 in 64 KiB chunks.
+///
+/// Illustrations are deduplicated by content during export, so the digest
+/// must be known before the writer reads the same file again; loading the
+/// body to hash it would defeat the streaming writer.
+fn file_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Source admission is metadata-only; callers retain their original read scope

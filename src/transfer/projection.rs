@@ -247,7 +247,7 @@ pub fn classify(path: &str, virtual_parent: bool, ctx: &ClassifyContext) -> File
             FileRole::Internal
         };
     }
-    if path.strip_prefix("挿絵/").is_some() {
+    if is_illustration_path(path) {
         return FileRole::Illustration;
     }
     if is_settings_file(path) {
@@ -257,6 +257,15 @@ pub fn classify(path: &str, virtual_parent: bool, ctx: &ClassifyContext) -> File
         return FileRole::Generated;
     }
     FileRole::Unknown
+}
+
+/// Whether `path` is an illustration payload eligible for shared-blob storage.
+///
+/// This is the same test `classify` uses for [`FileRole::Illustration`]:
+/// files under `挿絵/` except runtime-internal names. Archive writers store
+/// these files in the content-addressed `blobs/<sha256>` pool.
+pub fn is_illustration_path(path: &str) -> bool {
+    !is_internal_path(path) && path.strip_prefix("挿絵/").is_some()
 }
 
 /// Paths that are never portable novel data.
