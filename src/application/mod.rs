@@ -22,6 +22,7 @@ pub mod aliases;
 pub mod api_tokens;
 pub mod external_api;
 pub mod read_api;
+pub mod browser_epub;
 pub mod authors;
 pub mod attribute_tags;
 pub mod debug;

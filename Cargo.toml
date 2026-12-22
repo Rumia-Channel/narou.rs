@@ -1,5 +1,5 @@
 [workspace]
-members = ["worker_entry", "relay", "transfer_wasm"]
+members = ["worker_entry", "relay", "transfer_wasm", "epub_wasm"]
 exclude = ["vendor/image-webp", "vendor/async_zip"]
 resolver = "3"
 

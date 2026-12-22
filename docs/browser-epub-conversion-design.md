@@ -1,6 +1,6 @@
 # ブラウザ側 AozoraEpub3_Lite 変換 設計案 (opt-in S3 直接取得)
 
-日付: 2026-12-22 / 状態: **設計提案 (未実装)**
+日付: 2026-12-22 / 状態: **設計提案** (narou.rs 側の実装済み契約・差分は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) を参照。実装は単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Web UI 組み込みは未実装)
 
 ## 1. 結論
 

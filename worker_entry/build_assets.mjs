@@ -161,10 +161,73 @@ for (const name of artifactNames) {
   transferHashParts.push(Buffer.from(name, "utf8"), bytes);
 }
 
+// Browser EPUB engine artifacts (GPL): generated outside the source
+// assets by scripts/build-epub-wasm.mjs (cargo + wasm-bindgen, never
+// inside build.rs) and copied verbatim under /assets/epub-wasm/. Same
+// fail-closed rule as the transfer codec above.
+const epubDir = join(projectDir, "target", "epub-artifacts");
+const epubScript = join(projectDir, "scripts", "build-epub-wasm.mjs");
+const buildEpub = spawnSync(process.execPath, [epubScript], {
+  cwd: projectDir,
+  stdio: "inherit",
+  shell: false,
+});
+if (buildEpub.status !== 0) {
+  throw new Error("browser EPUB WASM artifact build failed; Worker assets are not deployable without them");
+}
+const verifyEpub = spawnSync(
+  process.execPath,
+  [epubScript, "--verify", "--out", epubDir],
+  { cwd: projectDir, stdio: "inherit", shell: false },
+);
+if (verifyEpub.status !== 0) {
+  throw new Error("browser EPUB WASM artifacts failed verification after build");
+}
+const epubManifestBytes = await readFile(join(epubDir, "manifest.json"), "utf8");
+const epubManifest = JSON.parse(epubManifestBytes);
+const epubArtifactNames = Object.keys(epubManifest.files ?? {});
+if (epubArtifactNames.length === 0) {
+  throw new Error("epub manifest lists no artifact files");
+}
+const epubDest = join(assetsDir, "epub-wasm");
+await mkdir(epubDest, { recursive: true });
+await writeFile(join(epubDest, "manifest.json"), epubManifestBytes);
+const epubHashParts = [Buffer.from(epubManifestBytes, "utf8")];
+for (const name of epubArtifactNames) {
+  if (
+    name === "manifest.json" ||
+    name.startsWith("/") ||
+    name.includes("\\") ||
+    name.split("/").includes("..")
+  ) {
+    throw new Error("unsafe epub artifact name: " + name);
+  }
+  const bytes = await readFile(join(epubDir, ...name.split("/")));
+  const target = join(epubDest, ...name.split("/"));
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, bytes);
+  epubHashParts.push(Buffer.from(name, "utf8"), bytes);
+}
+// GPL notice and corresponding-source pointer travel with the public engine
+// artifact so browser clients and Dantalian can display them next to it.
+const epubLicense = await readFile(join(projectDir, "assets", "aozora_lite", "LICENSE.md"));
+const epubSourceNotice = Buffer.from(
+  "narou_epub_wasm / AozoraEpub3_Lite (GPL-3.0-only)\n" +
+  "Source and build instructions: https://github.com/Rumia-Channel/narou.rs\n" +
+  "Upstream: https://github.com/Rumia-Channel/AozoraEpub3_Lite\n" +
+  `Artifact build id: ${epubManifest.build_id}\n` +
+  `Schema/ABI: ${epubManifest.schema_version}/${epubManifest.abi_version}\n`,
+  "utf8",
+);
+await writeFile(join(epubDest, "LICENSE.md"), epubLicense);
+await writeFile(join(epubDest, "SOURCE.txt"), epubSourceNotice);
+epubHashParts.push(epubLicense, epubSourceNotice);
+
 const buildHash = hashOf(
   Buffer.concat([
     Buffer.from(assetPaths.map((path) => versions.get(path)).join("")),
     ...transferHashParts,
+    ...epubHashParts,
   ]),
 );
 const version = await projectVersion();
@@ -184,6 +247,20 @@ for (const path of assetPaths) {
     await writeFile(join(outputDir, path), rendered);
   }
 }
+
+// Public GPL engine artifacts: cross-origin readable without credentials.
+// The ?v=<build_id> URLs are immutable; the stable manifest URL itself
+// must revalidate so clients always learn the current build id.
+await writeFile(
+  join(outputDir, "_headers"),
+  "/assets/epub-wasm/*\n" +
+    "  Access-Control-Allow-Origin: *\n" +
+    "  Cache-Control: public, max-age=31536000, immutable\n" +
+    "\n" +
+    "/assets/epub-wasm/manifest.json\n" +
+    "  Access-Control-Allow-Origin: *\n" +
+    "  Cache-Control: no-cache\n",
+);
 
 await writeFile(assetVersionPath, `${buildHash}\n`);
 console.log(`Prepared Worker assets: ${assetPaths.length} files, version ${buildHash}`);

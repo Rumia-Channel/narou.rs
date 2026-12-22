@@ -64,6 +64,13 @@ impl ConvertedText {
         Self { key: stage.key, size: stage.size, sha256: stage.sha256, assets }
     }
 
+    /// Rebuild a replay handle from an immutable snapshot the caller has already
+    /// pinned (for example a server-issued browser conversion plan). `read_stream`
+    /// still checks the decoded size and SHA-256 on every replay.
+    pub fn from_snapshot(assets: Arc<dyn AssetStore>, key: ObjectKey, size: u64, sha256: String) -> Self {
+        Self { key, size, sha256, assets }
+    }
+
     /// Freeze a cached `novel.txt` using a single streamed read, not a second
     /// read of its mutable key during the EPUB output pass.
     pub async fn from_stored(

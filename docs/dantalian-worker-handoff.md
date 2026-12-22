@@ -1,0 +1,230 @@
+# Dantalian 回収ワーカーへの指示文 — narou.rs ブラウザ EPUB 変換への対応
+
+あなたは Dantalian リポジトリ (C:/Users/rumia/Desktop/APP/Rust/Dantalian) の
+実装を担当するワーカーです。narou.rs 側 (C:/Users/rumia/Desktop/APP/Rust/narou.rs,
+develop) のブラウザ EPUB 変換 API / wasm は実装・検証済みです。以下の仕様に従って
+Dantalian の Web 小説 (narou.rs) 直接連携を対応させてください。
+
+まず Dantalian の AGENTS.md と既存のテスト規約を確認し、ブランチ・作業ツリー
+(Dantalian には未追跡の .wrangler/ がある) を汚さないこと。narou.rs 側のファイルは
+編集しない。不明点が残る場合は実装前に Lead へ質問すること。
+
+## 1. ゴールとスコープ (Phase 1)
+
+- 対象: Dantalian の読書画面 /reader/?narou=<id> で narou.rs の作品を開く経路。
+- 従来: ブラウザが Dantalian /api/narou/novels/{id}/epub → 302 → narou.rs
+  /api/read/v1/novels/{id}/epub を取得 → Bibi + IndexedDB キャッシュ。
+- 変更後: IndexedDB キャッシュミス時、設定が有効ならブラウザが narou.rs の plan を
+  取得し、必要なら wasm を取得、S3 から入力を直接取得して AozoraEpub3_Lite wasm で
+  EPUB を生成、その Blob を従来どおり Bibi に渡し IndexedDB キャッシュへ保存する。
+  変換できなければ **従来の Dantalian 302 → narou.rs Worker EPUB へ自動フォールバック**。
+- キャッシュヒット時は plan/wasm/S3 GET を一切行わず、従来どおりキャッシュを読む。
+- Dantalian サーバーは plan のプロキシ・narou トークン預かり・本文/EPUB の中継を
+  しない。S3 への書き戻し/ライブラリ取り込みは今回のスコープ外。
+- 対象は cached converted_text lane。narou.rs が supported:false を返す作品
+  (未変換・独自順・virtual・D1 等) はフォールバックする。
+
+## 2. narou.rs 側の契約 (実装済み・参照: docs/browser-epub-api.md)
+
+絶対パス: C:/Users/rumia/Desktop/APP/Rust/narou.rs/docs/browser-epub-api.md
+および docs/browser-epub-conversion-design.md, docs/dantalian-browser-epub-integration-design.md。
+API 詳細/ABI/フォールバック理由は browser-epub-api.md が正。
+
+### 2.1 API
+
+- GET|HEAD {connection.api_base}/novels/{id}/browser-epub/plan
+  - connection.api_base は既存 /api/narou/connection が返す
+    "{narou.url}/api/read/v1"。
+  - 既存の external-api.allowed-origins に Dantalian の exact origin が必要
+    (既存の Web 小説連携と同じ)。credentials: "include"、cache: "no-store"、
+    referrerPolicy: "no-referrer"。独自ヘッダーは付けない (read/v1 の preflight は
+    GET/HEAD と Range のみ許可)。
+  - 200 JSON: {schema_version, supported, fallback_reason?, plan?}。
+    supported:false ならフォールバック。401/403 はログイン UI へ (フォールバックで隠さない)。
+    /api/v1 と /api/v2 にも同じパスがあるが Bearer トークン用 (CORS なし)。
+    Dantalian ブラウザは必ず既存の read/v1 経路を使う。
+  - Cache-Control: no-store。plan の URL はログ・localStorage・IndexedDB・
+    Service Worker キャッシュ・通知へ保存/出力しない。
+
+### 2.2 Plan の主な値 (詳細は browser-epub-api.md)
+
+- plan.engine: build_id, abi_version=1, schema_version=1, manifest_url,
+  loader_url, loader_sha256, wasm_url, wasm_sha256。
+- plan.novel: id, revision (RFC3339 last_update), title, author, filename。
+- plan.options: title, author, vertical, cover_from_first_image, font_always,
+  line_height, rotate_image, image_compress (サーバー解決済み)。
+- plan.illustration_index: IllustrationIndex を JSON 化したもの or null。
+- plan.stored_illustrations, plan.object_prefix, plan.max_images,
+  plan.inputs, plan.url_ttl_seconds (300)。
+- plan.inputs: [{key, role, url, size, stored_size, encoding, crc32, sha256,
+  expires_at}]。role は "text" が1件、"illustration" が0..512件。
+  URL は presigned GET (TTL 300秒、S3 直)。S3 バケット CORS に Dantalian
+  origin の GET/HEAD を許可する運用要件 (narou.rs 側の allowed-origins とは別)。
+  S3 からは credentials: "omit" で取得し、Cookie を送らない。
+  JS は stored_size の生バイトを取得するだけでよい。brotli/deflate のデコード、
+  CRC32、ConvertedText のサイズ/SHA-256 検証は wasm が行う。
+
+### 2.3 Engine artifact
+
+- 現時点の artifact manifest build_id:
+  7bc5ed287f938dbed999967e222c8a708a4abde809c5bc102fd0828bed0e27de
+  (schema 1 / abi 1)。loader は約19KB、wasm は約6.6MB。
+- narou.rs Worker が /assets/epub-wasm/epub_wasm.js, epub_wasm_bg.wasm,
+  manifest.json, LICENSE.md, SOURCE.txt を配信する。Access-Control-Allow-Origin: *
+  (公開 GPL artifact)。?v=<build_id> で immutable、manifest は no-cache。
+- **推奨する Dantalian 側の持ち方**:
+  - Dantalian のビルドに wasm-bindgen が生成したローダー JS (epub_wasm.js) を
+    同梱する (例: ビルド時に narou.rs の target/epub-artifacts/epub_wasm.js を
+    static/wasm/ へコピーし、GPL notice/LICENSE.md/SOURCE.txt も同梱)。Dantalian
+    の厳しい CSP (script-src 'self') を変えずに同一 origin の ES module として
+    Worker から import できる。ローダーの版は plan.engine.abi_version/schema_version
+    と計画の ABI に合わせる。plan.engine.loader_sha256 とローカルローダーの
+    sha256 が違う場合は、こだわらずフォールバックする (または明示的にローダー更新)。
+  - wasm バイナリは plan.engine.wasm_url から fetch (credentials omit) し、
+    plan.engine.wasm_sha256 と照合してから init({module_or_path: wasmBytes}) する。
+    wasm は Dantalian の IndexedDB/Cache Storage に build_id キーでキャッシュし、
+    手元に無い/古い build_id のときだけ narou.rs から取得する (ユーザー要望の
+    「手元に無ければ取得」)。ローダー/ wasm とも build_id 変更時に更新する。
+  - Dantalian の CSP は既存の connect-src 'self' https: ... と
+    wasm-unsafe-eval / worker-src 'self' blob: で足りる見込み。Worker script 自身や
+    module import に CSP が適用されるか実機で確認する。CSP を安易に広げない。
+    外部 origin のローダーを直接 import する案は script-src の追加が必要になるため
+    推奨しない。
+- GPL: AozoraEpub3_Lite は GPL-3.0-only。Dantalian がローダー/成果物を同梱・配布
+  する場合は LICENSE.md と対応ソース URL を配布物/UI に明示する (narou.rs の
+  SOURCE.txt を参照)。既存の第三ライセンス一覧への追加と設定画面の説明も行う。
+
+## 3. WASM ABI (Worker 内 JS からの呼び方)
+
+browser-epub-api.md §5 が正。要点:
+
+- ローカルローダー import 例 (module worker):
+    import init, { codec_info, convert_epub } from "/wasm/epub_wasm.js?v=...";
+    await init({ module_or_path: wasmBytes });
+    const info = JSON.parse(codec_info());
+- convert_epub(planJson, readInput, stagedRead, stagedWrite, stagedDelete,
+  writeOutput, progress) は Promise<string> を返し、JSON {bytes_written, images}。
+- コールバック:
+  - readInput(key, offset, length) -> Promise<Uint8Array>
+    plan.inputs の key ごとに input.url を一度 fetch(credentials:"omit",
+    cache:"no-store", referrerPolicy:"no-referrer") して ArrayBuffer/Blob を保持。
+    stored_size と実バイト長を照合 (違えば reject)。offset..offset+length
+    (<=65536) の Uint8Array を返す。入力 Blob は変換終了まで保持。
+  - stagedRead(key, offset, length) -> Promise<Uint8Array> (<=65536)
+  - stagedWrite(key, chunk: Uint8Array) -> Promise<void> (末尾へ追記)
+  - stagedDelete(key) -> Promise<void> (無ければ no-op、reject しない)
+  - writeOutput(chunk: Uint8Array) -> Promise<void> (<=65536)
+    背圧のため Promise を await する。メインへ transferable で送って ack を待つ、
+    または File System Access の writable.write を await する。全 EPUB を
+    wasm/JS の単一配列へ溜め込まない。
+  - progress(phase, done, total) 同期。phase は scan/stage/writing/done。
+- staged は Worker 内の Map<key, Uint8Array[]> でよい。wasm が終了時に全 staged を
+  delete する (smoke で確認済み)。入力を staged にしないこと。
+- 入力 URL の 403 (TTL 切れ) や変換失敗時: plan を再取得して同じ revision なら
+  再試行、違えばフォールバック (無限リトライしない)。キャンセル時は Worker を
+  terminate し fetch を abort する。自動フォールバックしない。
+
+## 4. Dantalian 側で必要な変更
+
+### 4.1 設定
+
+- 新規グローバル設定 narou.browser_epub (true/false、既定 false) を追加。
+  narou.rs 側に別の有効化トグルは無い (plan の supported がサーバー側判定)。
+- 変更箇所: src/narou.rs (Config/Connection に browser_epub を追加。
+  Connection JSON に browser_epub: bool を返す)、src/api/settings.rs と
+  worker/src/settings_api.rs (allowlist と "true"/"false" 検証)、
+  static/js/narou-manage.js (チェックボックス、narou.rs 側 plan/keep-txt/S3 CORS
+  要件、GPL notice、失敗時は従来 EPUB へフォールバックする説明)。
+- DB マイグレーション不要。既存の /api/narou/connection と
+  /api/narou/novels/{id}/epub 302 は維持 (既存利用者を壊さない)。
+
+### 4.2 新規ブラウザモジュール
+
+- 例: static/js/narou-epub-conversion.js (メインスレッドのオーケストレータ) と
+  static/js/narou-epub-conversion-worker.js (Dedicated Worker)。
+- メインは設定・キャッシュミス・オンラインを確認し、narouClient と同じ
+  connection.api_base へ plan を fetch。plan.supported && plan.schema_version===1
+  を確認。novel.id/revision が現在 loaded novel と一致することを確認。
+- Worker へ plan/engine/ローカルローダー URL を渡して起動。必要なら wasm を
+  narou.rs から取得し sha256 検証・キャッシュ。
+- 進捗・キャンセル・エラー分類・フォールバックを管理。
+- plan/input URL をログ・通知・エラー文面へ出さない。
+
+### 4.3 epub-cache-reader.js への組み込み
+
+現状 (必ず実ファイルを読んで確認):
+- static/js/epub-cache-reader.js の describe() が narouClients.loadNovel(id) で
+  novel/connection を取得し descriptor を作る。download(descriptor) が
+  fetch(descriptor.url, {credentials: descriptor.credentials,...}) で従来 EPUB を
+  取得し、consume() が cache を引き、miss なら download → parse(blob) →
+  descriptor.unchanged() → window.epubCache.put を行う。
+- static/js/epub-cache-bibi.js は Blob を consume の parse に渡す既存契約。
+  Blob を返す限り変更不要。
+
+実装要件:
+- descriptor に connection / novelId / browserEpub (connection.browser_epub) を
+  持たせる。narou.rs がオフライン/old narration のときは変換を試みない。
+- cache miss の download で、条件を満たせばまず browser 変換 Blob を試す:
+  1. 設定 off / offline / 条件不足 → null を返し従来 fetch へ。
+  2. plan 取得 (credentials include, no-store, no-referrer)。
+  3. supported:false / engine 不一致 / CORS / artifact 取得失敗 / 変換失敗 /
+     parse 失敗 → 1 回だけ従来 fetch へフォールバック (同じ cache operation 内)。
+     ユーザーが見る警告は短く、設定確認に役立つ内容にする。
+  4. 401/403 → フォールバックで隠さず既存のエラー/ログイン導線へ。
+  5. ユーザーキャンセル/ページ離脱 → worker terminate・fetch abort。自動フォールバックしない。
+  6. 出力 Blob を返し、既存の parse(blob) → unchanged() → epubCache.put に流す。
+     変換成功かつ revision 一致のときだけキャッシュ。失敗/破損をキャッシュしない。
+- 既存の cache hit / offline 警告 / LRU / 容量制限 / locks の挙動を変えない。
+- 進捗/キャンセル UI は epub-cache-reader.js または読書ページの控えめな表示に追加
+  (既存 state.warning / Bibi 通知と衝突させない)。自動フォールバックは静かに行い
+  ログ/通知を過剰にしない。
+- 既存のナビゲーション/読書位置 (contentHash 等) を変えない。revison 確認は
+  plan.novel.revision と最後の loadNovel の last_update を併用し、既存 unchanged()
+  も終了後に確認する。
+
+### 4.4 アセット / ビルド / テスト
+
+- Dantalian の Worker は worker/build_assets.mjs、Native は build.rs の静的資産一覧、
+  Service Worker は static/sw.js の SHELL_LAZY_ASSETS 等に新規 JS/ローダーを登録。
+  asset version / sw_offline_unit の期待リストがあれば更新。
+- ローダー同梱のビルド手順を追加 (scripts/ にコピー/検証スクリプト)。GPL notice と
+  ソース URL を README/docs/ライセンス表示へ。
+- テスト:
+  - Node unit mock: plan 取得 (パス/credentials/no-store/no-referrer/prefix URL)、
+    supported:false、401/403、CORS/ネットワーク失敗、offline、設定 off、
+    cache hit で変換しない、成功で Blob が parse/cache へ、更新検出でキャッシュしない、
+    キャンセルでフォールバックしない、S3 URL が例外/ログに漏れない。
+  - 設定の Native/Worker 検証と connection 応答。
+  - SW/asset manifest テスト。
+  - 実ブラウザ E2E (可能なら): narou.rs dev fixture + Dantalian で plan → wasm取得/
+    キャッシュ → S3 直 GET → Bibi 表示、再読込で cache hit、keep-txt off/独自順/
+    CORS 未設定/旧 narou/破損で Worker EPUB フォールバック、ログイン切れ導線。
+  - 変換出力は narou.rs の Worker 生成 EPUB と entry 内容一致 (OPF の dcterms:modified
+    時刻のみ差あり) を確認。
+- ドキュメント: Dantalian の README, docs/EXTERNAL_APIS.md, docs/BIBI_INTEGRATION.md,
+  docs/DEPLOYMENT_CHECKLIST.md (S3 CORS に Dantalian origin、narou.rs の
+  convert.keep-txt、GPL notice、CORS) を更新。
+
+## 5. フォールバック一覧 (必須)
+
+| 状況 | 動作 |
+|---|---|
+| Dantalian 設定 off / narou 側 supported:false | 従来 302 EPUB |
+| cache hit | 変換せず既存キャッシュ |
+| offline cache miss | 変換しない (既存 offline 挙動) |
+| plan/network/CORS/S3 artifact 失敗 | 従来 EPUB へ 1 回フォールバック |
+| plan/inputs 401/403 | 既存ログイン案内 (401/403 を隠さない) |
+| wasm build_id/schema/loader hash 不一致 | エンジン再取得を試すか従来 EPUB |
+| 変換 error / EPUB parse error | 従来 EPUB へ 1 回フォールバック、キャッシュしない |
+| ユーザーキャンセル | abort/terminate、フォールバックしない |
+| 変換中に novel 更新 | キャッシュしない。再 plan 1 回またはフォールバック |
+
+## 6. やらないこと
+
+- narou.rs ファイルの変更、Dantalian サーバーでの plan 中継/本文保存/トークン保存。
+- presigned PUT、Dantalian ライブラリへの自動取り込み (必要なら別フェーズ)。
+- 既存の Dantalian 302 ルート / 既存キャッシュ契約の破壊。
+- 無関係な未追跡ファイル (.wrangler/) の commit。
+
+完了時は変更ファイル・テスト結果・未確認事項・必要な運用手順 (narou.rs side
+convert.keep-txt と allowed-origins、S3 CORS、GPL notice) を報告すること。

@@ -27,6 +27,19 @@ use crate::application::mcp::McpServer;
 use crate::platform::NovelId;
 use crate::web::AppState;
 
+/// Browser EPUB conversion is Worker-only in Phase 1 (it needs remote S3
+/// presigning); Native always answers with the structured unsupported plan.
+fn browser_epub_unsupported_response() -> Response {
+    let mut response = Json(crate::application::browser_epub::BrowserEpubPlanResponse::unsupported(
+        crate::application::browser_epub::FALLBACK_UNSUPPORTED_PLATFORM,
+    ))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().expect("static header value"));
+    response
+}
+
 /// 外部 API のパス前缀。
 pub const API_PREFIX: &str = "/api/v1";
 
@@ -254,6 +267,24 @@ pub async fn api_novel_epub(
     super::novels::leased_response(response, reads)
 }
 
+/// 作品 1 件のブラウザ EPUB 変換プラン。
+///
+/// Native は遠隔 S3 を持たないため常に `unsupported_platform` を返す
+/// (認証は他の外部 API と同じ Bearer)。変換自体は Worker が担う。
+pub async fn api_novel_browser_epub_plan(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Some(response) = authorize(&state, &headers).await {
+        return response;
+    }
+    let Some(_id) = parse_id(&id) else {
+        return invalid_id(&id);
+    };
+    browser_epub_unsupported_response()
+}
+
 /// タグの一覧。
 pub async fn api_tags(
     State(state): State<AppState>,
@@ -328,6 +359,7 @@ pub async fn api_index(State(state): State<AppState>, headers: HeaderMap) -> Res
             { "path": "/api/v1/novels/{id}/sections", "description": "作品 1 件の全話の本文" },
             { "path": "/api/v1/novels/{id}/sections/{key}", "description": "作品 1 件の 1 話の本文" },
             { "path": "/api/v1/novels/{id}/epub", "description": "作品 1 件の EPUB" },
+            { "path": "/api/v1/novels/{id}/browser-epub/plan", "description": "ブラウザ EPUB 変換プラン" },
             { "path": "/api/v1/tags", "description": "タグの一覧" },
             { "path": "/api/v1/mcp", "description": "MCP (JSON-RPC 2.0) の窓口" }
         ],
@@ -556,6 +588,7 @@ pub async fn api_index_v2(State(state): State<AppState>, headers: HeaderMap) -> 
             { "path": "/api/v2/novels/{id}/sections", "description": "作品 1 件の全話の本文 (v1 と同じ)" },
             { "path": "/api/v2/novels/{id}/sections/{key}", "description": "作品 1 件の 1 話の本文 (v1 と同じ)" },
             { "path": "/api/v2/novels/{id}/epub", "description": "作品 1 件の EPUB (v1 と同じ)" },
+            { "path": "/api/v2/novels/{id}/browser-epub/plan", "description": "ブラウザ EPUB 変換プラン (v1 と同じ)" },
             { "path": "/api/v2/tags", "description": "タグの一覧 (v1 と同じ)" },
             { "path": "/api/v2/mcp", "description": "MCP (JSON-RPC 2.0) の窓口 (v1 と同じ)" },
             { "path": "/api/v2/jobs", "description": "取得・更新ジョブの投入 (POST)" },
@@ -1211,6 +1244,60 @@ mod tests {
         assert_eq!(sections["sections"][0]["body"], "<p>本文</p>");
         // 通常作品の話の識別子は話番号だけ。
         assert_eq!(sections["sections"][0]["key"], "1");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_epub_plan_is_unsupported_on_native_and_requires_auth() {
+        let state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let cookie = format!("{}={}", crate::web::UI_AUTH_COOKIE, state.ui_token);
+        let (base, server) = serve(state).await;
+        let client = client();
+        for version in ["v1", "v2"] {
+            let denied = client
+                .get(format!("{base}/api/{version}/novels/1/browser-epub/plan"))
+                .send().await.unwrap();
+            assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED, "{version}");
+            let allowed = client
+                .get(format!("{base}/api/{version}/novels/1/browser-epub/plan"))
+                .header("x-narou-api-token", TOKEN)
+                .send().await.unwrap();
+            assert_eq!(allowed.status(), reqwest::StatusCode::OK, "{version}");
+            assert_eq!(allowed.headers()["cache-control"], "no-store");
+            let body = allowed.json_value().await;
+            assert_eq!(body["supported"], false);
+            assert_eq!(body["fallback_reason"], "unsupported_platform");
+            assert!(body.get("plan").is_none(), "{body}");
+            let head = client
+                .head(format!("{base}/api/{version}/novels/1/browser-epub/plan"))
+                .header("x-narou-api-token", TOKEN)
+                .send().await.unwrap();
+            assert_eq!(head.status(), reqwest::StatusCode::OK, "{version} HEAD");
+            let index = client
+                .get(format!("{base}/api/{version}"))
+                .header("x-narou-api-token", TOKEN)
+                .send().await.unwrap().json_value().await;
+            let paths: Vec<&str> = index["endpoints"].as_array().unwrap()
+                .iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+            assert!(paths.contains(&format!("/api/{version}/novels/{{id}}/browser-epub/plan").as_str()), "{version}: {paths:?}");
+        }
+        let invalid = client
+            .get(format!("{base}/api/v1/novels/abc/browser-epub/plan"))
+            .header("x-narou-api-token", TOKEN)
+            .send().await.unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+        // The read API keeps the normal UI-session authentication.
+        let denied = client
+            .get(format!("{base}/api/read/v1/novels/1/browser-epub/plan"))
+            .bearer_auth(TOKEN).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let allowed = client
+            .get(format!("{base}/api/read/v1/novels/1/browser-epub/plan"))
+            .header("Cookie", &cookie).send().await.unwrap();
+        assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+        assert_eq!(allowed.headers()["cache-control"], "no-store");
+        let body = allowed.json_value().await;
+        assert_eq!(body["fallback_reason"], "unsupported_platform");
         server.abort();
     }
 

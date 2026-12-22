@@ -623,6 +623,10 @@ pub fn create_router(state: AppState) -> Router {
             get(external::api_novel_section),
         )
         .route("/api/v1/novels/{id}/epub", get(external::api_novel_epub))
+        .route(
+            "/api/v1/novels/{id}/browser-epub/plan",
+            get(external::api_novel_browser_epub_plan),
+        )
         .route("/api/v1/tags", get(external::api_tags))
         .route("/api/v1/mcp", post(external::api_mcp))
         // 外部公開 API v2 (v1 の読み取りに加えて、取得・更新ジョブの投入と
@@ -640,6 +644,10 @@ pub fn create_router(state: AppState) -> Router {
             get(external::api_novel_section),
         )
         .route("/api/v2/novels/{id}/epub", get(external::api_novel_epub))
+        .route(
+            "/api/v2/novels/{id}/browser-epub/plan",
+            get(external::api_novel_browser_epub_plan),
+        )
         .route("/api/v2/tags", get(external::api_tags))
         .route("/api/v2/mcp", post(external::api_mcp))
         .route("/api/v2/jobs", post(external::api_v2_create_jobs))
@@ -648,6 +656,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/read/v1/novels", get(read_api::novels))
         .route("/api/read/v1/novels/{id}", get(read_api::novel))
         .route("/api/read/v1/novels/{id}/epub", get(read_api::epub))
+        .route(
+            "/api/read/v1/novels/{id}/browser-epub/plan",
+            get(read_api::browser_epub_plan),
+        )
         .route("/api/read/v1/favorite-tags", get(favorite_tags::api_favorite_tags_get))
         // 外部 API の設定 (トークン管理)。ブラウザの UI トークンで保護する。
         .route("/api/external_api", get(external::api_external_api_info))
