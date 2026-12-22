@@ -91,7 +91,7 @@ API 詳細/ABI/フォールバック理由は browser-epub-api.md が正。
 ### 2.3 Engine artifact
 
 - 現時点の artifact manifest build_id:
-  bc9c8c4fd05f04c32ceee9b51389dc255e27622f1f176769a7297fc0c3ad78f2
+  218b4a43d864195884b2aa25d92ec4e5a7ec0124a3119de238540641bc3aa636
   (schema 2 / abi 1)。loader は 19,994 バイト、wasm は 7,267,844 バイト
   (本文レンダラーを wasm に含むため schema 1 の約6.6MB から増加)。
 - narou.rs Worker が /assets/epub-wasm/epub_wasm.js, epub_wasm_bg.wasm,

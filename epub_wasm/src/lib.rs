@@ -8,21 +8,21 @@
 //! callbacks return a Promise; ranges are JS numbers (f64) and every read
 //! request made by this crate is at most 65536 bytes:
 //!
-//! - read_input(key, offset, length) -> Promise<Uint8Array>
+//! - `read_input(key, offset, length) -> Promise<Uint8Array>`
 //!   Raw stored bytes of a plan input at a byte range. The JS side maps key
 //!   to the matching BrowserEpubInput, fetches its presigned url once into
 //!   a Blob, and slices it. This crate applies the plan encoding
 //!   (brotli/deflate) plus decoded size and CRC-32 verification itself.
-//! - staged_read(key, offset, length) -> Promise<Uint8Array>
+//! - `staged_read(key, offset, length) -> Promise<Uint8Array>`
 //!   Bytes from a JS-side staged slot (Blob parts) written by this crate.
-//! - staged_write(key, chunk) -> Promise<void>
+//! - `staged_write(key, chunk) -> Promise<void>`
 //!   Appends chunk (at most 65536 bytes) to the staged slot named key.
-//! - staged_delete(key) -> Promise<void>
+//! - `staged_delete(key) -> Promise<void>`
 //!   Drops the staged slot. Missing slots are a no-op in JS.
-//! - write_output(chunk) -> Promise<void>
+//! - `write_output(chunk) -> Promise<void>`
 //!   One EPUB byte chunk (at most 65536 bytes). Awaited for backpressure;
 //!   the caller must not resolve early if it cannot keep up.
-//! - progress(phase, done, total) -> void
+//! - `progress(phase, done, total) -> void`
 //!   Synchronous notification. phase is scan, stage, writing or done;
 //!   total is 0 when the total is not known yet.
 
