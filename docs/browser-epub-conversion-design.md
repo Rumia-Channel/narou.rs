@@ -1,22 +1,23 @@
 # ブラウザ側 AozoraEpub3_Lite 変換 設計案 (opt-in S3 直接取得)
 
-日付: 2026-12-22 / 状態: **設計提案** (narou.rs 側の実装済み契約・差分は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) を参照。実装は単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Web UI 組み込みは未実装)
+日付: 2026-12-22 / 状態: **narou.rs 側実装済み (全ソースレーン・schema 2)** (現行契約は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) が正。以下の設計記述は経緯で、現行実装は cached converted_text だけでなく未変換/keep-txt off・独自 EPUB 順・仮想小説もブラウザ wasm で本文レンダリングする。単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Dantalian 側 UI 組み込みは同指示書に従い別途)
 
 ## 1. 結論
 
-実現可能。ただし **既定offの管理者オプトイン** とし、次の範囲から始めるのが安全。
+実現可能。narou.rs 側には全ソースレーン実装済み。
 
-- 対象は **Web UI のユーザー操作による EPUB ダウンロード** のみ (既存の
-  `/novels/{id}/download` 相当)。公開 API `/api/v1` / `/api/read/v1`、
-  定期更新・キューによる変換ジョブ、外部クライアント向け EPUB 応答は
-  従来どおり Worker が生成する。
-- Phase 1 は「S3 に保存済みの変換済みテキスト (`converted_text`) と挿絵・
-  設定がある小説」に限定する。未変換・独自 EPUB 順・バーチャル小説・
-  本文/挿絵が D1 に残る構成は **既存の Worker 変換へフォールバック** する。
+- 対象はブラウザ連携用の plan API (`/api/v1`・`/api/v2`・`/api/read/v1`)。
+  Web UI の既存 EPUB ダウンロードや定期更新・キュー変換ジョブは従来どおり
+  Worker が生成する (必要なら Dantalian 等のクライアントが plan/wasm を使う)。
+- cached `converted_text` (`novel.txt`) は任意の高速経路。未変換・
+  `convert.keep-txt=false`・独自 EPUB 順・仮想小説も、TOC/本文/設定を入力に
+  wasm が本文レンダリングから EPUB 構築まで実行する。
 - Worker が担うのは認証、変換入力とスナップショットの確定、短期 presigned
-  **GET** URL の発行だけ。本文・挿絵の取得も AozoraEpub3_Lite の実行も
-  Worker を通さない。成果物はブラウザから直接ダウンロードし、Phase 1 では
-  S3 への書き戻し (presigned PUT) は行わない。
+  **GET** URL の発行、ソース plan の検証/参照画像探索のための入力読み出し。
+  ブラウザへの入力中継、出力 EPUB の生成、本文レンダリング、
+  AozoraEpub3_Lite の実行は Worker で行わない。S3 に無い D1/legacy 入力や
+  transfer backend != s3 の入力だけは presign できないため Worker EPUB へ
+  フォールバックする。S3 への書き戻し (presigned PUT) は行わない。
 - 変換ロジックは JS へ移植せず、既存の shared Rust コード
   (`narou_rs::epub_lite` の `StreamingPreparation` / `EpubStreamWriter`) を
   **別成果物の wasm** としてブラウザ Dedicated Worker で動かす。Worker と
@@ -92,7 +93,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   - plan 例 (schema_version 付き。実際の全フィールドは実装時に定義):
     ```json
     {
-      "schema_version": 1,
+      "schema_version": 2,
       "job_id": "...",
       "filename": "...epub",
       "novel_id": 123,
@@ -306,30 +307,17 @@ Phase 2 は「Dantalian の presigned multipart 方式」を保存に取り込�
   ダウンロード量を同じ fixture で before/after 計測する。数値目標は実測前
   なのでこの設計では断定しない。
 
-## 10. 段階案
+## 10. 実装範囲 (完了)
 
-**Phase 1 (推奨・今回の設計範囲)**
-- キャッシュ済み `converted_text` がある通常小説の Web UI EPUB ダウンロード。
-- 新規 `epub_wasm` (GPL別成果物)、plan/inputs API、ブラウザ Dedicated Worker、
-  presigned GET (短 TTL、ページ単位)、既存 sink、Worker フォールバック。
-- 出力はローカルダウンロードのみ。公開 API・キュー変換は不変。
-
-**Phase 2a: 本文変換もブラウザへ**
-- 未変換・独自順・バーチャル小説を対象に、TOC/本文セクション/置換設定を
-  入力にした本文レンダリング (`narou_rs::converter`) も wasm で実行し、
-  そのまま EPUB 化。入力 URL ページを増やし、本文/カバーの整合検証を共有。
-- これにより `convert.keep-txt: false` や未変換作品のダウンロードも
-  Worker 変換なしで可能になる。ただしタスク量・wasm サイズ・著作権表示は
-  さらに増えるため Phase 1 の実測後。
-
-**Phase 2b: 変換結果をライブラリへ保存 (必要になった場合のみ)**
-- ブラウザ生成の EPUB / 変換テキストを S3 の隔離キーへ direct multipart で
-  アップロードし、Worker finalize でサイズ/SHA-256 を検証して atomic に公開・
-  レコード更新・`convert_failure` 更新・lease/journal 確定を行う。
-  §6 の Dantalian 方式 (init → 8 MiB パート並列 PUT → complete → finalize) を
-  採用する。fatal でない失敗は abort / orphan 回収し、既存の公開境界を
-  迂回しない。CORS に `PUT` と `ExposeHeaders: ETag` の追加が必要になる。
-  Phase 1 の「GET の一時URLだけ」からは外れる。
+- 新規 `epub_wasm` (GPL別成果物)、単一 GET plan API、ブラウザ Dedicated Worker、
+  presigned GET (短 TTL)、既存 sink、Worker フォールバック。
+- cached converted_text 経路に加え、未変換・`convert.keep-txt=false`・
+  独自 EPUB 順・仮想小説 (メンバー順/エイリアス画像) の生ソースレンダリングを
+  wasm に実装済み。plan が生 TOC/本文/設定/仮想メンバーを渡し、shared
+  `narou_rs::converter` pipeline と AozoraEpub3_Lite を同じ wasm で実行する。
+- schema_version=2 / abi_version=1。出力はブラウザ内で完結し、S3 への
+  書き戻し (presigned PUT) や Worker への本文保存は行わない。生成 EPUB の
+  ライブラリ保存や変換結果の S3 書き戻しは今後の独立した要求 (本 API の範囲外)。
 
 ## 11. 代替案
 

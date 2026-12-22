@@ -126,7 +126,7 @@ impl SavedOrder {
         }
     }
 
-    pub(crate) fn apply(&self, member_id: i64, subtitles: &mut [SubtitleInfo], mut swap: impl FnMut(usize, usize)) {
+    pub fn apply(&self, member_id: i64, subtitles: &mut [SubtitleInfo], mut swap: impl FnMut(usize, usize)) {
         if !self.is_custom() { return; }
         let keys = member_keys(member_id, subtitles);
         // TOCs mark only the first episode of a chapter. Carry its heading to

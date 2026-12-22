@@ -7,10 +7,14 @@
 //! `BROWSER_EPUB_SCHEMA_VERSION` / `BROWSER_EPUB_ABI_VERSION` together with the
 //! wasm artifact when an older client can no longer consume a plan.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Version of the JSON plan below. Mirrored by the wasm artifact.
-pub const BROWSER_EPUB_SCHEMA_VERSION: u32 = 1;
+/// v2 adds `source` (render from raw TOC/sections instead of a cached
+/// converted_text) and `illustration_sources` (virtual-book aliases).
+pub const BROWSER_EPUB_SCHEMA_VERSION: u32 = 2;
 /// Version of the wasm call ABI (`convert_epub` callbacks).
 pub const BROWSER_EPUB_ABI_VERSION: u32 = 1;
 /// Lifetime of presigned input GET URLs returned in a plan. Short enough that
@@ -78,6 +82,64 @@ pub struct BrowserEpubPlan {
     pub inputs: Vec<BrowserEpubInput>,
     pub max_images: usize,
     pub url_ttl_seconds: u64,
+    /// When present, the engine renders the converted text from raw TOC and
+    /// section inputs before assembling the EPUB (uncached text, custom EPUB
+    /// order, virtual novels). When absent, the cached `converted_text` input
+    /// is used directly (schema v1 compatible path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<BrowserEpubRenderSource>,
+    /// Virtual-book illustration reference aliases (for example
+    /// `挿絵/v12-0.png`) mapped to the original member logical object key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub illustration_sources: BTreeMap<String, String>,
+}
+
+/// Raw source snapshot for browser-side text rendering. `record`, `settings`
+/// and `toc` are JSON forms of the core Rust structs (`NovelRecord`,
+/// `converter::settings::NovelSettings`, `downloader::types::TocFile`); they
+/// stay JSON here so the DTO module also compiles in transfer-only builds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEpubRenderSource {
+    pub record: serde_json::Value,
+    pub settings: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_yaml: Option<String>,
+    pub toc: serde_json::Value,
+    pub sections: Vec<BrowserEpubSectionInput>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_members: Vec<BrowserEpubVirtualMember>,
+}
+
+/// One raw section YAML input in final output order. The section body is
+/// fetched through `plan.inputs[input_key]` and parsed by the engine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEpubSectionInput {
+    pub input_key: String,
+    /// Custom EPUB order for normal novels: set chapter/subchapter from the
+    /// final TOC subtitle, exactly like `stream_reordered_snapshot`.
+    #[serde(default)]
+    pub override_headings: bool,
+    /// Virtual-book localization: synthetic index/chapter/href and image
+    /// aliases from `virtual_members[member_index]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_transform: Option<BrowserEpubVirtualTransform>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEpubVirtualTransform {
+    pub member_index: usize,
+    pub index: String,
+    pub href: String,
+    pub chapter: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEpubVirtualMember {
+    pub id: i64,
+    /// Reference string in this member's sections (source URL, relative name,
+    /// mitemin id, etc.) -> book-local alias (e.g. `挿絵/v3-0.png`).
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
 }
 
 /// Artifact and protocol identity served by narou.rs.

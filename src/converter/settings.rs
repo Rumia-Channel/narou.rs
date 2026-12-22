@@ -6,14 +6,14 @@ use std::path::PathBuf;
 #[cfg(feature = "native-runtime")]
 use std::path::Path;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "native-runtime")]
 use crate::setting_core::SettingScope;
 
 use super::ini::{IniData, IniValue};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NovelSettings {
     pub id: Option<i64>,
     pub author: Option<String>,
@@ -28,7 +28,7 @@ pub struct NovelSettings {
     pub enable_inspect: bool,
     pub enable_convert_num_to_kanji: bool,
     pub enable_kanji_num_with_units: bool,
-    #[serde(skip)]
+    #[serde(default)]
     pub(crate) enable_kanji_num_with_units_explicit: bool,
     pub kanji_num_with_units_lower_digit_zero: i64,
     pub enable_alphabet_force_zenkaku: bool,

@@ -5,14 +5,14 @@
 develop) のブラウザ EPUB 変換 API / wasm は実装・検証済みです。以下の仕様に従って
 Dantalian の Web 小説 (narou.rs) 直接連携を対応させてください。
 
-参照する narou.rs 側実装: develop commit b1a8e673 (feature commit 3767d52d)。
+参照する narou.rs 側実装: develop 最新 (browser-epub-all-sources 統合後)。
 正本仕様: C:/Users/rumia/Desktop/APP/Rust/narou.rs/docs/browser-epub-api.md
 
 まず Dantalian の AGENTS.md と既存のテスト規約を確認し、ブランチ・作業ツリー
 (Dantalian には未追跡の .wrangler/ がある) を汚さないこと。narou.rs 側のファイルは
 編集しない。不明点が残る場合は実装前に Lead へ質問すること。
 
-## 1. ゴールとスコープ (Phase 1)
+## 1. ゴールとスコープ
 
 - 対象: Dantalian の読書画面 /reader/?narou=<id> で narou.rs の作品を開く経路。
 - 従来: ブラウザが Dantalian /api/narou/novels/{id}/epub → 302 → narou.rs
@@ -24,8 +24,16 @@ Dantalian の Web 小説 (narou.rs) 直接連携を対応させてください�
 - キャッシュヒット時は plan/wasm/S3 GET を一切行わず、従来どおりキャッシュを読む。
 - Dantalian サーバーは plan のプロキシ・narou トークン預かり・本文/EPUB の中継を
   しない。S3 への書き戻し/ライブラリ取り込みは今回のスコープ外。
-- 対象は cached converted_text lane。narou.rs が supported:false を返す作品
-  (未変換・独自順・virtual・D1 等) はフォールバックする。
+- 対象は **cached converted_text lane に限らない**。Worker が plan を返す作品は
+  すべて対象: 未変換/`convert.keep-txt=false`、独自 EPUB 順 (話の並び替え)、
+  仮想小説 (メンバー結合・メンバー内画像)、通常作品すべて。cached converted_text
+  (`novel.txt`) は任意の高速経路であり、前提ではない。
+- plan は schema 2。cached lane なら `source` 無しで `role:"text"` 入力、それ以外は
+  `plan.source` に生の TOC・本文セクション・設定・仮想メンバー情報を入れ、wasm が
+  本文レンダリングから AozoraEpub3_Lite を通して EPUB を生成する。
+- ブラウザ/Worker が扱えない入力だけが structured fallback になる: 入力や参照画像が
+  S3 に無い (D1/legacy、transfer backend != s3)、または作品読み取り不整合。
+  `supported:false` の理由が何であれ、従来の Worker EPUB へ自動フォールバックする。
 
 ## 2. narou.rs 側の契約 (実装済み・参照: docs/browser-epub-api.md)
 
@@ -51,7 +59,7 @@ API 詳細/ABI/フォールバック理由は browser-epub-api.md が正。
 
 ### 2.2 Plan の主な値 (詳細は browser-epub-api.md)
 
-- plan.engine: build_id, abi_version=1, schema_version=1, manifest_url,
+- plan.engine: build_id, abi_version=1, schema_version=2, manifest_url,
   loader_url, loader_sha256, wasm_url, wasm_sha256。
 - plan.novel: id, revision (RFC3339 last_update), title, author, filename。
 - plan.options: title, author, vertical, cover_from_first_image, font_always,
@@ -60,18 +68,32 @@ API 詳細/ABI/フォールバック理由は browser-epub-api.md が正。
 - plan.stored_illustrations, plan.object_prefix, plan.max_images,
   plan.inputs, plan.url_ttl_seconds (300)。
 - plan.inputs: [{key, role, url, size, stored_size, encoding, crc32, sha256,
-  expires_at}]。role は "text" が1件、"illustration" が0..512件。
+  expires_at}]。入力の種類は:
+  - cached lane: role "text" が1件 (converted_text) + role "illustration" 0..512件。
+  - source lane: role "section" が本文話数分 (生の本文 YAML) + role "illustration"
+    0..512件。role "text" は無い。
   URL は presigned GET (TTL 300秒、S3 直)。S3 バケット CORS に Dantalian
   origin の GET/HEAD を許可する運用要件 (narou.rs 側の allowed-origins とは別)。
   S3 からは credentials: "omit" で取得し、Cookie を送らない。
   JS は stored_size の生バイトを取得するだけでよい。brotli/deflate のデコード、
-  CRC32、ConvertedText のサイズ/SHA-256 検証は wasm が行う。
+  セクション YAML の parse・TOC 世代照合・サイズ/SHA-256 検証、本文変換、
+  ConvertedText の検証は wasm が行う。
+- plan.source (source lane のみ): {record, settings, converter_yaml?, toc, sections,
+  virtual_members?}。Dantalian は中身を解釈・改変・保存せず、plan JSON をそのまま
+  wasm `convert_epub` に渡すだけ。sections は最終出力順の {input_key,
+  override_headings, virtual_transform?}、virtual_members は {id, aliases}。
+- plan.illustration_sources (仮想小説): 挿絵参照/エイリアス -> メンバーの元論理キー。
+  wasm が画像入力の解決に使う。通常作品では空/省略。
+- stored_illustrations は初期一覧。wasm がスタジオ/描画後の参照を probe して
+  S3 プールだけの画像等を追加する。source lane では plan 側が生本文参照を
+  先回りして入力を含めるため、S3 にある参照画像は probe で見つかる。
 
 ### 2.3 Engine artifact
 
 - 現時点の artifact manifest build_id:
-  7bc5ed287f938dbed999967e222c8a708a4abde809c5bc102fd0828bed0e27de
-  (schema 1 / abi 1)。loader は約19KB、wasm は約6.6MB。
+  8c5bcf8c9027d7c3b8d2d0d37dd3a658e9ee677f708359e4e2b03e25d9f9cb64
+  (schema 2 / abi 1)。loader は 19,994 バイト、wasm は 7,267,855 バイト
+  (本文レンダラーを wasm に含むため schema 1 の約6.6MB から増加)。
 - narou.rs Worker が /assets/epub-wasm/epub_wasm.js, epub_wasm_bg.wasm,
   manifest.json, LICENSE.md, SOURCE.txt を配信する。Access-Control-Allow-Origin: *
   (公開 GPL artifact)。?v=<build_id> で immutable、manifest は no-cache。
@@ -140,8 +162,8 @@ browser-epub-api.md §5 が正。要点:
 - 変更箇所: src/narou.rs (Config/Connection に browser_epub を追加。
   Connection JSON に browser_epub: bool を返す)、src/api/settings.rs と
   worker/src/settings_api.rs (allowlist と "true"/"false" 検証)、
-  static/js/narou-manage.js (チェックボックス、narou.rs 側 plan/keep-txt/S3 CORS
-  要件、GPL notice、失敗時は従来 EPUB へフォールバックする説明)。
+  static/js/narou-manage.js (チェックボックス、narou.rs 側 plan/S3 CORS 要件、
+  GPL notice、失敗時は従来 EPUB へフォールバックする説明。keep-txt は要件外)。
 - DB マイグレーション不要。既存の /api/narou/connection と
   /api/narou/novels/{id}/epub 302 は維持 (既存利用者を壊さない)。
 
@@ -150,8 +172,12 @@ browser-epub-api.md §5 が正。要点:
 - 例: static/js/narou-epub-conversion.js (メインスレッドのオーケストレータ) と
   static/js/narou-epub-conversion-worker.js (Dedicated Worker)。
 - メインは設定・キャッシュミス・オンラインを確認し、narouClient と同じ
-  connection.api_base へ plan を fetch。plan.supported && plan.schema_version===1
+  connection.api_base へ plan を fetch。plan.supported && plan.schema_version===2
   を確認。novel.id/revision が現在 loaded novel と一致することを確認。
+  `keep-txt` や `novel.txt` の有無、独自順、仮想小説かどうかで門前払いしない
+  (それらは plan 側/`plan.source` が扱う)。plan JSON は加工せず Worker に渡す。
+  Worker は `plan.source` があれば生 TOC/セクションから本文をレンダリングし、
+  無ければ従来の converted_text 入力を使う (wasm が自動判別)。
 - Worker へ plan/engine/ローカルローダー URL を渡して起動。必要なら wasm を
   narou.rs から取得し sha256 検証・キャッシュ。
 - 進捗・キャンセル・エラー分類・フォールバックを管理。
@@ -204,19 +230,21 @@ browser-epub-api.md §5 が正。要点:
   - 設定の Native/Worker 検証と connection 応答。
   - SW/asset manifest テスト。
   - 実ブラウザ E2E (可能なら): narou.rs dev fixture + Dantalian で plan → wasm取得/
-    キャッシュ → S3 直 GET → Bibi 表示、再読込で cache hit、keep-txt off/独自順/
-    CORS 未設定/旧 narou/破損で Worker EPUB フォールバック、ログイン切れ導線。
+    キャッシュ → S3 直 GET → Bibi 表示、再読込で cache hit。通常 (cached・未変換/
+    keep-txt off)・独自 EPUB 順・仮想小説 (メンバー画像あり) の全経路で Worker
+    生成 EPUB と entry 内容一致。CORS 未設定/旧 narou/破損/非S3入力でフォールバック、
+    ログイン切れ導線。
   - 変換出力は narou.rs の Worker 生成 EPUB と entry 内容一致 (OPF の dcterms:modified
     時刻のみ差あり) を確認。
 - ドキュメント: Dantalian の README, docs/EXTERNAL_APIS.md, docs/BIBI_INTEGRATION.md,
-  docs/DEPLOYMENT_CHECKLIST.md (S3 CORS に Dantalian origin、narou.rs の
-  convert.keep-txt、GPL notice、CORS) を更新。
+  docs/DEPLOYMENT_CHECKLIST.md (S3 CORS に Dantalian origin、GPL notice、CORS)
+  を更新。`convert.keep-txt` はブラウザ変換の必須条件ではない。
 
 ## 5. フォールバック一覧 (必須)
 
 | 状況 | 動作 |
 |---|---|
-| Dantalian 設定 off / narou 側 supported:false | 従来 302 EPUB |
+| Dantalian 設定 off / narou 側 supported:false (browser_epub_disabled, sections_not_s3, illustrations_not_s3, section_missing, section_changed, toc_missing, engine_unavailable, illustration_limit 等) | 従来 302 EPUB |
 | cache hit | 変換せず既存キャッシュ |
 | offline cache miss | 変換しない (既存 offline 挙動) |
 | plan/network/CORS/S3 artifact 失敗 | 従来 EPUB へ 1 回フォールバック |
@@ -234,4 +262,5 @@ browser-epub-api.md §5 が正。要点:
 - 無関係な未追跡ファイル (.wrangler/) の commit。
 
 完了時は変更ファイル・テスト結果・未確認事項・必要な運用手順 (narou.rs side
-convert.keep-txt と allowed-origins、S3 CORS、GPL notice) を報告すること。
+allowed-origins、S3 CORS、GPL notice。convert.keep-txt は必須条件ではない) を
+報告すること。

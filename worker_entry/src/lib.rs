@@ -34,6 +34,7 @@ mod disconnect;
 mod executor;
 mod epub_order;
 mod epub_stream;
+mod browser_epub_source;
 mod epub_engine;
 mod external_jobs;
 pub mod http;

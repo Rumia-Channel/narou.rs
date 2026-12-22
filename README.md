@@ -54,7 +54,7 @@ narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web U
 
 [GitHub Releases](https://github.com/Rumia-Channel/narou.rs/releases) から利用環境に合う配布 zip をダウンロードし、任意の場所に展開してください。
 
-配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えます。GPL 版にはブラウザで EPUB を組み立てる GPL の `epub_wasm`（AozoraEpub3_Lite wasm）も埋め込まれ、`/assets/epub-wasm/*` から配信されます（Native のブラウザ変換 plan API は現状 Worker 専用で、標準/非GPL版には `epub_wasm` を含めません）。配布物全体が GPL-3.0 の扱いになります。ブラウザでの EPUB 作成 (Worker の plan API) は Web UI の「設定 → Global」の `convert.browser-epub` で ON/OFF できます (既定 ON)。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
+配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えます。GPL 版にはブラウザで本文変換から EPUB 構築まで行う GPL の `epub_wasm`（AozoraEpub3_Lite + 本文コンバーター wasm）も埋め込まれ、`/assets/epub-wasm/*` から配信されます（Native のブラウザ変換 plan API は現状 Worker 専用で、標準/非GPL版には `epub_wasm` を含めません）。配布物全体が GPL-3.0 の扱いになります。ブラウザでの EPUB 作成 (Worker の plan API) は Web UI の「設定 → Global」の `convert.browser-epub` で ON/OFF できます (既定 ON)。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
 
 配布 zip は `narou/` ディレクトリをルートに持つ構成です。実行に必要なファイルはその中にまとまっています。
 
