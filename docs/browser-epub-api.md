@@ -82,7 +82,7 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
       "plan": {
         "schema_version": 2,
         "engine": {
-          "build_id": "8c5bcf8c...64hex",
+          "build_id": "bc9c8c4f...64hex",
           "abi_version": 1,
           "schema_version": 2,
           "manifest_url": "https://narou.example/assets/epub-wasm/manifest.json?v=...",
@@ -285,8 +285,8 @@ plan.source があれば全セクション入力を読んで本文レンダリ�
 - S3 署名: S3Store::presign_storage_key は content/transfer 行の bucket
   相対 blob キーに deployment prefix を前置して署名する。挿絵は
   presign_get_url_prefer_existing を使う。
-- 現行 artifact: build_id 8c5bcf8c9027d7c3b8d2d0d37dd3a658e9ee677f708359e4e2b03e25d9f9cb64
-  (schema 2 / abi 1、loader 19,994 bytes / wasm 7,267,855 bytes)。
+- 現行 artifact: build_id bc9c8c4fd05f04c32ceee9b51389dc255e27622f1f176769a7297fc0c3ad78f2
+  (schema 2 / abi 1、loader 19,994 bytes / wasm 7,267,844 bytes)。
 - 検証: cargo test --lib (Native ルート/DTO/settings/virtual/source 純関数)、
   cargo clippy -p narou_epub_wasm --target wasm32-unknown-unknown -- -D warnings、
   node scripts/build-epub-wasm.mjs --verify、node epub_wasm/tests/smoke.mjs

@@ -589,23 +589,25 @@ mod tests {
         assert_eq!(pending.0.first().map(|(pending_id, pending_generation)| (*pending_id, *pending_generation)), Some((id, generation)));
         recover_removals().unwrap();
         let conn = state.conn();
-        let conn = conn.lock();
-        let available: i64 = conn.query_row(
-            "SELECT available FROM novel_id_reservations WHERE id=?1 AND generation=?2",
-            (id.0, generation), |row| row.get(0),
-        ).unwrap();
+        let (available, liveness, claims): (i64, i64, i64) = {
+            let guard = conn.lock();
+            let available = guard.query_row(
+                "SELECT available FROM novel_id_reservations WHERE id=?1 AND generation=?2",
+                (id.0, generation), |row| row.get(0),
+            ).unwrap();
+            let liveness = guard.query_row(
+                "SELECT COUNT(*) FROM native_id_liveness WHERE allocator='sqlite' AND novel_id=?1",
+                [id.0], |row| row.get(0),
+            ).unwrap();
+            let claims = guard.query_row(
+                "SELECT COUNT(*) FROM native_transfer_target_claims WHERE owner_kind='ordinary' AND novel_id=?1",
+                [id.0], |row| row.get(0),
+            ).unwrap();
+            (available, liveness, claims)
+        };
         assert_eq!(available, 1, "startup recovery must return the abandoned generation to the pool");
-        let liveness: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM native_id_liveness WHERE allocator='sqlite' AND novel_id=?1",
-            [id.0], |row| row.get(0),
-        ).unwrap();
         assert_eq!(liveness, 0, "startup recovery must clear the abandoned creation owner");
-        let claims: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM native_transfer_target_claims WHERE owner_kind='ordinary' AND novel_id=?1",
-            [id.0], |row| row.get(0),
-        ).unwrap();
         assert_eq!(claims, 0, "startup recovery must release the abandoned namespace claim");
-        drop(conn);
         assert!(crate::platform::ObjectStore::read_small(stores.objects.as_ref(), &keys.toc()).await.unwrap().is_none(),
             "startup recovery must remove unpublished files from the abandoned namespace");
         recover_removals().unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "narou_epub_wasm"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2024"
 # GPL-3.0-only on purpose: this crate links AozoraEpub3_Lite (via the
 # narou_rs "lite" feature implied by worker-runtime), unlike the BSD
@@ -22,3 +22,8 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.11"
 hex = "0.4"
+
+# The crate body is cfg(target_arch = "wasm32"); host-target workspace checks
+# compile it empty and should not report its wasm-only dependencies as unused.
+[lints.cargo]
+unused_dependencies = "allow"
