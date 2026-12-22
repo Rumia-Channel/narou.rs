@@ -309,7 +309,7 @@ impl WireManifestDecoder {
         match &record {
             WireRecord::Header(header) => {
                 if self.header.is_some() || self.records_seen != 0 { return Err(super::protocol_error("duplicate or late header")); }
-                super::super::structure::version(header.format_version)?;
+                super::super::structure::wire_version(header.format_version)?;
                 if header.protocol_version != super::PROTOCOL_VERSION || header.policy_version == 0 {
                     return Err(super::protocol_error("unsupported protocol or policy version"));
                 }

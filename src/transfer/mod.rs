@@ -22,14 +22,17 @@
 //! manifest.json
 //! novels/0/<path>
 //! novels/1/<path>
+//! blobs/<sha256>
 //! ...
 //! ```
 //!
 //! `manifest.json` is a JSON [`ArchiveManifest`]. It carries the novel metadata
 //! and, for every file, its path relative to the novel directory, its size and
-//! its SHA-256 digest. The ZIP entry for a file is
+//! its SHA-256 digest. Usually the ZIP entry for a file is
 //! `novels/<novel-index>/<path>`, where `<novel-index>` is the position of the
-//! novel in the manifest.
+//! novel in the manifest. Files with a `blob` digest are read from the
+//! content-addressed `blobs/<sha256>` entry, which may be shared by several
+//! logical files and novels.
 //!
 //! Streaming writers preserve caller order and use fixed ZIP timestamps.
 //! The whole-value builder puts members before parents, then sorts by URL/title.
@@ -73,8 +76,18 @@ pub use manifest_write::{NovelJsonCursor, novel_json_chunk, write as write_manif
 pub use manifest_pull::{NovelJsonLayout, NovelJsonRequest, NovelJsonText, NovelJsonOutput, NovelJsonPullCursor, novel_json_pull};
 pub use structure::{VIRTUAL_INPUT_FILES, is_virtual_input_file};
 
-/// Version written to [`ArchiveManifest::format_version`].
-pub const FORMAT_VERSION: u32 = 2;
+/// Latest archive format version written to [`ArchiveManifest::format_version`].
+///
+/// Version 3 adds content-addressed shared illustration blobs (`blobs/<sha256>`
+/// and `files[].blob`). Readers still accept older archives `1` and `2`.
+pub const FORMAT_VERSION: u32 = 3;
+
+/// Version stamped into the NDJSON wire manifest header.
+///
+/// The wire protocol remains version 2; only the local ZIP archive format
+/// advanced to shared blobs. The ZIP writer upgrades its own manifest to
+/// [`FORMAT_VERSION`] without changing the wire contract.
+pub const WIRE_FORMAT_VERSION: u32 = 2;
 
 /// Root manifest entry name.
 pub const MANIFEST_PATH: &str = "manifest.json";
