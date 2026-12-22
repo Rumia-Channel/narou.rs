@@ -62,6 +62,7 @@ fn main() {
         panic!("cannot write generated site bundle {}: {error}", out_path.display())
     });
     emit_transfer_identity(&manifest_dir);
+    emit_epub_engine_identity(&manifest_dir, &out_dir);
 }
 
 fn emit_transfer_identity(manifest_dir: &std::path::Path) {
@@ -84,6 +85,20 @@ fn emit_transfer_identity(manifest_dir: &std::path::Path) {
             println!("cargo:rustc-env=NAROU_TRANSFER_ABI_VERSION=0");
         }
     }
+}
+
+/// Copy the browser EPUB engine manifest (target/epub-artifacts) into
+/// OUT_DIR for epub_engine.rs to embed. Absent manifest writes an empty
+/// object, which engine_for_origin treats as "no browser engine".
+fn emit_epub_engine_identity(manifest_dir: &std::path::Path, out_dir: &std::path::Path) {
+    let root = manifest_dir.parent().expect("worker_entry is a workspace member");
+    let manifest_path = root.join("target/epub-artifacts/manifest.json");
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let content = fs::read_to_string(&manifest_path).unwrap_or_else(|_| "{}".to_string());
+    let out_path = out_dir.join("epub_engine.json");
+    fs::write(&out_path, content).unwrap_or_else(|error| {
+        panic!("cannot write generated epub engine identity {}: {error}", out_path.display())
+    });
 }
 
 /// Emit `content` as a raw string literal, choosing a delimiter that cannot

@@ -1,6 +1,6 @@
 # Dantalian を narou.rs のブラウザ EPUB 変換に対応させるための設計検討
 
-日付: 2026-12-22 / 状態: **設計検討 (Dantalian 未改造・narou.rs も未実装)**
+日付: 2026-12-22 / 状態: **設計検討**。narou.rs 側は実装済み ([browser-epub-api.md](browser-epub-api.md))、Dantalian 側は未改造。Dantalian 実装用の指示文は [dantalian-worker-handoff.md](dantalian-worker-handoff.md) を参照 (実装は plan に signed URL を含める単一 API で、inputs ページ API は無い)
 
 対象は Dantalian の **Web 小説 (narou.rs) 連携**。利用者が Dantalian の読書画面から narou.rs の作品を開いたとき、従来の narou.rs Worker EPUB 応答ではなく、ブラウザ内の AozoraEpub3_Lite で EPUB を作って読む経路を追加する。Dantalian に取り込んだ一般の EPUB / PDF / 音声を変換する機能ではない。
 

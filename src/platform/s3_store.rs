@@ -178,6 +178,23 @@ impl S3Store {
         self.presign_storage_url(&self.location.storage_key(key), expires_secs)
     }
 
+    /// Sign an already-resolved physical storage key (as stored in a
+    /// content/transfer reference row) without dedup mapping. Reference
+    /// rows carry bucket-relative keys (`content/<nonce>.bin`,
+    /// `illustrations/<b64>`), i.e. without the deployment prefix, so the
+    /// prefix is prepended exactly like `storage_key_dedup` does for
+    /// logical keys. Callers must never log the returned URL: it is a
+    /// short-lived read grant.
+    pub fn presign_storage_key(&self, storage_key: &str, expires_secs: u64) -> String {
+        let prefix = self.location.prefix();
+        let storage_key = if prefix.is_empty() {
+            storage_key.to_string()
+        } else {
+            format!("{}/{}", prefix, storage_key.trim_start_matches('/'))
+        };
+        self.presign_storage_url(&storage_key, expires_secs)
+    }
+
     /// dedup プールに実体があればプールの URL、無ければ旧 `挿絵/` 配置の URL を
     /// presign する。移行前の実オブジェクトを直接 S3 から配信するときに使う。
     ///
@@ -1435,6 +1452,44 @@ mod tests {
                 "DELETE https://s3.example.com/bucket/narou/test/novels/site/title/%E6%8C%BF%E7%B5%B5/0001.jpg"
             ]
         );
+    }
+
+    #[test]
+    fn presign_storage_key_prepends_the_deployment_prefix() {
+        // `store()` is configured with prefix `narou/test`; reference rows
+        // hold bucket-relative blob keys without it.
+        let store = store(Arc::new(MockHttpClient::new()));
+        let url = store.presign_storage_key("content/abc123.bin", 300);
+        assert!(
+            url.starts_with("https://s3.example.com/bucket/narou/test/content/abc123.bin"),
+            "{url}"
+        );
+        assert!(url.contains("X-Amz-Signature="), "{url}");
+        assert!(url.contains("X-Amz-Expires=300"), "{url}");
+        // A leading slash on the blob key must not produce a double slash
+        // or a path outside the prefix.
+        let url = store.presign_storage_key("/illustrations/poolkey.png", 300);
+        assert!(
+            url.starts_with("https://s3.example.com/bucket/narou/test/illustrations/poolkey.png"),
+            "{url}"
+        );
+        // Without a configured prefix the bucket-relative key is signed as-is.
+        let local = S3Store::new(
+            S3StoreConfig {
+                endpoint: "http://127.0.0.1:9000".to_string(),
+                bucket: "bucket".to_string(),
+                region: "us-east-1".to_string(),
+                prefix: String::new(),
+                illustration_dedup: true,
+                access_key_id: "minio".to_string(),
+                secret_access_key: "minio123".to_string(),
+            },
+            Arc::new(MockHttpClient::new()),
+            Arc::new(SystemClock),
+        )
+        .unwrap();
+        let url = local.presign_storage_key("content/abc123.bin", 60);
+        assert!(url.starts_with("http://127.0.0.1:9000/bucket/content/abc123.bin"), "{url}");
     }
 
     #[test]

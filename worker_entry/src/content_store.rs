@@ -504,6 +504,17 @@ impl MetadataRow {
 }
 #[derive(Deserialize)]
 struct KeyRow { object_key: String }
+/// Scalar `content_objects` row exposed for browser EPUB plan resolution.
+/// `blob_key` is the physical S3 storage key to presign; `encoding` is the
+/// stored `ObjectEncoding` string (`none`/`brotli`/`deflate`).
+pub struct ContentObjectReference {
+    pub blob_key: String,
+    pub size: u64,
+    pub stored_size: u64,
+    pub encoding: String,
+    pub crc32: u32,
+    pub sha256: String,
+}
 #[derive(Deserialize)]
 struct FingerprintRow { object_key: String, sha256: String }
 #[derive(Deserialize)]
@@ -530,6 +541,14 @@ impl ContentStore {
     async fn reference(&self, key: &ObjectKey) -> Result<Option<Reference>> {
         self.statement("SELECT * FROM content_objects WHERE object_key=?", &[key.as_ref().into()])?
             .first(None).await.map_err(error)
+    }
+    /// Resolve the `content_objects` row for one logical key (no legacy D1
+    /// fallback; callers decide S3 availability and presigning).
+    pub async fn content_object_reference(&self, key: &ObjectKey) -> Result<Option<ContentObjectReference>> {
+        Ok(self.reference(key).await?.map(|row| ContentObjectReference {
+            blob_key: row.blob_key, size: row.size, stored_size: row.stored_size,
+            encoding: row.encoding, crc32: row.crc32, sha256: row.sha256,
+        }))
     }
     /// `reference` のまとめ版: IN クエリを `FINGERPRINT_BATCH_SIZE` 件ごとに
     /// 分けて (D1 のバインド上限) 1 往復あたり複数キーを引く。

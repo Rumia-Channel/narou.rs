@@ -104,6 +104,19 @@ async fn read(req: &Request, env: &Env) -> worker::Result<Response> {
     let Some(novel_path) = relative.strip_prefix("/novels/") else {
         return Response::error("Not Found", 404);
     };
+    if let Some(id) = novel_path.strip_suffix("/browser-epub/plan") {
+        let Ok(id) = id.parse::<i64>() else {
+            return super::json_error(400, "bad_request", Some("Invalid novel id"));
+        };
+        let services = match crate::composition::build_read_services(env).await {
+            Ok(services) => services,
+            Err(error) => {
+                worker::console_log!("browser epub plan: service composition failed: {error}");
+                return super::json_error(503, "service_unavailable", None);
+            }
+        };
+        return crate::browser_epub_plan_response(req, env, &services, id).await;
+    }
     let (id, epub) = novel_path
         .strip_suffix("/epub")
         .map_or((novel_path, false), |id| (id, true));

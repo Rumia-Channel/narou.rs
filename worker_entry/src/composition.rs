@@ -1226,6 +1226,10 @@ pub struct ReadServices {
     pub db: DbHandle,
     /// 挿絵を S3 に置く構成のときだけ入る（presigned URL を作るのに使う）。
     pub s3_illustrations: Option<Arc<S3Store>>,
+    /// Stage/content S3 store (same instance as `WorkerObjectStores::stage_store`).
+    /// Browser EPUB plans presign converted-text blobs through it; `None` in
+    /// D1-only deployments, where plans fall back as unsupported.
+    pub s3_presign: Option<Arc<S3Store>>,
 }
 
 /// Build the application services (read-only API surface).
@@ -1240,7 +1244,7 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
     let reader = crate::worker_role::is_reader(env)?;
     let db = DbHandle::primary(Arc::new(env.d1("DB")?));
     let subrequests = crate::budget::SubrequestBudget::new();
-    let WorkerObjectStores { objects, assets, s3_illustrations, .. } =
+    let WorkerObjectStores { objects, assets, s3_illustrations, stage_store, .. } =
         build_object_stores(env, &db, subrequests, false, reader).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let freeze = Arc::new(D1FreezeStore::new(db.clone()));
@@ -1277,6 +1281,7 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
         conversion,
         db,
         s3_illustrations,
+        s3_presign: stage_store,
     })
 }
 
