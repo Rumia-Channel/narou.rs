@@ -200,13 +200,31 @@ impl ObjectStore for TransferReferenceStore{
         let miss_read=if miss_keys.is_empty(){Vec::new()}else{self.ordinary_objects.read_small_leased_many(prefix,lease,&miss_keys,max_bytes).await?};
         let mut miss_read=miss_read.into_iter();
         let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
-        for key in keys{
-            let object=if let Some(row)=references.get(key.as_ref()){
-                collect_limited(self.reference_stream(row.clone(),0..u64::MAX).await?,key).await?
+        let small_s3=|key:&ObjectKey|references.get(key.as_ref()).filter(|row|row.backend=="s3"&&row.size<=narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64).map(|row|(row.size,row.size));
+        let mut position=0;
+        while position<keys.len(){
+            let pending=&keys[position..];let key=&pending[0];
+            if small_s3(key).is_some(){
+                // Whole small bodies overlap (open, drain and hash check)
+                // inside the four-wide window; results are consumed in
+                // input order. The window fits the remaining budget, except
+                // that a lone first body may cross it, exactly as the
+                // sequential loop did.
+                let count=crate::composition::reader_storage::section_window(pending.iter().map(&small_s3),max_bytes.saturating_sub(total));
+                let opens=pending[..count].iter().map(|key|{let row=&references[key.as_ref()];async move{match self.reference_stream(row.clone(),0..u64::MAX).await{Ok(stream)=>collect_limited(stream,key).await,Err(error)=>Err(error)}}});
+                let mut streams=futures::stream::iter(opens).buffered(4);
+                while let Some(object)=streams.next().await{
+                    let object=object?;
+                    total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+                }
             }else{
-                match miss_read.next(){Some(object)=>object,None=>break}
-            };
-            total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);
+                let object=if let Some(row)=references.get(key.as_ref()){
+                    collect_limited(self.reference_stream(row.clone(),0..u64::MAX).await?,key).await?
+                }else{
+                    match miss_read.next(){Some(object)=>object,None=>break}
+                };
+                total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+            }
             if total>=max_bytes{break;}
         }
         self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
@@ -768,21 +786,42 @@ impl ObjectStore for ContentStore {
         let references=self.references_many(keys).await?;
         let mut backend_mode:Option<ContentBackend>=None;
         let mut out=Vec::with_capacity(keys.len());let mut total=0u64;
-        for key in keys{
-            let object=if asset_stream::is_private_or_generated(key)||narou_rs::platform::is_transfer_key(key){
-                collect_limited(self.remote_assets.read_stream_range(key,0..u64::MAX).await?,key).await?
-            }else if !is_content_key(key){
-                collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?
-            }else if let Some(row)=references.get(key.as_ref()){
-                collect_limited(Some(self.verified_content_stream(row.clone()).await?),key).await?
+        let small_content=|key:&ObjectKey|{
+            if asset_stream::is_private_or_generated(key)||narou_rs::platform::is_transfer_key(key)||!is_content_key(key){return None;}
+            references.get(key.as_ref()).filter(|row|row.stored_size<=narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64&&row.size<=narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64).map(|row|(row.stored_size,row.size))
+        };
+        let mut position=0;
+        while position<keys.len(){
+            let pending=&keys[position..];let key=&pending[0];
+            if small_content(key).is_some(){
+                // Whole small bodies overlap (open, decode, verify and
+                // collect) inside the four-wide window; results are
+                // consumed in input order. The window fits the remaining
+                // budget, except that a lone first body may cross it,
+                // exactly as the sequential loop did.
+                let count=crate::composition::reader_storage::section_window(pending.iter().map(&small_content),max_bytes.saturating_sub(total));
+                let opens=pending[..count].iter().map(|key|{let row=&references[key.as_ref()];async move{match self.verified_content_stream(row.clone()).await{Ok(stream)=>collect_limited(Some(stream),key).await,Err(error)=>Err(error)}}});
+                let mut streams=futures::stream::iter(opens).buffered(4);
+                while let Some(object)=streams.next().await{
+                    let object=object?;
+                    total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+                }
             }else{
-                let legacy=key.as_ref().ends_with("/novel.txt")||{
-                    let mode=match backend_mode{Some(mode)=>mode,None=>{let mode=backend(&self.db).await?;backend_mode=Some(mode);mode}};
-                    mode!=ContentBackend::S3
+                let object=if asset_stream::is_private_or_generated(key)||narou_rs::platform::is_transfer_key(key){
+                    collect_limited(self.remote_assets.read_stream_range(key,0..u64::MAX).await?,key).await?
+                }else if !is_content_key(key){
+                    collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?
+                }else if let Some(row)=references.get(key.as_ref()){
+                    collect_limited(Some(self.verified_content_stream(row.clone()).await?),key).await?
+                }else{
+                    let legacy=key.as_ref().ends_with("/novel.txt")||{
+                        let mode=match backend_mode{Some(mode)=>mode,None=>{let mode=backend(&self.db).await?;backend_mode=Some(mode);mode}};
+                        mode!=ContentBackend::S3
+                    };
+                    if legacy{collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?}else{None}
                 };
-                if legacy{collect_limited(self.legacy.read_stream_range(key,0..u64::MAX).await?,key).await?}else{None}
-            };
-            total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);
+                total=total.saturating_add(object.as_ref().map_or(0,|bytes|bytes.len() as u64));out.push(object);position+=1;
+            }
             if total>=max_bytes{break;}
         }
         self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;

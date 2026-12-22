@@ -812,6 +812,12 @@ fn illustration_sources<'a>(
 
 /// 同時に投げる挿絵 `stat` の件数。ストアへの同時要求を絞る (`stat` は
 /// メタデータだけを返すので、画像本体の 64MiB 級 buffer は並行に抱えない)。
+/// Workers は1リクエストで同時に応答ヘッダを待てる接続が6本で、同一
+/// invocation の他の fetch (D1・S3 本体など) と共有する。Worker では4本に
+/// 抑えて余白を残し、native は従来の8本を維持する。
+#[cfg(target_arch = "wasm32")]
+const ILLUSTRATION_VERIFY_WINDOW: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
 const ILLUSTRATION_VERIFY_WINDOW: usize = 8;
 
 // Retain only fingerprints of failed fetches, not arbitrary-length URLs or
