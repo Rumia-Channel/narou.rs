@@ -437,22 +437,22 @@ jobs:
           if ("${{ github.ref_type }}" -ne "tag") {
             $commitVersion = "{0}+{1}" -f "${{ needs.validate.outputs.version }}", $env:GITHUB_SHA.Substring(0, 7)
           }
-          $packageArgs = @(
-            "-BinaryPath", "target/${{ matrix.target }}/release/${{ matrix.binary }}",
-            "-UpdaterBinaryPath", "target/${{ matrix.target }}/release/$updaterBinary",
-            "-BackupBinaryPath", "target/${{ matrix.target }}/release/$backupBinary",
-            "-LoginBinaryPath", "target/${{ matrix.target }}/release/$loginBinary",
-            "-McpBinaryPath", "target/${{ matrix.target }}/release/$mcpBinary",
-            "-Platform", "${{ matrix.platform }}",
-            "-Arch", "${{ matrix.arch }}",
-            "-PackageRoot", "narou",
-            "-CommitVersion", $commitVersion,
-            "-Variant", "${{ matrix.variant }}",
-            "-TransferArtifactsManifest", "target/transfer-artifacts/manifest.json",
-            "-OutputDir", "dist"
-          )
+          $packageArgs = @{
+            BinaryPath = "target/${{ matrix.target }}/release/${{ matrix.binary }}"
+            UpdaterBinaryPath = "target/${{ matrix.target }}/release/$updaterBinary"
+            BackupBinaryPath = "target/${{ matrix.target }}/release/$backupBinary"
+            LoginBinaryPath = "target/${{ matrix.target }}/release/$loginBinary"
+            McpBinaryPath = "target/${{ matrix.target }}/release/$mcpBinary"
+            Platform = "${{ matrix.platform }}"
+            Arch = "${{ matrix.arch }}"
+            PackageRoot = "narou"
+            CommitVersion = $commitVersion
+            Variant = "${{ matrix.variant }}"
+            TransferArtifactsManifest = "target/transfer-artifacts/manifest.json"
+            OutputDir = "dist"
+          }
           if ("${{ matrix.variant }}" -eq "GPL") {
-            $packageArgs += @("-EpubArtifactsManifest", "target/epub-artifacts/manifest.json")
+            $packageArgs["EpubArtifactsManifest"] = "target/epub-artifacts/manifest.json"
           }
           $archivePath = & .\scripts\package-release.ps1 @packageArgs
 
@@ -683,21 +683,21 @@ jobs:
               if (-not (Test-Path -Path $binary -PathType Leaf)) {
                 throw "Signed binary not found: $binary"
               }
-              $packageArgs = @(
-                "-BinaryPath", $binary,
-                "-UpdaterBinaryPath", $updater,
-                "-BackupBinaryPath", $backup,
-                "-LoginBinaryPath", $login,
-                "-McpBinaryPath", $mcp,
-                "-Platform", "win",
-                "-Arch", $t.Arch,
-                "-PackageRoot", "narou",
-                "-CommitVersion", $commitVersion,
-                "-Variant", $v,
-                "-OutputDir", "dist"
-              )
+              $packageArgs = @{
+                BinaryPath = $binary
+                UpdaterBinaryPath = $updater
+                BackupBinaryPath = $backup
+                LoginBinaryPath = $login
+                McpBinaryPath = $mcp
+                Platform = "win"
+                Arch = $t.Arch
+                PackageRoot = "narou"
+                CommitVersion = $commitVersion
+                Variant = $v
+                OutputDir = "dist"
+              }
               if ($v -eq "GPL") {
-                $packageArgs += @("-EpubArtifactsManifest", "target/epub-artifacts/manifest.json")
+                $packageArgs["EpubArtifactsManifest"] = "target/epub-artifacts/manifest.json"
               }
               & .\scripts\package-release.ps1 @packageArgs
             }
