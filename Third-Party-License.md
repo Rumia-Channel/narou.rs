@@ -155,8 +155,8 @@ dependency).
 | Apache License 2.0 | 12 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 8 |
 | BSD 2-Clause &quot;Simplified&quot; License | 3 |
+| GNU General Public License v3.0 only | 3 |
 | BSD Zero Clause License | 2 |
-| GNU General Public License v3.0 only | 2 |
 | zlib License | 2 |
 | Independent JPEG Group License | 1 |
 
@@ -1615,6 +1615,7 @@ PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 - aozora_epub3_lite 0.2.2
+- narou_epub_wasm 0.7.5
 - narou_worker 0.7.5
 
 ```text

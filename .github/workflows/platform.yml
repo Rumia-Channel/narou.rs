@@ -112,6 +112,10 @@ jobs:
           node-version: "24"
       - run: node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
       - run: node scripts/build-transfer-wasm.mjs --verify
+      - name: Build and verify the GPL browser EPUB WASM engine
+        run: |
+          node scripts/build-epub-wasm.mjs --install-bindgen
+          node scripts/build-epub-wasm.mjs --verify
       - name: Exercise the standalone streaming WASM API
         run: |
           wasm-bindgen target/wasm32-unknown-unknown/release/narou_transfer_wasm.wasm --target nodejs --out-dir target/transfer-wasm-smoke
@@ -121,6 +125,11 @@ jobs:
         with:
           name: transfer-codec
           path: target/transfer-artifacts/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        with:
+          name: epub-codec
+          path: target/epub-artifacts/
           if-no-files-found: error
       - uses: actions/upload-artifact@v6
         with:
@@ -170,6 +179,8 @@ jobs:
     timeout-minutes: 45
     env: &require-codec
       NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+      # Used only by `lite` (GPL) Native builds; standard builds do not embed EPUB wasm.
+      NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -257,6 +268,10 @@ jobs:
           save-if: false
       - *shared-cache
       - *get-codec
+      - uses: actions/download-artifact@v7
+        with:
+          name: epub-codec
+          path: target/epub-artifacts
       - run: cargo test -p narou_rs --lib --test virtual_novel --features lite
       # `digest_cancellation` の自動変換テストは `lite` feature 専用
       # (組み込みエンジンで EPUB 生成まで見る) なので、ここで実行する。
@@ -320,6 +335,10 @@ jobs:
       - *shared-cache
       - *node
       - *get-codec
+      - uses: actions/download-artifact@v7
+        with:
+          name: epub-codec
+          path: target/epub-artifacts
       - uses: actions/download-artifact@v7
         with:
           name: worker-tools

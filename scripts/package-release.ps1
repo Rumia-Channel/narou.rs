@@ -39,6 +39,11 @@ param(
     # ran on a checkout where they were really produced.
     [string]$TransferArtifactsManifest,
 
+    # GPL 版 (lite) は AozoraEpub3_Lite wasm (epub_wasm) をバイナリへ埋め込む。
+    # リリース CI は GPL 版でこの manifest を渡し、エンジン成果物が実在する
+    # チェックアウトで梱包されたことを証明する。
+    [string]$EpubArtifactsManifest,
+
     # 署名検証を省く。署名できないローカル検証用の抜け道で、
     # リリース CI では指定しない (未署名のまま配布する事故を防ぐ)。
     [switch]$SkipSignatureCheck
@@ -84,6 +89,32 @@ if (-not [string]::IsNullOrWhiteSpace($TransferArtifactsManifest)) {
     $transferManifest = Get-Content -Path $TransferArtifactsManifest -Raw | ConvertFrom-Json
     if ([string]::IsNullOrWhiteSpace($transferManifest.build_id) -or -not $transferManifest.files) {
         throw "Transfer WASM artifact manifest is missing build_id/files: $TransferArtifactsManifest"
+    }
+}
+
+# GPL 版は必ず epub_wasm (ブラウザ EPUB 変換エンジン) を埋め込んだ manifest を
+# 持つこと。非 GPL 版へ GPL wasm を混ぜないため、指定された場合だけ検証し、
+# GPL 版では未指定を拒否する。
+$isGplVariant = -not [string]::IsNullOrWhiteSpace($Variant)
+if ($isGplVariant -and [string]::IsNullOrWhiteSpace($EpubArtifactsManifest)) {
+    throw "GPL package requires -EpubArtifactsManifest (browser EPUB wasm artifacts)"
+}
+if (-not [string]::IsNullOrWhiteSpace($EpubArtifactsManifest)) {
+    if (-not (Test-Path -Path $EpubArtifactsManifest -PathType Leaf)) {
+        throw "Browser EPUB WASM artifact manifest not found: $EpubArtifactsManifest"
+    }
+    $epubManifest = Get-Content -Path $EpubArtifactsManifest -Raw | ConvertFrom-Json
+    if ($epubManifest.schema_version -ne 1 -or $epubManifest.abi_version -ne 1) {
+        throw "Browser EPUB WASM manifest must have schema_version=1 and abi_version=1: $EpubArtifactsManifest"
+    }
+    if ($epubManifest.build_id -notmatch '^[0-9a-f]{64}$') {
+        throw "Browser EPUB WASM manifest build_id is invalid: $EpubArtifactsManifest"
+    }
+    foreach ($requiredName in @("epub_wasm.js", "epub_wasm_bg.wasm")) {
+        $entry = $epubManifest.files.PSObject.Properties[$requiredName]
+        if ($null -eq $entry -or $entry.Value.sha256 -notmatch '^[0-9a-f]{64}$') {
+            throw "Browser EPUB WASM manifest is missing ${requiredName}: $EpubArtifactsManifest"
+        }
     }
 }
 

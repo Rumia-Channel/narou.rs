@@ -64,3 +64,8 @@ accepted = ["GPL-3.0-only"]
 # distributed under GPL-3.0-only as well.
 [narou_worker]
 accepted = ["GPL-3.0-only"]
+
+# Browser EPUB conversion engine: GPL-3.0-only crate built as a standalone
+# browser artifact for GPL Native/Worker builds (never the non-GPL transfer wasm).
+[narou_epub_wasm]
+accepted = ["GPL-3.0-only"]
