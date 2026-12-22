@@ -179,8 +179,6 @@ jobs:
     timeout-minutes: 45
     env: &require-codec
       NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
-      # Used only by `lite` (GPL) Native builds; standard builds do not embed EPUB wasm.
-      NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -253,7 +251,10 @@ jobs:
 
   native-gpl:
     needs: codec
-    env: *require-codec
+    env:
+      NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+      # GPL Native embeds epub_wasm; the epub-codec artifact is downloaded below.
+      NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
     name: Native check (lite/GPL)
     environment: *cache-environment
     runs-on: ubuntu-latest
@@ -325,6 +326,10 @@ jobs:
     needs: [codec, worker-tools]
     environment: *cache-environment
     runs-on: ubuntu-latest
+    env:
+      NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+      # Worker links worker-runtime (lite) and embeds epub_wasm; artifact downloaded below.
+      NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
     steps:
       - uses: actions/checkout@v5
       - *wasm-toolchain
