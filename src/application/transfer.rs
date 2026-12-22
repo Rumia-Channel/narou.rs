@@ -115,6 +115,13 @@ pub const MAX_RECORD_HEADER_BYTES: usize =
 /// Fixed per-file chunk size negotiated at session creation
 /// (`8 MiB - 64 KiB`); the last chunk of a file is shorter.
 pub const CHUNK_BYTES: u64 = crate::transfer::protocol::CHUNK_BYTES;
+/// Maximum segment reads in flight during one `export_batch` fetch.
+/// Cloudflare Workers allow 6 simultaneous outgoing connections waiting
+/// for response headers per invocation, so 4 leaves headroom for the
+/// journal/lease subrequests a batch read also makes. The frozen batch
+/// plan already bounds the total payload to one batch body (~8 MiB), so
+/// the window bounds latency overlap, not total memory.
+const EXPORT_BATCH_READ_WINDOW: usize = 4;
 /// Maximum serialized wire manifest (NDJSON) size.
 pub const MAX_WIRE_MANIFEST_BYTES: u64 =
     crate::transfer::protocol::WIRE_MANIFEST_MAX_BYTES;
@@ -1946,6 +1953,49 @@ struct BatchPlanEntry {
     segments: Vec<(u32, u32, u32)>,
 }
 
+/// Flatten a frozen batch plan into ordered `(file_id, chunk_index)`
+/// reads. Segment overflow is reported before any read starts; the plan
+/// is internally generated, so an overflowing segment means a corrupt
+/// journal entry either way.
+fn flatten_batch_segments(segments: Vec<(u32, u32, u32)>) -> Result<Vec<(u32, u32)>, TransferError> {
+    let mut tasks = Vec::new();
+    for (file, first, records) in segments {
+        let end = first
+            .checked_add(records)
+            .ok_or_else(|| TransferError::invalid("invalid_batch_plan", "chunk index overflow"))?;
+        for chunk in first..end {
+            tasks.push((file, chunk));
+        }
+    }
+    Ok(tasks)
+}
+
+/// Frame fetched payloads into the wire batch body in plan order:
+/// `[u32be header_len][json header][payload]` per record, with the same
+/// body/record budgets the sequential loop enforced after assembly.
+fn assemble_batch_body(payloads: Vec<(u32, u32, BinaryChunk)>) -> Result<(Vec<u8>, u32), TransferError> {
+    let mut body = Vec::new();
+    let mut record_count = 0u32;
+    for (file, chunk, payload) in payloads {
+        let header = crate::transfer::protocol::BatchHeader {
+            file_id: file,
+            chunk_index: chunk,
+            payload_size: payload.bytes.len() as u64,
+            is_final: payload.last,
+            sha256: None,
+        };
+        let header = serde_json::to_vec(&header).map_err(TransferError::platform)?;
+        body.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        body.extend_from_slice(&header);
+        body.extend_from_slice(&payload.bytes);
+        record_count += 1;
+    }
+    if body.len() > MAX_BINARY_BODY_BYTES || record_count > MAX_BATCH_RECORDS as u32 {
+        return Err(TransferError::invalid("invalid_batch_plan", "frozen batch exceeds wire budget"));
+    }
+    Ok((body, record_count))
+}
+
 /// Per-novel receipt written back into `PublicationRow.receipt` (JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationReceipt {
@@ -3362,12 +3412,20 @@ impl TransferService {
         let result=async{
             let count:u32=self.value(id,JKEY_BATCH_COUNT).await?.ok_or_else(||TransferError::invalid("snapshot_missing","batch table missing"))?;if index>=count{return Err(TransferError::invalid("invalid_range","batch out of range"));}
             let plan:BatchPlanEntry=self.value(id,&format!("{JKEY_EXPORT_BATCH}{index}")).await?.ok_or_else(||TransferError::invalid("snapshot_missing","batch boundary missing"))?;
-            let mut body=Vec::new();let mut record_count=0;
-            for(file,first,records)in plan.segments{let end=first.checked_add(records).ok_or_else(||TransferError::invalid("invalid_batch_plan","chunk index overflow"))?;for chunk in first..end{
-                let payload=self.read_export_file(id,file,chunk).await?;let header=crate::transfer::protocol::BatchHeader{file_id:file,chunk_index:chunk,payload_size:payload.bytes.len() as u64,is_final:payload.last,sha256:None};
-                let header=serde_json::to_vec(&header).map_err(TransferError::platform)?;body.extend_from_slice(&(header.len() as u32).to_be_bytes());body.extend_from_slice(&header);body.extend_from_slice(&payload.bytes);record_count+=1;
-            }}
-            if body.len()>MAX_BINARY_BODY_BYTES||record_count>MAX_BATCH_RECORDS as u32{return Err(TransferError::invalid("invalid_batch_plan","frozen batch exceeds wire budget"));}
+            let tasks=flatten_batch_segments(plan.segments)?;
+            // Fetch segments with bounded concurrency, consumed in plan
+            // order: `buffered` yields results in input order, so the
+            // assembled body and the first reported error match the
+            // former sequential loop exactly. Each read is side-effect
+            // free (journal file lookup plus one range GET for the
+            // segment; the Worker's same-owner execution-lease renewal
+            // inside `stage_read_range` is idempotent under concurrency).
+            use futures::{StreamExt as _, TryStreamExt as _};
+            let payloads:Vec<(u32,u32,BinaryChunk)>=futures::stream::iter(tasks)
+                .map(|(file,chunk)|async move{let payload=self.read_export_file(id,file,chunk).await?;Ok::<_,TransferError>((file,chunk,payload))})
+                .buffered(EXPORT_BATCH_READ_WINDOW)
+                .try_collect().await?;
+            let(body,record_count)=assemble_batch_body(payloads)?;
             Ok(BatchRead{index,body_bytes:body.len() as u64,body,record_count,last:index+1==count})
         }.await;
         self.finish_export_read(row,claim,result.is_ok()).await?;result
@@ -3678,5 +3736,136 @@ impl TransferService {
     async fn metadata_input(&self,id:&SessionId,key:&str,request:crate::transfer::NovelJsonRequest)->Result<(Vec<u8>,bool),TransferError>{
         let parts:u32=self.value(id,&format!("{key}:field:{}",request.field)).await?.ok_or_else(||TransferError::invalid("metadata_missing","metadata descriptor missing"))?;
         if request.part>=parts{return Err(TransferError::invalid("metadata_corrupt","metadata fragment cursor exceeds field"));}let bytes=self.journal.journal_entry(id,SESSION_JOURNAL_PUB,&format!("{key}:raw:{}:{}",request.field,request.part)).await?.ok_or_else(||TransferError::invalid("metadata_missing","metadata fragment missing"))?;Ok((bytes,request.part+1==parts))
+    }
+}
+
+#[cfg(test)]
+mod export_batch_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// One cooperative yield: Pending (with wake) on first poll, Ready next.
+    fn yield_once() -> impl std::future::Future<Output = ()> {
+        let yielded = std::cell::Cell::new(false);
+        std::future::poll_fn(move |cx| {
+            if yielded.get() {
+                std::task::Poll::Ready(())
+            } else {
+                yielded.set(true);
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+    }
+
+    fn chunk(bytes: &[u8], last: bool) -> BinaryChunk {
+        BinaryChunk { bytes: bytes.to_vec(), total_bytes: bytes.len() as u64, last, sha256: String::new() }
+    }
+
+    #[test]
+    fn flatten_preserves_plan_order() {
+        let tasks = flatten_batch_segments(vec![(2, 3, 2), (5, 0, 1), (7, 4, 0)]).unwrap();
+        assert_eq!(tasks, vec![(2, 3), (2, 4), (5, 0)]);
+    }
+
+    #[test]
+    fn flatten_rejects_chunk_index_overflow() {
+        let err = flatten_batch_segments(vec![(0, u32::MAX, 1)]).unwrap_err();
+        assert_eq!(err.code(), "invalid_batch_plan");
+    }
+
+    #[test]
+    fn assemble_frames_in_input_order() {
+        let payloads = vec![(2, 3, chunk(b"ab", false)), (2, 4, chunk(b"cde", true))];
+        let (body, records) = assemble_batch_body(payloads).unwrap();
+        assert_eq!(records, 2);
+        let mut expected = Vec::new();
+        for (file, idx, data, fin) in [(2u32, 3u32, &b"ab"[..], false), (2, 4, &b"cde"[..], true)] {
+            let header = crate::transfer::protocol::BatchHeader {
+                file_id: file,
+                chunk_index: idx,
+                payload_size: data.len() as u64,
+                is_final: fin,
+                sha256: None,
+            };
+            let header = serde_json::to_vec(&header).unwrap();
+            expected.extend_from_slice(&(header.len() as u32).to_be_bytes());
+            expected.extend_from_slice(&header);
+            expected.extend_from_slice(data);
+        }
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn assemble_rejects_over_budget_body() {
+        let big = BinaryChunk { bytes: vec![0u8; MAX_BINARY_BODY_BYTES + 1], total_bytes: 0, last: true, sha256: String::new() };
+        let err = assemble_batch_body(vec![(0, 0, big)]).unwrap_err();
+        assert_eq!(err.code(), "invalid_batch_plan");
+    }
+
+    /// Mirrors the fetch pipeline in `export_batch` (`stream::iter` +
+    /// `buffered(EXPORT_BATCH_READ_WINDOW)` + `try_collect`) with a fake
+    /// read whose latency decreases with the segment index, so segments
+    /// complete out of order. Asserts the window bound and that results
+    /// still come back in input order.
+    #[test]
+    fn buffered_fetch_bounds_concurrency_and_preserves_order() {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let fetched: Vec<(u32, u32, BinaryChunk)> = futures::executor::block_on(async {
+            let counting = in_flight.clone();
+            let counting_max = max_in_flight.clone();
+            futures::stream::iter((0..12u32).map(|i| (0u32, i)))
+                .map(|(file, chunk_index)| {
+                    let counting = counting.clone();
+                    let counting_max = counting_max.clone();
+                    async move {
+                        let now = counting.fetch_add(1, Ordering::SeqCst) + 1;
+                        counting_max.fetch_max(now, Ordering::SeqCst);
+                        for _ in 0..(12 - chunk_index) {
+                            yield_once().await;
+                        }
+                        counting.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, TransferError>((file, chunk_index, chunk(b"x", false)))
+                    }
+                })
+                .buffered(EXPORT_BATCH_READ_WINDOW)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        });
+        let order: Vec<u32> = fetched.iter().map(|(_, chunk_index, _)| *chunk_index).collect();
+        assert_eq!(order, (0..12).collect::<Vec<_>>());
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(peak <= EXPORT_BATCH_READ_WINDOW, "peak in-flight {peak} exceeds window");
+        assert!(peak >= 2, "peak in-flight {peak} shows no overlap");
+    }
+
+    /// With several segments failing, the error from the earliest segment
+    /// in input order must surface (the sequential loop's behavior), even
+    /// when later segments fail sooner.
+    #[test]
+    fn buffered_fetch_surfaces_first_error_in_input_order() {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let result: Result<Vec<(u32, u32, BinaryChunk)>, TransferError> = futures::executor::block_on(async {
+            futures::stream::iter((0..6u32).map(|i| (0u32, i)))
+                .map(|(file, chunk_index)| async move {
+                    for _ in 0..(6 - chunk_index) {
+                        yield_once().await;
+                    }
+                    if chunk_index >= 2 {
+                        return Err(TransferError::invalid("test_segment", format!("segment {chunk_index} failed")));
+                    }
+                    Ok((file, chunk_index, chunk(b"x", false)))
+                })
+                .buffered(EXPORT_BATCH_READ_WINDOW)
+                .try_collect::<Vec<_>>()
+                .await
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), "test_segment");
+        assert!(err.message().contains("segment 2"), "unexpected error: {}", err.message());
     }
 }

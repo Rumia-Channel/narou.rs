@@ -322,6 +322,21 @@ fn small_opens_are_bounded_by_wire_size_decoded_size_and_remaining_budget() {
     assert_eq!(section_window([small, small].into_iter(), 1), 1);
 }
 
+/// Transfer references carry one known size for both the stored and the
+/// decoded side. Their writer-batch windows must still admit a lone first
+/// body that crosses the remaining budget, because those loops always read
+/// the next key while the running total is below the limit.
+#[test]
+fn transfer_sized_windows_keep_the_crossing_first_body() {
+    use reader_storage::section_window;
+    let sized = |n: u64| Some((n, n));
+    assert_eq!(section_window([sized(10), sized(10), sized(10)].into_iter(), 25), 2);
+    assert_eq!(section_window([sized(10), sized(10)].into_iter(), 5), 1);
+    assert_eq!(section_window([sized(10)].into_iter(), 0), 1);
+    let limit = narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64;
+    assert_eq!(section_window([sized(1), sized(limit + 1), sized(1)].into_iter(), u64::MAX), 1);
+}
+
 #[tokio::test]
 async fn reader_batches_check_the_delegated_lease_before_and_after_io() {
     use narou_rs::platform::PlatformFuture;
