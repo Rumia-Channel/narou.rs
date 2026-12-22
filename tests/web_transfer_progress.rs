@@ -235,7 +235,7 @@ fn wire_manifest(manifest:&ArchiveManifest,fingerprint:&str,policy:u32,profile:T
         for(item,value)in n.tags.iter().enumerate(){text(&mut records,&mut texts,index,"tag",Some(item as u32),value);}if let Some(members)=&n.virtual_members{for(item,value)in members.iter().enumerate(){text(&mut records,&mut texts,index,"member",Some(item as u32),value);}}
         for file in &n.files{let size=file.size.unwrap();let sha=file.sha256.clone().unwrap();digest.file(&file.path,size,&sha).unwrap();records.push(WireRecord::File(WireFile{file_id,novel:index,path:file.path.clone(),size,sha256:sha}));file_id+=1;}
     }
-    records.insert(0,WireRecord::Header(WireHeader{format_version:manifest.format_version,protocol_version:protocol::PROTOCOL_VERSION,policy_version:policy,profile,extra_roles:vec![],fingerprint:fingerprint.into(),selection_digest:digest.finish(),novels:manifest.novels.len() as u32,files:file_id,texts}));
+    records.insert(0,WireRecord::Header(WireHeader{format_version:narou_rs::transfer::WIRE_FORMAT_VERSION,protocol_version:protocol::PROTOCOL_VERSION,policy_version:policy,profile,extra_roles:vec![],fingerprint:fingerprint.into(),selection_digest:digest.finish(),novels:manifest.novels.len() as u32,files:file_id,texts}));
     records.push(WireRecord::End(WireEnd{novels:manifest.novels.len() as u32,files:file_id,texts}));records.iter().flat_map(|r|protocol::serialize_record(r).unwrap()).collect()
 }
 fn send_batch(client:&Client,server:&Server,path:&str,secret:&str,body:&[u8],count:usize)->Value{

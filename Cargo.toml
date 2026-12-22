@@ -1,11 +1,11 @@
 [workspace]
-members = ["worker_entry", "relay", "transfer_wasm"]
+members = ["worker_entry", "relay", "transfer_wasm", "epub_wasm"]
 exclude = ["vendor/image-webp", "vendor/async_zip"]
 resolver = "3"
 
 [package]
 name = "narou_rs"
-version = "0.7.5"
+version = "0.7.6"
 edition = "2024"
 license = "BSD-2-Clause"
 readme = "README.md"

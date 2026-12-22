@@ -317,11 +317,12 @@ impl<R: AsyncRead + Unpin> Json<R> {
         let mut members = self.members().await?;
         let mut file = ArchiveFile::default();
         let mut seen = 0u16;
-        while let Some(name) = self.member(&mut members, &[b"path", b"sha256", b"size"]).await? {
+        while let Some(name) = self.member(&mut members, &[b"path", b"sha256", b"size", b"blob"]).await? {
             match name.as_bytes() {
                 b"path" => { mark(&mut seen, 0)?; file.path = self.string().await?; }
                 b"sha256" => { mark(&mut seen, 1)?; file.sha256 = self.optional_string().await?; }
                 b"size" => { mark(&mut seen, 2)?; file.size = self.optional_unsigned().await?; }
+                b"blob" => { mark(&mut seen, 3)?; file.blob = self.optional_string().await?; }
                 // `bytes` is serde(skip), and therefore behaves like any other
                 // unknown field, including when it occurs more than once.
                 _ => self.skip_value().await?,
@@ -483,6 +484,7 @@ mod tests {
                 r#"[1,null,null,[["u","t","a","s",null,[],null,1,[["toc.yaml",null,4]]]]]"#.into(),
                 r#"{"format_version":2,"novels":[{"toc_url":"https://narou.rs/virtual/0123456789abcdef0123456789abcdef","title":"parent","author":"a","sitename":"s","novel_type":0,"virtual_members":["https://e/second/","https://e/first/"]}]}"#.into(),
                 r#"{"format_version":1,"novels":[{"toc_url":"u","title":"t","author":"a","sitename":"s","novel_type":1,"virtual_members":null}]}"#.into(),
+                r#"{"format_version":3,"novels":[{"toc_url":"u","title":"t","author":"a","sitename":"s","novel_type":1,"files":[{"path":"挿絵/a.png","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","size":1,"blob":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}]}"#.into(),
             ];
             for bytes in valid {
                 let expected: ArchiveManifest = serde_json::from_slice(bytes.as_bytes()).unwrap();

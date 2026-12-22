@@ -80,6 +80,7 @@ Native は既存の UI Cookie / Basic 認証、Worker は既存の UI 認証
 | GET / HEAD | `/api/read/v1/novels` | 一覧（`limit=all`、検索・並び順は既存 API と共通、JSON 固定） |
 | GET / HEAD | `/api/read/v1/novels/{id}` | 作品情報（JSON） |
 | GET / HEAD | `/api/read/v1/novels/{id}/epub` | 既存の EPUB 配信・オンデマンド生成 |
+| GET / HEAD | `/api/read/v1/novels/{id}/browser-epub/plan` | ブラウザ EPUB 変換 plan (presigned S3 GET URL 入り。詳細は [browser-epub-api.md](browser-epub-api.md)) |
 | GET / HEAD | `/api/read/v1/favorite-tags` | お気に入りタグ（`success` と `tags`） |
 
 クロスオリジン連携はグローバル設定 `external-api.allowed-origins` が空なら拒否します。
@@ -131,6 +132,7 @@ EPUB の単一範囲 `Range: bytes=0-0` または通常 GET を使います。
 | GET | `/api/v1/novels/{id}/sections` | 全話の本文 |
 | GET | `/api/v1/novels/{id}/sections/{key}` | 1 話の本文 |
 | GET | `/api/v1/novels/{id}/epub` | EPUB (バーチャル小説は結合 EPUB) |
+| GET | `/api/v1/novels/{id}/browser-epub/plan` | ブラウザ EPUB 変換 plan (v2 にも同じパス。仕様は [browser-epub-api.md](browser-epub-api.md)) |
 | GET | `/api/v1/tags` | タグと使用数 |
 | POST | `/api/v1/mcp` | MCP (JSON-RPC 2.0) |
 

@@ -516,6 +516,28 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn browser_epub_toggle_is_exposed_in_global_tab_with_default_true() {
+        use crate::application::settings::{MemorySettingsStore, SettingsService};
+        use std::sync::Arc;
+
+        let service = SettingsService::new(Arc::new(MemorySettingsStore::new()));
+        let view = load_view(&service).await;
+        let item = view["settings"]
+            .as_array()
+            .expect("settings array")
+            .iter()
+            .find(|item| item["name"] == "convert.browser-epub")
+            .expect("browser EPUB toggle must be shown in the Web UI");
+        assert_eq!(item["scope"], "global");
+        assert_eq!(item["tab"], "global");
+        assert_eq!(item["var_type"], "boolean");
+        assert_eq!(item["default_value"], true);
+        assert!(item["value"].is_null(), "unset value stays null");
+        assert_eq!(item["three_way"], true);
+        assert!(item["help"].as_str().unwrap_or("").contains("ブラウザでの EPUB 作成"));
+    }
+
     #[test]
     fn yaml_to_json_keeps_non_string_sequence_elements() {
         // シーケンス内の数値・bool・null を捨てると設定画面の選択が消える。

@@ -176,6 +176,20 @@ pub async fn epub(State(state): State<AppState>, Path(id): Path<i64>) -> Respons
     };
     super::novels::leased_response(response, reads)
 }
+
+/// Browser EPUB conversion plan. Native has no remote S3 to presign, so it
+/// always falls back; authentication/CORS remain the read-API middleware's.
+pub async fn browser_epub_plan(Path(id): Path<i64>) -> Response {
+    let _ = id;
+    let mut response = Json(crate::application::browser_epub::BrowserEpubPlanResponse::unsupported(
+        crate::application::browser_epub::FALLBACK_UNSUPPORTED_PLATFORM,
+    ))
+    .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
 #[cfg(test)]
 mod tests {
     #[test]
@@ -197,4 +211,3 @@ mod tests {
         );
     }
 }
-

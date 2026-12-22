@@ -102,7 +102,15 @@ fn export_to(ids:&[i64],sink:&mut dyn Write,report:&mut ImportProgress<'_>)->Res
             ensure_exportable(&archive_root,&db::existing_novel_dir_for_record(&archive_root,&record))?;let snapshot=block_on(crate::native::materialization::snapshot_leased(&objects,&mut lease,inventory.root_dir()))?;
             let current=block_on(async{content.read_record(&mut scope,NovelId(id)).await.map_err(|error|NarouError::Platform(error.to_string()))})?.ok_or_else(||NarouError::NotFound(format!("ID:{id}")))?;if current!=record{return Err(NarouError::Platform("novel_busy: metadata changed during archive snapshot".into()));}
             let toc_path=snapshot.path().join(TOC_FILE);if fs::metadata(&toc_path)?.len()>16*1024*1024{return Err(NarouError::Platform("TOC metadata exceeds16MiB".into()));}let story=crate::downloader::persistence::deserialize_toc_story(&fs::read(toc_path)?)?;
-            writer.begin_novel(archive_novel_from_record(&record,Vec::new(),story))?;let mut file_count=0;for(relative,path)in collect_novel_files(snapshot.path())?{writer.add_reader(&relative,&mut fs::File::open(path)?)?;file_count+=1;}
+            writer.begin_novel(archive_novel_from_record(&record,Vec::new(),story))?;let mut file_count=0;for(relative,path)in collect_novel_files(snapshot.path())?{
+                if crate::transfer::projection::is_illustration_path(&relative){
+                    let sha256=file_sha256(&path)?;
+                    writer.add_blob_reader(&relative,&mut fs::File::open(&path)?,&sha256)?;
+                }else{
+                    writer.add_reader(&relative,&mut fs::File::open(&path)?)?;
+                }
+                file_count+=1;
+            }
             info.push(ExportedNovelInfo{id,title:record.title.clone(),file_count});report(info.len(),total,&record.title)?;block_on(scope.refresh_all())?;
         }
         for(id,members)in &parents{
@@ -113,6 +121,27 @@ fn export_to(ids:&[i64],sink:&mut dyn Write,report:&mut ImportProgress<'_>)->Res
         let current=crate::native::virtual_novel::load()?;for(id,members)in &parents{if current.get(*id)!=Some(members.as_slice()){return Err(NarouError::Platform("novel_busy: parent membership changed during export".into()));}}
         writer.finish()?;Ok(info)
     })();let released=block_on(scope.release_all());match result{Ok(value)=>{released?;Ok(value)},Err(error)=>Err(error)}
+}
+
+/// Streams a snapshot file through SHA-256 in 64 KiB chunks.
+///
+/// Illustrations are deduplicated by content during export, so the digest
+/// must be known before the writer reads the same file again; loading the
+/// body to hash it would defeat the streaming writer.
+fn file_sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+
+    let mut file = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Source admission is metadata-only; callers retain their original read scope
@@ -171,8 +200,7 @@ pub fn import_archive_reader<R: Read + Send + 'static>(
     }
 
     let stores = crate::native::object_store::NativeStores::for_current_root()?;
-    let write_guards=capture_import_writers(&stores)?;
-    let assets = stores.assets;
+    let assets = stores.assets.clone();
     let mut cleanup = StageCleanup { assets: assets.clone(), keys: Vec::new() };
     let source = block_on(async {
         let cancel = cancelled.clone();
@@ -195,6 +223,18 @@ pub fn import_archive_reader<R: Read + Send + 'static>(
     let repository = NativeNovelRepository::new();
     let (existing, records_by_url) = load_library_index(&repository, &parsed.novels)?;
     let plan = plan_manifest(&parsed.manifest, &existing, policy);
+    // Writer fences are only needed for planned overwrites of novels that
+    // already exist; capturing every library record up front made
+    // create-only imports pay a gate capture per stored novel.
+    let overwrite_urls: HashSet<String> = plan.entries.iter()
+        .filter(|entry| matches!(entry.action, ImportAction::Overwrite))
+        .map(|entry| parsed.novels[entry.index].toc_url.clone())
+        .filter(|url| records_by_url.contains_key(url))
+        .collect();
+    let write_guards = capture_import_writers(&stores, &overwrite_urls)?;
+    // One site-definition snapshot for the whole import instead of a
+    // reload/clone per created novel.
+    let site_settings = site_setting::effective_site_settings_shared();
     let archive_root = db::with_database(|database| Ok(database.archive_root().to_path_buf()))?;
 
     let mut outcome = ImportOutcome::default();
@@ -262,7 +302,7 @@ pub fn import_archive_reader<R: Read + Send + 'static>(
                         destinations.insert(novel.toc_url.clone(), id);
                     })
             }
-            ImportAction::Create => create_novel(&repository,&archive_root,metadata,novel,assets.as_ref())
+            ImportAction::Create => create_novel(&repository,&archive_root,metadata,novel,assets.as_ref(),&site_settings)
                 .map(|id| {
                     outcome.created += 1;
                     destinations.insert(novel.toc_url.clone(), id);
@@ -590,15 +630,13 @@ fn create_novel(
     metadata: &ArchiveNovel,
     novel: &StagedNovel,
     assets: &dyn AssetStore,
+    site_settings: &[site_setting::SiteSetting],
 ) -> Result<i64> {
     // Authoritative duplicate check: the plan ran against a snapshot, and the
-    // index `find_by_toc_url` uses can lag behind `database.yaml`.
+    // in-memory index is reconciled from the loaded records on every refresh
+    // and update, so it cannot lag the snapshot being scanned here.
     let duplicate = db::with_database(|database| {
-        Ok(database
-            .all_records()
-            .values()
-            .find(|record| record.toc_url == novel.toc_url)
-            .map(|record| record.id))
+        Ok(database.get_by_toc_url(&novel.toc_url).map(|record| record.id))
     })?;
     if let Some(existing) = duplicate {
         return Err(NarouError::Platform(format!(
@@ -635,7 +673,7 @@ fn create_novel(
         ));
     }
 
-    let setting = find_site_setting(&novel.toc_url);
+    let setting = site_settings.iter().find(|setting| setting.matches_url(&novel.toc_url));
     let domain = metadata
         .domain
         .clone()
@@ -852,12 +890,10 @@ fn create_virtual_parent(
         ));
     }
     // Authoritative duplicate check: the plan ran against a snapshot.
+    // The in-memory index is reconciled from the loaded records on every
+    // refresh and update, so it cannot lag the snapshot being scanned here.
     let duplicate = db::with_database(|database| {
-        Ok(database
-            .all_records()
-            .values()
-            .find(|record| record.toc_url == novel.toc_url)
-            .map(|record| record.id))
+        Ok(database.get_by_toc_url(&novel.toc_url).map(|record| record.id))
     })?;
     if let Some(existing) = duplicate {
         return Err(NarouError::Platform(format!(
@@ -996,9 +1032,10 @@ fn parse_archive_toc(assets:&dyn AssetStore,files:&[(String,StagedAsset)])->Resu
 }
 
 fn find_site_setting(url: &str) -> Option<site_setting::SiteSetting> {
-    site_setting::effective_site_settings()
-        .into_iter()
+    site_setting::effective_site_settings_shared()
+        .iter()
         .find(|setting| setting.matches_url(url))
+        .cloned()
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -1054,18 +1091,22 @@ fn write_novel_files(
     files: &[(String, StagedAsset)],
     overwrite: bool,
 ) -> Result<()> {
-    for (relative, asset) in files {
-        let target = safe_join(novel_dir, relative)?;
-        if !overwrite && target.exists() {
-            return Err(NarouError::Platform(format!(
-                "{} は既に存在します",
-                target.display()
-            )));
+    // One runtime for the whole novel: block_on per file rebuilt a Tokio
+    // runtime (and thread) for every install.
+    block_on(async {
+        for (relative, asset) in files {
+            let target = safe_join(novel_dir, relative)?;
+            if !overwrite && target.exists() {
+                return Err(NarouError::Platform(format!(
+                    "{} は既に存在します",
+                    target.display()
+                )));
+            }
+            let key=ObjectKey::try_new(format!("{}/{relative}",write.prefix().as_ref().trim_end_matches('/')))?;
+            write.install_staged(&asset.key,&key).await?;
         }
-        let key=ObjectKey::try_new(format!("{}/{relative}",write.prefix().as_ref().trim_end_matches('/')))?;
-        block_on(write.install_staged(&asset.key,&key))?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn safe_join(base: &Path, relative: &str) -> Result<PathBuf> {
@@ -1097,8 +1138,13 @@ fn capture_record_writer(record:&NovelRecord)->Result<NovelWriteGuard>{
     block_on(NovelWriteGuard::capture_for(&stores.objects,Some(&stores.assets),&keys))
 }
 
-fn capture_import_writers(stores:&crate::native::object_store::NativeStores)->Result<HashMap<String,NovelWriteGuard>>{
-    let targets=db::with_database(|database|database.all_records().values().map(|record|Ok((record.toc_url.clone(),NovelObjectKeys::new(&record.sitename,&record.file_title,record.use_subdirectory)?))).collect::<Result<Vec<_>>>())?;
+/// Capture writer fences only for `only_urls` (planned overwrites that
+/// exist in the import snapshot). Keys still come from the live in-memory
+/// records; a novel in `novel_recovering:` state is skipped, and the
+/// caller reports its missing guard as a changed destination at overwrite
+/// time. Any other capture failure aborts the import, as before.
+fn capture_import_writers(stores:&crate::native::object_store::NativeStores,only_urls:&HashSet<String>)->Result<HashMap<String,NovelWriteGuard>>{
+    let targets=db::with_database(|database|database.all_records().values().filter(|record|only_urls.contains(&record.toc_url)).map(|record|Ok((record.toc_url.clone(),NovelObjectKeys::new(&record.sitename,&record.file_title,record.use_subdirectory)?))).collect::<Result<Vec<_>>>())?;
     let mut guards=HashMap::with_capacity(targets.len());
     for(url,keys)in targets{match block_on(NovelWriteGuard::capture_for(&stores.objects,Some(&stores.assets),&keys)){Ok(guard)=>{guards.entry(url).or_insert(guard);},Err(NarouError::Platform(message))if message.starts_with("novel_recovering:")=>{},Err(error)=>return Err(error)}}
     Ok(guards)

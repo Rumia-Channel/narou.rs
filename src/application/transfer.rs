@@ -98,7 +98,8 @@ pub mod decimal_u64_opt {
 // ---------------------------------------------------------------------------
 
 /// HTTP `protocol_version` for `/api/transfer/v2`. Distinct from the archive
-/// `format_version` (which stays 2 and can still read version 1 archives).
+/// `format_version` (latest archive is 3; the NDJSON wire header keeps
+/// `WIRE_FORMAT_VERSION = 2` and readers accept archive versions 1 and 2).
 pub const PROTOCOL_VERSION: u32 = crate::transfer::protocol::PROTOCOL_VERSION;
 /// Maximum HTTP binary body including framing.
 pub const MAX_BINARY_BODY_BYTES: usize =
@@ -114,6 +115,13 @@ pub const MAX_RECORD_HEADER_BYTES: usize =
 /// Fixed per-file chunk size negotiated at session creation
 /// (`8 MiB - 64 KiB`); the last chunk of a file is shorter.
 pub const CHUNK_BYTES: u64 = crate::transfer::protocol::CHUNK_BYTES;
+/// Maximum segment reads in flight during one `export_batch` fetch.
+/// Cloudflare Workers allow 6 simultaneous outgoing connections waiting
+/// for response headers per invocation, so 4 leaves headroom for the
+/// journal/lease subrequests a batch read also makes. The frozen batch
+/// plan already bounds the total payload to one batch body (~8 MiB), so
+/// the window bounds latency overlap, not total memory.
+const EXPORT_BATCH_READ_WINDOW: usize = 4;
 /// Maximum serialized wire manifest (NDJSON) size.
 pub const MAX_WIRE_MANIFEST_BYTES: u64 =
     crate::transfer::protocol::WIRE_MANIFEST_MAX_BYTES;
@@ -138,6 +146,13 @@ pub const CREATION_TICKET_TTL_SECS: i64 = 10 * 60;
 pub const ADVANCE_BYTE_BUDGET: u64 = 8 * 1024 * 1024;
 /// One `advance` invocation's record/item budget.
 pub const ADVANCE_ITEM_BUDGET: u32 = 100;
+/// Maximum snapshot/finalize files processed by one `advance` invocation.
+///
+/// Each file performs several D1/S3 round trips; capping this well below the
+/// general item budget keeps one Worker invocation bounded while still
+/// amortizing the fixed per-request authentication/composition cost over a
+/// small batch of episode files.
+const ADVANCE_FILE_BATCH: u32 = 16;
 /// Display title truncation for plan/catalog pages (characters).
 pub const DISPLAY_TITLE_CHARS: usize = 200;
 /// SHA-256 hex digest length in bytes (32 raw).
@@ -1938,6 +1953,49 @@ struct BatchPlanEntry {
     segments: Vec<(u32, u32, u32)>,
 }
 
+/// Flatten a frozen batch plan into ordered `(file_id, chunk_index)`
+/// reads. Segment overflow is reported before any read starts; the plan
+/// is internally generated, so an overflowing segment means a corrupt
+/// journal entry either way.
+fn flatten_batch_segments(segments: Vec<(u32, u32, u32)>) -> Result<Vec<(u32, u32)>, TransferError> {
+    let mut tasks = Vec::new();
+    for (file, first, records) in segments {
+        let end = first
+            .checked_add(records)
+            .ok_or_else(|| TransferError::invalid("invalid_batch_plan", "chunk index overflow"))?;
+        for chunk in first..end {
+            tasks.push((file, chunk));
+        }
+    }
+    Ok(tasks)
+}
+
+/// Frame fetched payloads into the wire batch body in plan order:
+/// `[u32be header_len][json header][payload]` per record, with the same
+/// body/record budgets the sequential loop enforced after assembly.
+fn assemble_batch_body(payloads: Vec<(u32, u32, BinaryChunk)>) -> Result<(Vec<u8>, u32), TransferError> {
+    let mut body = Vec::new();
+    let mut record_count = 0u32;
+    for (file, chunk, payload) in payloads {
+        let header = crate::transfer::protocol::BatchHeader {
+            file_id: file,
+            chunk_index: chunk,
+            payload_size: payload.bytes.len() as u64,
+            is_final: payload.last,
+            sha256: None,
+        };
+        let header = serde_json::to_vec(&header).map_err(TransferError::platform)?;
+        body.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        body.extend_from_slice(&header);
+        body.extend_from_slice(&payload.bytes);
+        record_count += 1;
+    }
+    if body.len() > MAX_BINARY_BODY_BYTES || record_count > MAX_BATCH_RECORDS as u32 {
+        return Err(TransferError::invalid("invalid_batch_plan", "frozen batch exceeds wire budget"));
+    }
+    Ok((body, record_count))
+}
+
 /// Per-novel receipt written back into `PublicationRow.receipt` (JSON).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicationReceipt {
@@ -1983,6 +2041,19 @@ impl AdvanceBudget {
     fn exhausted(&self) -> bool {
         self.records >= ADVANCE_ITEM_BUDGET || self.bytes >= ADVANCE_BYTE_BUDGET
     }
+}
+
+/// Session-row delta already persisted by the journal for one received
+/// record, so the batch loop can refresh its in-memory row without a
+/// `load_session` round trip per record. `committed_payload` is `Some` only
+/// when `commit_chunk` ran; a corrupt-file reset may additionally have
+/// subtracted `reset_confirmed_bytes` and bumped the revision once.
+struct ReceivedRecord {
+    outcome: ChunkOutcome,
+    committed_payload: Option<u64>,
+    finalize_operation: Option<OperationId>,
+    reset_applied: bool,
+    reset_confirmed_bytes: u64,
 }
 
 impl TransferService {
@@ -2555,14 +2626,43 @@ impl TransferService {
             total = total.checked_add(record.payload.len()).ok_or_else(|| TransferError::invalid("transfer_chunk_too_large", "batch overflow"))?;
             if total > MAX_BINARY_BODY_BYTES { return Err(TransferError::invalid("transfer_chunk_too_large", "batch exceeds binary budget")); }
             match self.receive_one(&row, &record, manifest).await {
-                Ok(outcome) => { result.receipts.push(outcome); row = self.load_session(scope, id, Some(secret)).await?; }
+                Ok(received) => {
+                    let finalizing = received.outcome.outcome == "finalizing";
+                    let confirmed = received.outcome.confirmed_bytes;
+                    result.receipts.push(received.outcome);
+                    // Mirror the journal's session update in memory instead of
+                    // reloading the row after every record: a corrupt-file
+                    // reset subtracts its old confirmed bytes and bumps the
+                    // revision once, a committed chunk adds its payload and
+                    // bumps it again. Duplicates commit nothing.
+                    if received.reset_applied {
+                        row.confirmed_bytes = row.confirmed_bytes.saturating_sub(received.reset_confirmed_bytes);
+                        row.revision = row.revision.saturating_add(1);
+                        if record.file_id == MANIFEST_FILE_ID && let SessionExt::Import(ext) = &mut row.ext { ext.manifest_confirmed = 0; }
+                    }
+                    if let Some(payload_size) = received.committed_payload {
+                        row.confirmed_bytes = row.confirmed_bytes.saturating_add(payload_size);
+                        row.revision = row.revision.saturating_add(1);
+                        if record.file_id == MANIFEST_FILE_ID && let SessionExt::Import(ext) = &mut row.ext { ext.manifest_confirmed = confirmed; }
+                        if finalizing { row.next_action = NextAction::FinalizeFile; row.operation_id = received.finalize_operation.clone(); }
+                    }
+                    if received.reset_applied || received.committed_payload.is_some() {
+                        let now = self.clock.now_utc();
+                        row.updated_at = now;
+                        row.expires_at = now + chrono::Duration::seconds(SESSION_IDLE_TTL_SECS);
+                    }
+                }
                 Err(error) => { result.failure = Some(FailedRecord { file_id: record.file_id, chunk_index: record.chunk_index, code: error.code().into(), message: error.message() }); break; }
             }
         }
-        result.status = self.status_of(&self.load_session(scope, id, Some(secret)).await?); Ok(result)
+        // A failed record may already have persisted a corrupt-file reset
+        // before failing, so reload once there; a clean batch's in-memory row
+        // already mirrors every journal update applied above.
+        result.status = if result.failure.is_some() { self.status_of(&self.load_session(scope, id, Some(secret)).await?) } else { self.status_of(&row) };
+        Ok(result)
     }
 
-    async fn receive_one(&self, row: &SessionRow, record: &BatchRecord, manifest: bool) -> Result<ChunkOutcome, TransferError> {
+    async fn receive_one(&self, row: &SessionRow, record: &BatchRecord, manifest: bool) -> Result<ReceivedRecord, TransferError> {
         use sha2::Digest;
         if (record.file_id == MANIFEST_FILE_ID) != manifest { return Err(TransferError::invalid("invalid_file", "record belongs to another upload endpoint")); }
         let digest = sha256_hex(&record.payload);
@@ -2573,10 +2673,13 @@ impl TransferService {
             let file = FileRow { session_id: row.session_id.clone(), file_id: MANIFEST_FILE_ID, novel_ordinal: u32::MAX, logical_path: String::new(), role: FileRole::Metadata, size: ext.manifest_size, sha256: ext.manifest_sha256.clone(), state: FileState::Pending, confirmed_bytes: 0, next_chunk_index: 0, confirmed_prefix_sha256: Some(sha256_hex(&[])), hash_checkpoint: Some(sha256_checkpoint(&sha2::Sha256::new())), stage: None, pin: None, finalize_operation: None };
             self.journal.put_file(&file).await?; file
         } else { return Err(TransferError::invalid("invalid_file", "unknown file ordinal")); };
+        let before_restart = file.clone();
         file = self.restart_corrupt_file(file).await?;
+        let reset_applied = file != before_restart;
+        let reset_confirmed_bytes = if reset_applied { before_restart.confirmed_bytes } else { 0 };
         if let Some(receipt) = self.journal.chunk(&row.session_id, record.file_id, record.chunk_index).await? {
             if receipt.stored_sha256 != digest || receipt.payload_size != record.payload.len() as u64 || receipt.is_final != record.is_final { return Err(TransferError::ChunkConflict { code: "chunk_conflict", message: "chunk identity already has different bytes or finality".into() }); }
-            return Ok(ChunkOutcome { file_id: record.file_id, chunk_index: record.chunk_index, outcome: "duplicate".into(), confirmed_bytes: receipt.offset + receipt.payload_size, confirmed_prefix_sha256: receipt.prefix_sha256 });
+            return Ok(ReceivedRecord { outcome: ChunkOutcome { file_id: record.file_id, chunk_index: record.chunk_index, outcome: "duplicate".into(), confirmed_bytes: receipt.offset + receipt.payload_size, confirmed_prefix_sha256: receipt.prefix_sha256 }, committed_payload: None, finalize_operation: None, reset_applied, reset_confirmed_bytes });
         }
         if row.direction != TransferDirection::Import || row.state != if manifest { SessionState::ReceivingManifest } else { SessionState::Transferring } { return Err(invalid_state(row, "receiving upload")); }
         if !matches!(file.state, FileState::Pending | FileState::Receiving) { return Err(TransferError::invalid("file_not_uploadable", "file is not awaiting bytes")); }
@@ -2597,7 +2700,7 @@ impl TransferService {
         file.confirmed_prefix_sha256 = Some(prefix.clone()); file.hash_checkpoint = Some(sha256_checkpoint(&hash));
         let receipt = ChunkRow { session_id: row.session_id.clone(), file_id: file.file_id, chunk_index: record.chunk_index, payload_size: record.payload.len() as u64, declared_sha256: Some(digest.clone()), stored_sha256: digest, prefix_sha256: prefix.clone(), hash_checkpoint: file.hash_checkpoint.clone(), offset, is_final: record.is_final };
         self.journal.commit_chunk(&receipt, &file, row.confirmed_bytes.checked_add(receipt.payload_size).ok_or_else(|| TransferError::invalid("size_overflow", "confirmed bytes overflow"))?).await?;
-        Ok(ChunkOutcome { file_id: file.file_id, chunk_index: record.chunk_index, outcome: if finalize { "finalizing" } else if record.is_final { "sealed" } else { "accepted" }.into(), confirmed_bytes: end, confirmed_prefix_sha256: prefix })
+        Ok(ReceivedRecord { outcome: ChunkOutcome { file_id: file.file_id, chunk_index: record.chunk_index, outcome: if finalize { "finalizing" } else if record.is_final { "sealed" } else { "accepted" }.into(), confirmed_bytes: end, confirmed_prefix_sha256: prefix }, committed_payload: Some(receipt.payload_size), finalize_operation: file.finalize_operation.clone(), reset_applied, reset_confirmed_bytes })
     }
 
     async fn restart_corrupt_file(&self, mut file: FileRow) -> Result<FileRow, TransferError> {
@@ -2615,18 +2718,32 @@ impl TransferService {
     }
 
     async fn finalize_file_step(&self, row: &mut SessionRow, budget: &mut AdvanceBudget) -> Result<(), TransferError> {
-        let current=self.journal.finalizing_files(&row.session_id,1).await?.into_iter().next();
-        let file=self.advance_input(row,"finalizing_file",current).await?;
-        budget.records+=1;
-        if let Some(mut file) = file {
+        let files=self.journal.finalizing_files(&row.session_id,ADVANCE_FILE_BATCH as usize).await?;
+        if files.is_empty() {
+            let _: Option<FileRow> = self.advance_input(row,"finalizing_file",None).await?;
+            budget.records+=1;
+            row.next_action=NextAction::Upload;
+            return Ok(());
+        }
+        // Finalize as many staged files as this advance's budget allows.
+        // Each file keeps its own durable work key (`finalizing_file:{id}`)
+        // so a crash/retry of this advance replays the same file's seal.
+        let total=files.len();
+        let mut done=0usize;
+        for current in files {
+            if budget.exhausted() { break; }
+            let work_key=format!("finalizing_file:{}",current.file_id);
+            let file=self.advance_input(row,&work_key,Some(current)).await?;
+            budget.records+=1;
+            let Some(mut file) = file else { break; };
             let handle = file.stage.as_deref().ok_or_else(|| TransferError::invalid("stage_missing", "finalizing file has no durable stage"))?;
             let sealed = self.backend.stage_seal(handle, file.size, &file.sha256).await?;
             let step = self.backend.stage_finalize(&sealed, None).await?; budget.bytes += step.processed_bytes;
-            if step.done { file.stage = Some(sealed); file.state = FileState::Verified; file.finalize_operation = None; self.journal.update_file(&file).await?; }
-            row.next_action = NextAction::FinalizeFile;
-        } else {
-            row.next_action=NextAction::Upload;
+            if !step.done { row.next_action = NextAction::FinalizeFile; return Ok(()); }
+            file.stage = Some(sealed); file.state = FileState::Verified; file.finalize_operation = None; self.journal.update_file(&file).await?;
+            done+=1;
         }
+        row.next_action = if done==total && (total<ADVANCE_FILE_BATCH as usize || self.journal.finalizing_files(&row.session_id,1).await?.is_empty()) { NextAction::Upload } else { NextAction::FinalizeFile };
         Ok(())
     }
 
@@ -3075,11 +3192,16 @@ impl TransferService {
                 let page = self.journal.selection_catalog_entries(&row.session_id, ext.selection_cursor.as_deref(), MAX_PAGE_ITEMS).await?;
                 let extras: Vec<&str> = row.extra_roles.iter().map(String::as_str).collect();
                 let mut hash = ext.selection_hash.as_deref().and_then(sha256_resume).ok_or_else(|| TransferError::invalid("selection_checkpoint_corrupt", "selection digest checkpoint is invalid"))?;
+                let mut selected_keys: Vec<(u32, String)> = Vec::new();
+                let mut unselected_keys: Vec<(u32, String)> = Vec::new();
                 for item in &page.items {
                     hash.update(format!("{}\0{}\0{}\0{}\x01", item.novel_ordinal, item.logical_path, item.size, item.role.as_str()).as_bytes());
                     let selected = item.selectable && decision_selected(crate::transfer::projection::send_decision(row.profile, item.role, &extras));
-                    self.journal.mark_catalog_selected(&row.session_id, &[(item.novel_ordinal, item.logical_path.clone())], selected).await?; budget.records += 1;
+                    if selected { selected_keys.push((item.novel_ordinal, item.logical_path.clone())); } else { unselected_keys.push((item.novel_ordinal, item.logical_path.clone())); }
+                    budget.records += 1;
                 }
+                if !selected_keys.is_empty() { self.journal.mark_catalog_selected(&row.session_id, &selected_keys, true).await?; }
+                if !unselected_keys.is_empty() { self.journal.mark_catalog_selected(&row.session_id, &unselected_keys, false).await?; }
                 let next = export_ext_mut(row)?; next.selection_cursor = page.next_cursor; next.selection_hash = Some(sha256_checkpoint(&hash));
                 if next.selection_cursor.is_none() {
                     let digest = hex::encode(hash.finalize());
@@ -3099,16 +3221,34 @@ impl TransferService {
         use sha2::Digest;
         let ext = export_ext(row).ok_or_else(|| invalid_state(row, "export"))?.clone();
         if ext.snapshot_done { let step=self.backend.snapshot_finish(&row.session_id).await?;budget.records+=1;if step.done{export_ext_mut(row)?.prepare_phase=2;}return Ok(()); }
-        let page = self.journal.selected_catalog_entries(&row.session_id, ext.snapshot_cursor.as_deref(), 1).await?;
-        let Some(item) = page.items.first() else { let step=self.backend.snapshot_finish(&row.session_id).await?;budget.records+=1;budget.bytes+=step.processed_bytes;if step.done{export_ext_mut(row)?.prepare_phase=2;}return Ok(()) };
-        let entry = self.export_novel(&row.session_id, item.novel_ordinal).await?;
+        // Process as many selected files as this advance's budget allows.
+        // Each file keeps its own durable work key (`snapshot_file:{id}`) so
+        // a crash/retry of this advance replays the same chunk of the same
+        // file; a partially copied file stops the loop and resumes next advance.
+        let mut pending_page: Option<Page<CatalogItem>> = None;
+        let mut pending_entry: Option<ExportNovelEntry> = None;
+        let mut files_in_advance = 0u32;
+        loop {
+        if budget.exhausted() || files_in_advance >= ADVANCE_FILE_BATCH { break; }
+        let ext = export_ext(row).ok_or_else(|| invalid_state(row, "export"))?.clone();
+        if ext.snapshot_done { break; }
+        let page = match pending_page.take() {
+            Some(page) => page,
+            None => self.journal.selected_catalog_entries(&row.session_id, ext.snapshot_cursor.as_deref(), 1).await?,
+        };
+        let Some(item) = page.items.first().cloned() else { let step=self.backend.snapshot_finish(&row.session_id).await?;budget.records+=1;budget.bytes+=step.processed_bytes;if step.done{export_ext_mut(row)?.prepare_phase=2;}return Ok(()) };
+        files_in_advance += 1;
+        let entry = if pending_entry.as_ref().is_some_and(|entry| entry.novel_ordinal == item.novel_ordinal) { pending_entry.clone().unwrap() } else { let entry = self.export_novel(&row.session_id, item.novel_ordinal).await?; pending_entry = Some(entry.clone()); entry };
         let gate = self.backend.snapshot_gate(&row.session_id, &entry, false).await?;
         if !gate.done { return Ok(()); }
         let source: SourceFileEntry = self.value(&row.session_id, &format!("xsource:{}:{}", entry.novel_ordinal, sha256_hex(item.logical_path.as_bytes()))).await?.ok_or_else(|| TransferError::invalid("source_missing", "selected catalog source is missing"))?;
         let source = &source;
         let id = ext.selected_files_count;
-        let mut file = self.journal.file(&row.session_id, id).await?.unwrap_or(FileRow { session_id: row.session_id.clone(), file_id: id, novel_ordinal: entry.novel_ordinal, logical_path: source.logical_path.clone(), role: item.role, size: source.size, sha256: String::new(), state: FileState::Pending, confirmed_bytes: 0, next_chunk_index: 0, confirmed_prefix_sha256: Some(sha256_hex(&[])), hash_checkpoint: None, stage: None, pin: None, finalize_operation: None });
-        file=self.advance_input(row,"snapshot_file",file).await?;
+        let existing = self.journal.file(&row.session_id, id).await?;
+        let existed = existing.is_some();
+        let mut file = existing.unwrap_or(FileRow { session_id: row.session_id.clone(), file_id: id, novel_ordinal: entry.novel_ordinal, logical_path: source.logical_path.clone(), role: item.role, size: source.size, sha256: String::new(), state: FileState::Pending, confirmed_bytes: 0, next_chunk_index: 0, confirmed_prefix_sha256: Some(sha256_hex(&[])), hash_checkpoint: None, stage: None, pin: None, finalize_operation: None });
+        let work_key = format!("snapshot_file:{id}");
+        file=self.advance_input(row,&work_key,file).await?;
         if matches!(file.state,FileState::Pending|FileState::Receiving)&&file.confirmed_bytes>0&&!file.hash_checkpoint.as_deref().and_then(sha256_resume).is_some_and(|hash|file.confirmed_prefix_sha256.as_deref().and_then(sha256_from_hex).is_some_and(|expected|hash.finalize().as_slice()==expected.as_slice())){
             if let Some(stage)=file.stage.take(){self.backend.stage_abort(&row.session_id,&stage).await?;}
             file.confirmed_bytes=0;file.next_chunk_index=0;file.hash_checkpoint=None;file.confirmed_prefix_sha256=Some(sha256_hex(&[]));file.state=FileState::Pending;self.journal.update_file(&file).await?;budget.records+=1;return Ok(());
@@ -3129,16 +3269,20 @@ impl TransferService {
             if end == file.size { file.sha256 = file.confirmed_prefix_sha256.clone().unwrap_or_default(); file.stage = Some(self.backend.stage_seal(&stage, file.size, &file.sha256).await?); file.state = FileState::Staged; } else { file.state = FileState::Receiving; }
             budget.bytes += bytes.len() as u64;
         }
-        self.journal.put_file(&file).await?; self.journal.update_file(&file).await?;
+        if existed { self.journal.update_file(&file).await?; } else { self.journal.put_file(&file).await?; self.journal.update_file(&file).await?; }
         budget.records += 1;
         if matches!(file.state, FileState::Staged | FileState::Pinned) {
             self.save_value(&row.session_id, &format!("xfile:{}:{}", file.novel_ordinal, sha256_hex(file.logical_path.as_bytes())), &file.file_id).await?;
-            let next_cursor = page.next_cursor;
+            let next_cursor = page.next_cursor.clone();
             let next_page = if let Some(cursor) = &next_cursor { Some(self.journal.selected_catalog_entries(&row.session_id, Some(cursor), 1).await?) } else { None };
             if next_page.as_ref().and_then(|p| p.items.first()).is_none_or(|next| next.novel_ordinal != entry.novel_ordinal) { self.backend.snapshot_gate(&row.session_id, &entry, true).await?; }
             row.confirmed_bytes = row.confirmed_bytes.checked_add(file.size).ok_or_else(|| TransferError::invalid("size_overflow", "snapshot bytes overflow"))?;
             let next = export_ext_mut(row)?; next.selected_files_count += 1; next.snapshot_cursor = next_cursor;
             if next.snapshot_cursor.is_none() { next.snapshot_done=true; }
+            pending_page = next_page;
+            continue;
+        }
+        break;
         }
         Ok(())
     }
@@ -3158,7 +3302,7 @@ impl TransferService {
                     let file=self.journal.file(&row.session_id,cursor.file_id).await?.ok_or_else(||TransferError::invalid("snapshot_missing","prepared file row missing"))?;
                     if file.novel_ordinal!=cursor.novel{break;}
                     if !cursor.first_file{output.push(b',');}cursor.first_file=false;
-                    let entry=crate::transfer::ArchiveFile{path:file.logical_path,size:Some(file.size),sha256:Some(file.sha256),bytes:Vec::new()};
+                    let entry=crate::transfer::ArchiveFile{path:file.logical_path,size:Some(file.size),sha256:Some(file.sha256),bytes:Vec::new(),blob:None};
                     output.extend_from_slice(&serde_json::to_vec(&entry).map_err(TransferError::platform)?);cursor.file_id+=1;budget.records+=1;
                 }
                 let next=if cursor.file_id<ext.selected_files_count{self.journal.file(&row.session_id,cursor.file_id).await?}else{None};
@@ -3268,12 +3412,20 @@ impl TransferService {
         let result=async{
             let count:u32=self.value(id,JKEY_BATCH_COUNT).await?.ok_or_else(||TransferError::invalid("snapshot_missing","batch table missing"))?;if index>=count{return Err(TransferError::invalid("invalid_range","batch out of range"));}
             let plan:BatchPlanEntry=self.value(id,&format!("{JKEY_EXPORT_BATCH}{index}")).await?.ok_or_else(||TransferError::invalid("snapshot_missing","batch boundary missing"))?;
-            let mut body=Vec::new();let mut record_count=0;
-            for(file,first,records)in plan.segments{let end=first.checked_add(records).ok_or_else(||TransferError::invalid("invalid_batch_plan","chunk index overflow"))?;for chunk in first..end{
-                let payload=self.read_export_file(id,file,chunk).await?;let header=crate::transfer::protocol::BatchHeader{file_id:file,chunk_index:chunk,payload_size:payload.bytes.len() as u64,is_final:payload.last,sha256:None};
-                let header=serde_json::to_vec(&header).map_err(TransferError::platform)?;body.extend_from_slice(&(header.len() as u32).to_be_bytes());body.extend_from_slice(&header);body.extend_from_slice(&payload.bytes);record_count+=1;
-            }}
-            if body.len()>MAX_BINARY_BODY_BYTES||record_count>MAX_BATCH_RECORDS as u32{return Err(TransferError::invalid("invalid_batch_plan","frozen batch exceeds wire budget"));}
+            let tasks=flatten_batch_segments(plan.segments)?;
+            // Fetch segments with bounded concurrency, consumed in plan
+            // order: `buffered` yields results in input order, so the
+            // assembled body and the first reported error match the
+            // former sequential loop exactly. Each read is side-effect
+            // free (journal file lookup plus one range GET for the
+            // segment; the Worker's same-owner execution-lease renewal
+            // inside `stage_read_range` is idempotent under concurrency).
+            use futures::{StreamExt as _, TryStreamExt as _};
+            let payloads:Vec<(u32,u32,BinaryChunk)>=futures::stream::iter(tasks)
+                .map(|(file,chunk)|async move{let payload=self.read_export_file(id,file,chunk).await?;Ok::<_,TransferError>((file,chunk,payload))})
+                .buffered(EXPORT_BATCH_READ_WINDOW)
+                .try_collect().await?;
+            let(body,record_count)=assemble_batch_body(payloads)?;
             Ok(BatchRead{index,body_bytes:body.len() as u64,body,record_count,last:index+1==count})
         }.await;
         self.finish_export_read(row,claim,result.is_ok()).await?;result
@@ -3584,5 +3736,136 @@ impl TransferService {
     async fn metadata_input(&self,id:&SessionId,key:&str,request:crate::transfer::NovelJsonRequest)->Result<(Vec<u8>,bool),TransferError>{
         let parts:u32=self.value(id,&format!("{key}:field:{}",request.field)).await?.ok_or_else(||TransferError::invalid("metadata_missing","metadata descriptor missing"))?;
         if request.part>=parts{return Err(TransferError::invalid("metadata_corrupt","metadata fragment cursor exceeds field"));}let bytes=self.journal.journal_entry(id,SESSION_JOURNAL_PUB,&format!("{key}:raw:{}:{}",request.field,request.part)).await?.ok_or_else(||TransferError::invalid("metadata_missing","metadata fragment missing"))?;Ok((bytes,request.part+1==parts))
+    }
+}
+
+#[cfg(test)]
+mod export_batch_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// One cooperative yield: Pending (with wake) on first poll, Ready next.
+    fn yield_once() -> impl std::future::Future<Output = ()> {
+        let yielded = std::cell::Cell::new(false);
+        std::future::poll_fn(move |cx| {
+            if yielded.get() {
+                std::task::Poll::Ready(())
+            } else {
+                yielded.set(true);
+                cx.waker().wake_by_ref();
+                std::task::Poll::Pending
+            }
+        })
+    }
+
+    fn chunk(bytes: &[u8], last: bool) -> BinaryChunk {
+        BinaryChunk { bytes: bytes.to_vec(), total_bytes: bytes.len() as u64, last, sha256: String::new() }
+    }
+
+    #[test]
+    fn flatten_preserves_plan_order() {
+        let tasks = flatten_batch_segments(vec![(2, 3, 2), (5, 0, 1), (7, 4, 0)]).unwrap();
+        assert_eq!(tasks, vec![(2, 3), (2, 4), (5, 0)]);
+    }
+
+    #[test]
+    fn flatten_rejects_chunk_index_overflow() {
+        let err = flatten_batch_segments(vec![(0, u32::MAX, 1)]).unwrap_err();
+        assert_eq!(err.code(), "invalid_batch_plan");
+    }
+
+    #[test]
+    fn assemble_frames_in_input_order() {
+        let payloads = vec![(2, 3, chunk(b"ab", false)), (2, 4, chunk(b"cde", true))];
+        let (body, records) = assemble_batch_body(payloads).unwrap();
+        assert_eq!(records, 2);
+        let mut expected = Vec::new();
+        for (file, idx, data, fin) in [(2u32, 3u32, &b"ab"[..], false), (2, 4, &b"cde"[..], true)] {
+            let header = crate::transfer::protocol::BatchHeader {
+                file_id: file,
+                chunk_index: idx,
+                payload_size: data.len() as u64,
+                is_final: fin,
+                sha256: None,
+            };
+            let header = serde_json::to_vec(&header).unwrap();
+            expected.extend_from_slice(&(header.len() as u32).to_be_bytes());
+            expected.extend_from_slice(&header);
+            expected.extend_from_slice(data);
+        }
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn assemble_rejects_over_budget_body() {
+        let big = BinaryChunk { bytes: vec![0u8; MAX_BINARY_BODY_BYTES + 1], total_bytes: 0, last: true, sha256: String::new() };
+        let err = assemble_batch_body(vec![(0, 0, big)]).unwrap_err();
+        assert_eq!(err.code(), "invalid_batch_plan");
+    }
+
+    /// Mirrors the fetch pipeline in `export_batch` (`stream::iter` +
+    /// `buffered(EXPORT_BATCH_READ_WINDOW)` + `try_collect`) with a fake
+    /// read whose latency decreases with the segment index, so segments
+    /// complete out of order. Asserts the window bound and that results
+    /// still come back in input order.
+    #[test]
+    fn buffered_fetch_bounds_concurrency_and_preserves_order() {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let fetched: Vec<(u32, u32, BinaryChunk)> = futures::executor::block_on(async {
+            let counting = in_flight.clone();
+            let counting_max = max_in_flight.clone();
+            futures::stream::iter((0..12u32).map(|i| (0u32, i)))
+                .map(|(file, chunk_index)| {
+                    let counting = counting.clone();
+                    let counting_max = counting_max.clone();
+                    async move {
+                        let now = counting.fetch_add(1, Ordering::SeqCst) + 1;
+                        counting_max.fetch_max(now, Ordering::SeqCst);
+                        for _ in 0..(12 - chunk_index) {
+                            yield_once().await;
+                        }
+                        counting.fetch_sub(1, Ordering::SeqCst);
+                        Ok::<_, TransferError>((file, chunk_index, chunk(b"x", false)))
+                    }
+                })
+                .buffered(EXPORT_BATCH_READ_WINDOW)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap()
+        });
+        let order: Vec<u32> = fetched.iter().map(|(_, chunk_index, _)| *chunk_index).collect();
+        assert_eq!(order, (0..12).collect::<Vec<_>>());
+        let peak = max_in_flight.load(Ordering::SeqCst);
+        assert!(peak <= EXPORT_BATCH_READ_WINDOW, "peak in-flight {peak} exceeds window");
+        assert!(peak >= 2, "peak in-flight {peak} shows no overlap");
+    }
+
+    /// With several segments failing, the error from the earliest segment
+    /// in input order must surface (the sequential loop's behavior), even
+    /// when later segments fail sooner.
+    #[test]
+    fn buffered_fetch_surfaces_first_error_in_input_order() {
+        use futures::{StreamExt as _, TryStreamExt as _};
+        let result: Result<Vec<(u32, u32, BinaryChunk)>, TransferError> = futures::executor::block_on(async {
+            futures::stream::iter((0..6u32).map(|i| (0u32, i)))
+                .map(|(file, chunk_index)| async move {
+                    for _ in 0..(6 - chunk_index) {
+                        yield_once().await;
+                    }
+                    if chunk_index >= 2 {
+                        return Err(TransferError::invalid("test_segment", format!("segment {chunk_index} failed")));
+                    }
+                    Ok((file, chunk_index, chunk(b"x", false)))
+                })
+                .buffered(EXPORT_BATCH_READ_WINDOW)
+                .try_collect::<Vec<_>>()
+                .await
+        });
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), "test_segment");
+        assert!(err.message().contains("segment 2"), "unexpected error: {}", err.message());
     }
 }

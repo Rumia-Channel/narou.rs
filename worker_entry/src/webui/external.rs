@@ -152,7 +152,13 @@ pub async fn handle(req: Request, env: Env) -> worker::Result<Response> {
         {
             return Response::error("Method Not Allowed", 405);
         }
-        ["mcp"] | ["novels", _, "toc" | "epub" | "sections"] | ["novels", _, "sections", _] => {}
+        ["novels", _, "browser-epub", "plan"]
+            if !matches!(req.method(), Method::Get | Method::Head) =>
+        {
+            return Response::error("Method Not Allowed", 405);
+        }
+        ["mcp"] | ["novels", _, "toc" | "epub" | "sections"] | ["novels", _, "sections", _]
+        | ["novels", _, "browser-epub", "plan"] => {}
         _ => return Response::error("Not Found", 404),
     }
 
@@ -167,6 +173,7 @@ pub async fn handle(req: Request, env: Env) -> worker::Result<Response> {
         ["mcp"] => api_mcp(req, &env, &services.app).await,
         ["novels", id, "toc"] => api_novel_toc(&req, &env, &services.app, id).await,
         ["novels", id, "epub"] => api_novel_epub(&req, &env, &services, id).await,
+        ["novels", id, "browser-epub", "plan"] => api_novel_browser_epub_plan(&req, &env, &services, id).await,
         ["novels", id, "sections"] => api_novel_sections(&req, &env, &services.app, id).await,
         ["novels", id, "sections", key] => {
             api_novel_section(&req, &env, &services.app, id, key).await
@@ -436,6 +443,7 @@ async fn api_index(req: &Request) -> worker::Result<Response> {
         json!({ "path": format!("{prefix}/novels/{{id}}/sections"), "description": "作品 1 件の全話の本文" }),
         json!({ "path": format!("{prefix}/novels/{{id}}/sections/{{key}}"), "description": "作品 1 件の 1 話の本文" }),
         json!({ "path": format!("{prefix}/novels/{{id}}/epub"), "description": "作品 1 件の EPUB" }),
+        json!({ "path": format!("{prefix}/novels/{{id}}/browser-epub/plan"), "description": "ブラウザ EPUB 変換プラン" }),
         json!({ "path": format!("{prefix}/tags"), "description": "タグの一覧" }),
         json!({ "path": format!("{prefix}/mcp"), "description": "MCP (JSON-RPC 2.0) の窓口" }),
     ];
@@ -644,6 +652,24 @@ async fn api_novel_epub(
         Err(error) => return json_error(400, "bad_request", Some(&error.to_string())),
     };
     crate::build_epub_with_services(req, env, services, id, false).await
+}
+
+/// ブラウザ EPUB 変換プラン。認証は呼び出し側 (`authorize`) 済みで、
+/// 組み立て済みの `services` をそのまま使う ([`api_novel_epub`] と同じ)。
+async fn api_novel_browser_epub_plan(
+    req: &Request,
+    env: &Env,
+    services: &crate::composition::ReadServices,
+    id: &str,
+) -> worker::Result<Response> {
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return Response::error("Method Not Allowed", 405);
+    }
+    let id = match parse_id(id) {
+        Ok(id) => id,
+        Err(error) => return json_error(400, "bad_request", Some(&error.to_string())),
+    };
+    crate::browser_epub_plan_response(req, env, services, id).await
 }
 
 /// タグ一覧。

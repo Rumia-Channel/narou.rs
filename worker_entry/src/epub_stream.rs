@@ -1,11 +1,17 @@
 //! EPUB HTTP boundary: one heavy permit, immutable stages, bounded ZIP writes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
+use chrono::{Duration, SecondsFormat, Utc};
 use futures::StreamExt;
 use sha2::{Digest, Sha256};
+use narou_rs::application::browser_epub::{
+    BROWSER_EPUB_MAX_ILLUSTRATIONS, BROWSER_EPUB_SCHEMA_VERSION, BROWSER_EPUB_URL_TTL_SECONDS,
+    BrowserEpubInput, BrowserEpubNovel, BrowserEpubOptions, BrowserEpubPlan,
+    BrowserEpubPlanResponse, BrowserImageCompressOptions,
+};
 use narou_rs::application::convert::ConvertedText;
 use narou_rs::application::novel_access::{NovelAccess, NovelReadLease, NovelReadScope};
 use narou_rs::epub_lite::{self, ChunkSink, EpubStreamWriter, StreamingBuild, StreamingPreparation};
@@ -17,7 +23,7 @@ use crate::{epub_download_filename, epub_image_key, load_global_settings_map, lo
 use crate::disconnect::{DisconnectSignal, disconnect_signal};
 
 const CHUNK: usize = 64 * 1024;
-const MAX_IMAGES: usize = 512;
+pub(crate) const MAX_IMAGES: usize = 512;
 
 /// One upstream chunk. A disconnected client ends the response instead of
 /// waiting for a body nobody will read: dropping the pending read aborts the
@@ -304,8 +310,312 @@ pub(crate) async fn build_epub_with_services(
     crate::webui::leased_response(result, scope).await
 }
 
+/// Browser EPUB conversion plan response.
+///
+/// The cached converted-text lane mirrors the cached branch of
+/// [`build_epub_with_services`] exactly: a non-virtual novel, without a
+/// saved EPUB order, whose converted text is kept (`convert.keep-txt`) and
+/// presignable from S3. Every other case (virtual novels, custom/reset
+/// EPUB order, `keep-txt` off, missing/non-S3 converted text) is planned
+/// from the raw TOC/sections by the `browser_epub_source` module instead
+/// of falling back. Anything unresolvable returns a structured
+/// `supported:false` plan response (HTTP 200) so the client can fall back
+/// to the server-side EPUB path; a missing novel keeps the existing
+/// application 404. Like the cached lane, the converted text is scanned
+/// and its `挿絵/` references probed, so illustrations that exist only in
+/// the S3 dedup pool are included in the plan. Presigned URLs are never
+/// logged.
+pub(crate) async fn browser_epub_plan_response(
+    req: &Request,
+    env: &Env,
+    services: &crate::composition::ReadServices,
+    id: i64,
+) -> Result<Response> {
+    if !matches!(req.method(), Method::Get | Method::Head) {
+        return Response::error("Method Not Allowed", 405);
+    }
+    let mut scope = NovelReadScope::new(&services.objects, "browser-epub-plan");
+    let result = async {
+        let record = match services.app.content.read_record(&mut scope, narou_rs::platform::NovelId(id)).await {
+            Ok(Some(record)) => record,
+            Ok(None) => return Response::error("Not Found", 404),
+            Err(error) => return crate::webui::application_error_response(&error),
+        };
+        let is_virtual = record.ncode.as_deref().is_some_and(narou_rs::virtual_novel::is_virtual_ncode);
+        let keys = narou_rs::platform::NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory).map_err(stream_error)?;
+        let prefix = narou_rs::platform::ObjectPrefix::from(keys.prefix().clone());
+        let lease = scope.lease_for(&prefix).await.map_err(stream_error)?;
+        let mut access = NovelAccess::read_only(lease);
+        let (local_map, global_map, order) = futures::join!(
+            crate::load_local_settings_map_fresh(env),
+            crate::load_global_settings_map_fresh(env),
+            narou_rs::application::epub_order::load(access.read().map_err(stream_error)?, &keys),
+        );
+        let order = order.map_err(stream_error)?;
+        // Web UI のグローバル設定 (既定 true)。OFF なら plan を発行せず、
+        // クライアントは従来の Worker EPUB 生成へフォールバックする。
+        if !narou_rs::setting_core::browser_epub_enabled(&global_map, true) {
+            return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("browser_epub_disabled"));
+        }
+        let origin = req.url().ok().map(|url| url.origin().ascii_serialization()).unwrap_or_default();
+        let Some(engine) = crate::epub_engine::engine_for_origin(&origin) else {
+            return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("engine_unavailable"));
+        };
+        let expires_at = (Utc::now() + Duration::seconds(BROWSER_EPUB_URL_TTL_SECONDS as i64))
+            .to_rfc3339_opts(SecondsFormat::AutoSi, true);
+        let d1 = crate::d1_object_store::D1ObjectStore::new(services.db.clone());
+        let text_key = keys.converted_text();
+        // Cached lane only when it mirrors the server exactly AND the
+        // converted text resolves to a presignable S3 input with a digest
+        // to scan. Anything else renders from raw sources.
+        let cached_text = if cached_lane_eligible(is_virtual, order.is_some(), crate::convert::keep_converted_text_with(&local_map)) {
+            match resolve_text_input(services, &d1, &text_key, &expires_at).await? {
+                Ok(input) if input.sha256.is_some() => Some(input),
+                _ => None,
+            }
+        } else { None };
+        match cached_text {
+        Some(text_input) => {
+        let settings = load_novel_settings(access.read().map_err(stream_error)?, &record, &keys, &local_map).await.map_err(stream_error)?;
+        let filename = epub_download_filename(&record, &settings, &local_map);
+        let illust_prefix = narou_rs::platform::ObjectPrefix::new(format!("{}/挿絵", keys.prefix().as_ref())).map_err(stream_error)?;
+        let (index, stored) = futures::join!(
+            async {
+                let lease = access.read().map_err(stream_error)?;
+                load_illustration_index(lease, &keys).await.map(|value| value.map(Arc::new)).map_err(stream_error)
+            },
+            collect_stored_illustrations(services, &keys, &illust_prefix, false, settings.enable_illust),
+        );
+        let index = index?;
+        let (mut names, cover) = match stored? {
+            StoredIllustrations::OverBudget => {
+                return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("illustration_limit"));
+            }
+            StoredIllustrations::Collected { names, cover } => (names, cover),
+        };
+        // Replicate the cached lane's reference probe: illustrations that
+        // exist only in the S3 dedup pool (or otherwise missed by the stored
+        // listing) are discoverable only by scanning the converted text and
+        // stat-ing its `挿絵/` references. This is a read-only scan of the
+        // real converted-text key — no staging or writes — and the snapshot
+        // handle is simply dropped afterwards (never `cleanup()`ed: it
+        // names the actual input object, not a stage).
+        let text_sha256 = match &text_input.sha256 {
+            Some(sha256) => sha256.clone(),
+            // The snapshot replay verifies size + SHA-256; a text reference
+            // without a recorded digest cannot be scanned safely.
+            None => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("text_not_s3")),
+        };
+        let source = ConvertedText::from_snapshot(services.assets.clone(), text_key.clone(), text_input.size, text_sha256);
+        let epub_options = epub_lite::EpubBuildOptions::from_settings(epub_lite::EpubSettingsInput {
+            title: &record.title, author: &record.author, settings: &settings,
+            has_cover_image: cover.is_some(), extra_assets: Vec::new(), assets_dir: None, kindle: false,
+            rotate_image: local_map.get("convert.rotate-image").and_then(setting_text)
+                .and_then(|value| narou_rs::converter::settings::ImageRotation::from_setting(&value)),
+            image_compress: narou_rs::converter::image_compress::image_compress_options_from(|name| {
+                local_map.get(name).and_then(setting_text)
+            }),
+        });
+        let preparation = StreamingPreparation::scan(&source, &epub_options, Vec::new(), index.clone(), cover).await.map_err(stream_error)?;
+        let sources = BTreeMap::new();
+        let mut probed = HashSet::new();
+        // Probe only metadata in parallel, exactly like the cached lane.
+        for group in preparation.references().chunks(4) {
+            let mut pending: Vec<String> = Vec::with_capacity(group.len());
+            for reference in group {
+                if !probe_should_stat(reference, &names, &pending, &probed) { continue; }
+                // Remember negative probes up to the original cache limit.
+                if probed.len() < MAX_IMAGES { probed.insert(reference.clone()); }
+                pending.push(reference.clone());
+            }
+            let keys = &keys;
+            let sources = &sources;
+            let probes = pending.iter().map(|reference| async move {
+                let key = epub_image_key(keys, sources, reference).map_err(stream_error)?;
+                services.assets.stat(&key).await.map_err(stream_error)
+            });
+            let results = futures::future::join_all(probes).await;
+            for (reference, result) in pending.into_iter().zip(results) {
+                if result?.is_none() { continue; }
+                if names.len() == MAX_IMAGES {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("illustration_limit"));
+                }
+                names.push(reference);
+            }
+        }
+        drop(preparation); drop(epub_options); drop(source);
+        let mut inputs = vec![text_input];
+        let mut seen: HashSet<String> = HashSet::from([text_key.as_ref().to_string()]);
+        for name in &names {
+            if inputs.len() - 1 >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
+                return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("illustration_limit"));
+            }
+            let logical = epub_image_key(&keys, &sources, name).map_err(stream_error)?.into_owned();
+            if !seen.insert(logical.as_ref().to_string()) { continue; }
+            match resolve_illustration_input(services, &d1, &logical, &expires_at).await? {
+                Ok(input) => inputs.push(input),
+                Err(reason) => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(reason)),
+            }
+        }
+        let options = browser_epub_options(&record, &settings, cover, &local_map, &global_map);
+        browser_epub_plan_json(BrowserEpubPlanResponse::supported(BrowserEpubPlan {
+            schema_version: BROWSER_EPUB_SCHEMA_VERSION,
+            engine,
+            novel: BrowserEpubNovel {
+                id: record.id,
+                revision: record.last_update.to_rfc3339_opts(SecondsFormat::AutoSi, true),
+                title: record.title.clone(),
+                author: record.author.clone(),
+                filename,
+            },
+            options,
+            illustration_index: index.and_then(|value| serde_json::to_value(&*value).ok()),
+            stored_illustrations: names,
+            cover_image: cover.map(str::to_owned),
+            object_prefix: keys.prefix().as_ref().to_owned(),
+            inputs,
+            max_images: BROWSER_EPUB_MAX_ILLUSTRATIONS,
+            url_ttl_seconds: BROWSER_EPUB_URL_TTL_SECONDS,
+            source: None,
+            illustration_sources: BTreeMap::new(),
+        }))
+        }
+        None => crate::browser_epub_source::browser_epub_source_plan(env, services, &mut access, &mut scope, &record, &keys, is_virtual, order.as_ref(), &local_map, &global_map, engine, &expires_at).await,
+        }
+    }.await;
+    crate::webui::leased_response(result, scope).await
+}
+
+pub(crate) fn browser_epub_plan_json(response: BrowserEpubPlanResponse) -> Result<Response> {
+    let mut response = Response::from_json(&response)?;
+    response.headers_mut().set("Cache-Control", "no-store")?;
+    Ok(response)
+}
+
+/// Cached-lane eligibility, mirroring `build_epub_with_services` exactly:
+/// non-virtual, no saved EPUB order (`load` is `None`), converted text kept.
+/// Anything else (or a missing/non-S3 converted text) uses the source
+/// render lane instead of a fallback.
+fn cached_lane_eligible(is_virtual: bool, order_present: bool, keep_converted_text: bool) -> bool {
+    !is_virtual && !order_present && keep_converted_text
+}
+
+/// Whether one scanned text reference still needs a metadata probe: only
+/// `挿絵/` references not already collected, not already pending in this
+/// group, and not remembered from an earlier negative probe. Mirrors the
+/// cached lane's probe selection in `build_epub_with_services`.
+fn probe_should_stat(reference: &str, names: &[String], pending: &[String], probed: &HashSet<String>) -> bool {
+    reference.starts_with("挿絵/")
+        && !names.iter().any(|name| name == reference)
+        && !pending.iter().any(|name| name == reference)
+        && !probed.contains(reference)
+}
+
+/// A transfer-reference row wins over every ordinary tier. Only an `s3`
+/// backend can be presigned; `d1`/`deleted` (and anything else) cannot.
+fn transfer_backend_fallback(is_text: bool, backend: &str) -> Option<&'static str> {
+    if backend == "s3" { return None; }
+    Some(if is_text { "text_not_s3" } else { "illustrations_not_s3" })
+}
+
+pub(crate) fn browser_input(
+    key: &ObjectKey, role: &str, url: String, size: u64, stored_size: u64,
+    encoding: &str, crc32: u32, sha256: Option<String>, expires_at: &str,
+) -> BrowserEpubInput {
+    BrowserEpubInput {
+        key: key.as_ref().to_string(), role: role.to_string(), url, size, stored_size,
+        encoding: encoding.to_string(), crc32, sha256, expires_at: expires_at.to_string(),
+    }
+}
+
+pub(crate) fn non_empty(value: String) -> Option<String> { (!value.is_empty()).then_some(value) }
+
+/// Resolve the converted-text input: transfer reference first, then the
+/// `content_objects` row. No legacy D1 fallback is presignable.
+async fn resolve_text_input(
+    services: &crate::composition::ReadServices,
+    d1: &crate::d1_object_store::D1ObjectStore,
+    key: &ObjectKey,
+    expires_at: &str,
+) -> Result<std::result::Result<BrowserEpubInput, &'static str>> {
+    if let Some(row) = d1.transfer_reference(key).await.map_err(stream_error)? {
+        if let Some(reason) = transfer_backend_fallback(true, &row.backend) { return Ok(Err(reason)); }
+        let Some(s3) = &services.s3_presign else { return Ok(Err("s3_unavailable")); };
+        let url = s3.presign_storage_key(&row.blob_key, BROWSER_EPUB_URL_TTL_SECONDS);
+        return Ok(Ok(browser_input(key, "text", url, row.size, row.size, "none", 0, non_empty(row.sha256), expires_at)));
+    }
+    let Some(s3) = &services.s3_presign else { return Ok(Err("s3_unavailable")); };
+    let content = crate::content_store::ContentStore::new(services.db.clone(), s3.clone(), s3.clone());
+    let Some(reference) = content.content_object_reference(key).await.map_err(stream_error)? else {
+        return Ok(Err("not_cached"));
+    };
+    let encoding = match narou_rs::platform::ObjectEncoding::parse(&reference.encoding) {
+        Ok(encoding) => encoding.as_str().to_string(),
+        Err(_) => return Ok(Err("text_not_s3")),
+    };
+    let url = s3.presign_storage_key(&reference.blob_key, BROWSER_EPUB_URL_TTL_SECONDS);
+    Ok(Ok(browser_input(key, "text", url, reference.size, reference.stored_size, &encoding, reference.crc32, non_empty(reference.sha256), expires_at)))
+}
+
+/// Resolve one illustration input (cover root keys included): transfer
+/// reference first, then the S3 illustration store keyed by the logical key.
+pub(crate) async fn resolve_illustration_input(
+    services: &crate::composition::ReadServices,
+    d1: &crate::d1_object_store::D1ObjectStore,
+    key: &ObjectKey,
+    expires_at: &str,
+) -> Result<std::result::Result<BrowserEpubInput, &'static str>> {
+    if let Some(row) = d1.transfer_reference(key).await.map_err(stream_error)? {
+        if let Some(reason) = transfer_backend_fallback(false, &row.backend) { return Ok(Err(reason)); }
+        let Some(s3) = &services.s3_presign else { return Ok(Err("s3_unavailable")); };
+        let url = s3.presign_storage_key(&row.blob_key, BROWSER_EPUB_URL_TTL_SECONDS);
+        return Ok(Ok(browser_input(key, "illustration", url, row.size, row.size, "none", 0, non_empty(row.sha256), expires_at)));
+    }
+    let Some(store) = &services.s3_illustrations else { return Ok(Err("illustrations_not_s3")); };
+    let Some(metadata) = services.assets.stat(key).await.map_err(stream_error)? else {
+        return Ok(Err("illustrations_not_s3"));
+    };
+    let url = store.presign_get_url_prefer_existing(key, BROWSER_EPUB_URL_TTL_SECONDS).await.map_err(stream_error)?;
+    Ok(Ok(browser_input(key, "illustration", url, metadata.size, metadata.size, "none", 0, None, expires_at)))
+}
+
+/// Resolve the wire conversion options from the same settings values the
+/// server-side EPUB build uses (see `build_epub_with_services`).
+pub(crate) fn browser_epub_options(
+    record: &narou_rs::db::NovelRecord,
+    settings: &narou_rs::converter::settings::NovelSettings,
+    cover: Option<&str>,
+    local_map: &std::collections::HashMap<String, serde_yaml::Value>,
+    global_map: &std::collections::HashMap<String, serde_yaml::Value>,
+) -> BrowserEpubOptions {
+    let rotate_image = local_map.get("convert.rotate-image").and_then(setting_text)
+        .and_then(|value| narou_rs::converter::settings::ImageRotation::from_setting(&value))
+        .map(|rotation| match rotation {
+            narou_rs::converter::settings::ImageRotation::Off => "off",
+            narou_rs::converter::settings::ImageRotation::Cw90 => "cw90",
+            narou_rs::converter::settings::ImageRotation::Ccw90 => "ccw90",
+        }.to_string());
+    let image_compress = narou_rs::converter::image_compress::image_compress_options_from(|name| {
+        local_map.get(name).and_then(setting_text)
+    }).map(|options| BrowserImageCompressOptions {
+        compress: options.compress, jpeg_quality: options.jpeg_quality,
+        max_width: options.max_width, max_height: options.max_height,
+    });
+    BrowserEpubOptions {
+        title: record.title.clone(),
+        author: record.author.clone(),
+        vertical: !settings.enable_yokogaki,
+        cover_from_first_image: settings.enable_illust && cover.is_some(),
+        font_always: narou_rs::epub_lite::epub_font_always(
+            global_map.get("convert.epub-font").and_then(setting_text).as_deref()),
+        line_height: narou_rs::converter::settings::line_height_from_value(global_map.get("line-height")),
+        rotate_image,
+        image_compress,
+    }
+}
+
 /// 保存済みの挿絵 (cover と `挿絵/` の一覧) を集めた結果。
-enum StoredIllustrations {
+pub(crate) enum StoredIllustrations {
     /// 収集できた (cover は `None` のこともある)。
     Collected { names: Vec<String>, cover: Option<&'static str> },
     /// Worker の枚数上限を超えた (GET は 413 で返す)。
@@ -316,7 +626,7 @@ enum StoredIllustrations {
 ///
 /// `GET` の本文生成と `HEAD` のメタデータ判定で同じ判定を使うので、
 /// 枚数上限 (413) の判定はどちらの経路でも同じになる。
-async fn collect_stored_illustrations(
+pub(crate) async fn collect_stored_illustrations(
     services: &crate::composition::ReadServices,
     keys: &narou_rs::platform::NovelObjectKeys,
     illust_prefix: &narou_rs::platform::ObjectPrefix,
@@ -547,5 +857,78 @@ impl EpubStreamState {
             self.fragments_finished = true;
         }
         String::from_utf8(bytes).map_err(stream_error)
+    }
+}
+
+#[cfg(test)]
+mod browser_epub_plan_tests {
+    use super::*;
+
+    #[test]
+    fn cached_lane_eligible_mirrors_server_cached_branch() {
+        assert!(cached_lane_eligible(false, false, true));
+        assert!(!cached_lane_eligible(true, false, true));
+        assert!(!cached_lane_eligible(false, true, true));
+        assert!(!cached_lane_eligible(false, false, false));
+        assert!(!cached_lane_eligible(true, true, false));
+    }
+
+    #[test]
+    fn transfer_backend_fallback_only_signs_s3() {
+        assert_eq!(transfer_backend_fallback(true, "s3"), None);
+        assert_eq!(transfer_backend_fallback(false, "s3"), None);
+        assert_eq!(transfer_backend_fallback(true, "d1"), Some("text_not_s3"));
+        assert_eq!(transfer_backend_fallback(true, "deleted"), Some("text_not_s3"));
+        assert_eq!(transfer_backend_fallback(false, "d1"), Some("illustrations_not_s3"));
+        assert_eq!(transfer_backend_fallback(false, "deleted"), Some("illustrations_not_s3"));
+    }
+
+    #[test]
+    fn probe_should_stat_matches_the_cached_lane_selection() {
+        let names = vec!["挿絵/既存.jpg".to_string()];
+        let pending = vec!["挿絵/保留.jpg".to_string()];
+        let probed: HashSet<String> = HashSet::from(["挿絵/不在.jpg".to_string()]);
+        // A fresh pool-only reference is probed (the bug this fixes).
+        assert!(probe_should_stat("挿絵/プールだけ.jpg", &names, &pending, &probed));
+        assert!(!probe_should_stat("cover.jpg", &names, &pending, &probed));
+        assert!(!probe_should_stat("挿絵/既存.jpg", &names, &pending, &probed));
+        assert!(!probe_should_stat("挿絵/保留.jpg", &names, &pending, &probed));
+        assert!(!probe_should_stat("挿絵/不在.jpg", &names, &pending, &probed));
+    }
+
+    #[test]
+    fn browser_epub_options_resolve_like_the_server_build() {
+        let record = narou_rs::db::NovelRecord {
+            id: 1, author: "作者".into(), title: "題".into(), file_title: "題".into(),
+            toc_url: "https://example.com/1".into(), sitename: "site".into(), novel_type: 0,
+            end: false, last_update: chrono::Utc::now(), new_arrivals_date: None,
+            use_subdirectory: false, general_firstup: None, novelupdated_at: None,
+            general_lastup: None, last_mail_date: None, tags: Vec::new(), ncode: None,
+            domain: None, general_all_no: None, length: None, suspend: false, is_narou: false,
+            last_check_date: None, convert_failure: false, requires_login: false,
+            login_session: None, extra_fields: Default::default(),
+        };
+        let mut settings = narou_rs::converter::settings::NovelSettings::default();
+        settings.enable_illust = true;
+        let local_map = std::collections::HashMap::from([
+            ("convert.rotate-image".to_string(), serde_yaml::Value::String("2".into())),
+            ("convert.image-compress".to_string(), serde_yaml::Value::String("yes".into())),
+            ("convert.image-jpeg-quality".to_string(), serde_yaml::Value::String("80".into())),
+        ]);
+        let global_map = std::collections::HashMap::from([
+            ("convert.epub-font".to_string(), serde_yaml::Value::String("always".into())),
+            ("line-height".to_string(), serde_yaml::Value::String("2.0".into())),
+        ]);
+        let options = browser_epub_options(&record, &settings, Some("cover.jpg"), &local_map, &global_map);
+        assert_eq!(options.title, "題");
+        assert_eq!(options.author, "作者");
+        assert!(options.vertical);
+        assert!(options.cover_from_first_image);
+        assert!(options.font_always);
+        assert_eq!(options.line_height, 2.0);
+        assert_eq!(options.rotate_image.as_deref(), Some("ccw90"));
+        let compress = options.image_compress.expect("image compress options");
+        assert_eq!(compress.compress, Some(true));
+        assert_eq!(compress.jpeg_quality, Some(80));
     }
 }

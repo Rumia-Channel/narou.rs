@@ -38,15 +38,16 @@ impl NativeNovelRepository{
         store.with_gate_lock(&existing.prefix,||{
             let(state,origin)=store.namespace_state_locked(&existing.prefix)?;let next=existing.epoch.checked_add(1).ok_or_else(||NarouError::Platform("creation epoch exhausted".into()))?;
             enum Outcome{Published,Pending,Released}
-            let outcome=crate::db::with_database(|database|database.with_library_metadata_snapshot(|inventory,primary|{let yaml=database.metadata_is_yaml_in_snapshot(primary);crate::native::transfer::with_control_metadata_snapshot(inventory.root_dir(),primary,|connection|{
+            // ID claims follow the SQLite primary handle even when compat mode keeps record metadata in YAML.
+            let outcome=crate::db::with_database(|database|database.with_library_metadata_snapshot(|inventory,primary|{let metadata_yaml=database.metadata_is_yaml_in_snapshot(primary);let ledger_yaml=primary.is_none();crate::native::transfer::with_control_metadata_snapshot(inventory.root_dir(),primary,|connection|{
                 let transaction=rusqlite::Transaction::new_unchecked(connection,rusqlite::TransactionBehavior::Immediate).map_err(sqlite_error)?;
                 if claim(&transaction,&reservation)?.as_ref()!=Some(&existing){return Err(NarouError::Platform("creation namespace changed before release".into()));}
-                let committed=crate::db::database::id_reservations::verify_generation(&transaction,&reservation,yaml)?;
-                let current=if yaml{inventory.read_novel_records()?.get(&reservation.id().0).cloned()}else{crate::native::sqlite::SqliteNovelRepository::point_snapshot_conn(&transaction,reservation.id())?};
+                let committed=crate::db::database::id_reservations::verify_generation(&transaction,&reservation,ledger_yaml)?;
+                let current=if metadata_yaml{inventory.read_novel_records()?.get(&reservation.id().0).cloned()}else{crate::native::sqlite::SqliteNovelRepository::point_snapshot_conn(&transaction,reservation.id())?};
                 if let Some(record)=current{
                     if !committed||!current_matches(&record,&existing)?{return Err(NarouError::Platform("published creation receipt does not match current book".into()));}
                     if state.state!=crate::platform::GateState::Open||state.epoch!=existing.epoch{return Err(crate::platform::access_fence::gate_closed_error(&existing.prefix));}
-                    crate::db::database::id_reservations::acknowledge_create(&transaction,&reservation,yaml)?;
+                    crate::db::database::id_reservations::acknowledge_create(&transaction,&reservation,ledger_yaml)?;
                     crate::native::transfer::consume_ordinary_claim_conn(&transaction,reservation.id().0,reservation.generation(),&existing.prefix,existing.epoch)?;
                     transaction.commit().map_err(sqlite_error)?;return Ok(Outcome::Published);
                 }
@@ -60,7 +61,7 @@ impl NativeNovelRepository{
                     transaction.commit().map_err(sqlite_error)?;return Ok(Outcome::Released);
                 }
                 if state.epoch!=existing.epoch||!origin.is_empty()&&origin!=existing.url||!existing.empty_owned&&origin.is_empty(){return Err(NarouError::Platform("creation release lost its original epoch/origin".into()));}
-                crate::native::transfer::assert_removal_identity(inventory,if yaml{None}else{Some(&*transaction)},&transaction,&fence,reservation.id())?;
+                crate::native::transfer::assert_removal_identity(inventory,if metadata_yaml{None}else{Some(&*transaction)},&transaction,&fence,reservation.id())?;
                 let sql=primary.is_some().then_some(&*transaction);
                 let outcome=if existing.empty_owned{let owner=crate::platform::access_fence::new_removal_owner(reservation.id(),true)?;store.persist_retirement_locked(&fence,&owner,sql)?;Outcome::Pending}else{store.invalidate_creation_locked(&fence,sql)?;Outcome::Released};
                 transaction.commit().map_err(sqlite_error)?;Ok(outcome)

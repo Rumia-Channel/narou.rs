@@ -155,8 +155,8 @@ dependency).
 | Apache License 2.0 | 12 |
 | BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License | 8 |
 | BSD 2-Clause &quot;Simplified&quot; License | 3 |
+| GNU General Public License v3.0 only | 3 |
 | BSD Zero Clause License | 2 |
-| GNU General Public License v3.0 only | 2 |
 | zlib License | 2 |
 | Independent JPEG Group License | 1 |
 
@@ -1322,7 +1322,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.7.5
+- narou_rs 0.7.6
 
 ```text
 BSD 2-Clause License
@@ -1355,8 +1355,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_relay 0.7.5
-- narou_transfer_wasm 0.7.5
+- narou_relay 0.7.6
+- narou_transfer_wasm 0.7.6
 
 ```text
 Copyright (c) <year> <owner> 
@@ -1615,7 +1615,8 @@ PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 - aozora_epub3_lite 0.2.2
-- narou_worker 0.7.5
+- narou_epub_wasm 0.7.6
+- narou_worker 0.7.6
 
 ```text
 GNU GENERAL PUBLIC LICENSE

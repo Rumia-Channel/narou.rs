@@ -201,20 +201,23 @@ async fn upload(req:&mut Request,service:&TransferService,scope:&AuthScope,sessi
     let count=header(req,"x-transfer-record-count")?.and_then(|v|v.parse::<usize>().ok()).ok_or_else(||invalid("invalid_batch","record-count header is required"))?;
     let declared=header(req,"x-transfer-body-bytes")?.and_then(|v|v.parse::<u64>().ok()).ok_or_else(||invalid("invalid_batch","body-bytes header is required"))?;
     if count==0||count>MAX_BATCH_RECORDS||declared>MAX_BINARY_BODY_BYTES as u64{return Err(TransferError::ExceedsLimit{code:"transfer_chunk_too_large",message:"batch exceeds negotiated limits".into()});}
-    let mut input=req.stream().map_err(platform)?;let mut decoder=FrameDecoder::new();let mut receipts=Vec::new();let mut first=true;
+    let mut input=req.stream().map_err(platform)?;let mut decoder=FrameDecoder::new();let mut records:Vec<BatchRecord>=Vec::new();let mut first=true;
     while let Some(bytes)=input.next().await{let bytes=bytes.map_err(platform)?;for part in bytes.chunks(64*1024){
         if decoder.bytes_seen()+part.len() as u64>declared{return Err(invalid("invalid_batch","body exceeds declared length"));}
         for frame in decoder.feed(part).map_err(|e|invalid("invalid_batch",e.to_string()))?{
             let BatchHeader{file_id,chunk_index,is_final,sha256,..}=frame.header;
             if manifest_index.is_some()&&(file_id!=MANIFEST_FILE_ID||(first&&Some(chunk_index)!=manifest_index)){return Err(invalid("invalid_manifest_chunk","manifest route and record identity differ"));}
             if manifest_index.is_none()&&file_id==MANIFEST_FILE_ID{return Err(invalid("invalid_file","manifest requires its own route"));}
+            if records.len()>=count{return Err(invalid("invalid_batch","actual record count exceeds declared"));}
             first=false;let sha=sha256.as_deref().and_then(sha256_from_hex).ok_or_else(||invalid("missing_sha256","upload record requires SHA-256"))?;
-            let record=BatchRecord{file_id,chunk_index,payload:frame.payload,sha256:Some(sha),is_final};
-            let mut result=if manifest_index.is_some(){service.put_manifest(scope,session,secret,vec![record]).await?}else{service.put_records(scope,session,secret,vec![record]).await?};
-            receipts.append(&mut result.receipts);if result.failure.is_some(){result.receipts=receipts;return response(&result).map_err(platform);}
+            records.push(BatchRecord{file_id,chunk_index,payload:frame.payload,sha256:Some(sha),is_final});
         }
     }}
     decoder.finish().map_err(|e|invalid("truncated_batch",e.to_string()))?;
     if decoder.bytes_seen()!=declared||decoder.records_seen()!=count{return Err(invalid("truncated_batch","actual batch byte/record count differs from headers"));}
-    let status=service.session(scope,session,Some(secret)).await?;response(&BatchResult{receipts,failure:None,status}).map_err(platform)
+    // One service call per HTTP request: the service stops at the first
+    // failing record and returns the prefix receipts plus that failure
+    // with the updated status, so no further records are processed.
+    let result=if manifest_index.is_some(){service.put_manifest(scope,session,secret,records).await?}else{service.put_records(scope,session,secret,records).await?};
+    response(&result).map_err(platform)
 }

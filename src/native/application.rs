@@ -557,6 +557,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn startup_recovery_releases_abandoned_unpublished_creation_in_sqlite_compat() {
+        use crate::platform::NovelRepository;
+        let _global = crate::test_support::global_state_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::set_current_dir_for_test(temp.path());
+        std::fs::create_dir(temp.path().join(".narou")).unwrap();
+        std::fs::write(temp.path().join(".narou/storage-backend"), "sqlite").unwrap();
+        std::fs::write(temp.path().join(".narou/local_setting.yaml"), "narou-compat: true\n").unwrap();
+        struct RestoreDatabase(Option<crate::db::Database>);
+        impl Drop for RestoreDatabase { fn drop(&mut self) { *crate::db::DATABASE.lock() = self.0.take(); } }
+        let _database = RestoreDatabase(crate::db::DATABASE.lock().take());
+        crate::db::init_database().unwrap();
+        let state = crate::native::sqlite::state::active_for(&temp.path().join(".narou")).unwrap();
+        assert!(state.compat_now());
+        let repository = crate::native::novel_repository::NativeNovelRepository::new();
+        let stores = crate::native::object_store::NativeStores::for_current_root().unwrap();
+        let reservation = repository.allocate_id().await.unwrap();
+        let (id, generation) = (reservation.id(), reservation.generation());
+        let keys = crate::platform::NovelObjectKeys::new("Example", "abandoned", false).unwrap();
+        let mut write = crate::application::novel_access::NovelWriteGuard::capture_for(
+            &stores.objects, Some(&stores.assets), &keys,
+        ).await.unwrap();
+        write.retain_reservation(&reservation).unwrap();
+        repository.reserve_create(write.fence(), &reservation, "https://example.com/abandoned/").await.unwrap();
+        write.write_small(&keys.toc(), b"partial toc".to_vec()).await.unwrap();
+        // Simulate a creator dying before it can publish or release its reservation.
+        drop(reservation);
+        drop(write);
+        let pending = crate::db::with_database(|database| database.ordinary_id_liveness_page(None, 100)).unwrap();
+        assert_eq!(pending.0.first().map(|(pending_id, pending_generation)| (*pending_id, *pending_generation)), Some((id, generation)));
+        recover_removals().unwrap();
+        let conn = state.conn();
+        let (available, liveness, claims): (i64, i64, i64) = {
+            let guard = conn.lock();
+            let available = guard.query_row(
+                "SELECT available FROM novel_id_reservations WHERE id=?1 AND generation=?2",
+                (id.0, generation), |row| row.get(0),
+            ).unwrap();
+            let liveness = guard.query_row(
+                "SELECT COUNT(*) FROM native_id_liveness WHERE allocator='sqlite' AND novel_id=?1",
+                [id.0], |row| row.get(0),
+            ).unwrap();
+            let claims = guard.query_row(
+                "SELECT COUNT(*) FROM native_transfer_target_claims WHERE owner_kind='ordinary' AND novel_id=?1",
+                [id.0], |row| row.get(0),
+            ).unwrap();
+            (available, liveness, claims)
+        };
+        assert_eq!(available, 1, "startup recovery must return the abandoned generation to the pool");
+        assert_eq!(liveness, 0, "startup recovery must clear the abandoned creation owner");
+        assert_eq!(claims, 0, "startup recovery must release the abandoned namespace claim");
+        assert!(crate::platform::ObjectStore::read_small(stores.objects.as_ref(), &keys.toc()).await.unwrap().is_none(),
+            "startup recovery must remove unpublished files from the abandoned namespace");
+        recover_removals().unwrap();
+        let next = repository.allocate_id().await.unwrap();
+        assert_eq!(next.id(), id);
+        assert!(next.generation() > generation);
+        repository.release_id(next).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn rejected_settings_cas_preserves_raw_yaml_and_absent_replace_file() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".narou")).unwrap();

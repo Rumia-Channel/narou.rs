@@ -90,6 +90,19 @@ pub fn keep_converted_text(
     }
 }
 
+/// ブラウザ EPUB 変換 (Worker の browser-epub plan API) を有効にする設定。
+pub const BROWSER_EPUB_SETTING: &str = "convert.browser-epub";
+
+/// `convert.browser-epub` を解釈する。未設定・解釈不能は `default`。
+pub fn browser_epub_enabled(
+    map: &HashMap<String, serde_yaml::Value>,
+    default: bool,
+) -> bool {
+    map.get(BROWSER_EPUB_SETTING)
+        .and_then(setting_bool_value)
+        .unwrap_or(default)
+}
+
 pub fn cast_setting_value(name: &str, value_str: &str) -> Result<serde_yaml::Value, String> {
     if let Some(info) = setting_info::setting_variables().get(name) {
         return cast_value_for_type(info.var_type, value_str, info.select_keys.as_deref());
@@ -658,6 +671,20 @@ mod tests {
         for enabled in ["1", "true", "", "yes", "on", "other"] {
             assert!(flag_enabled(enabled), "{enabled:?}");
         }
+    }
+
+    #[test]
+    fn browser_epub_setting_is_boolean_with_default_fallback() {
+        let setting = |value: serde_yaml::Value| {
+            HashMap::from([("convert.browser-epub".to_string(), value)])
+        };
+        assert!(browser_epub_enabled(&setting(serde_yaml::Value::Bool(true)), false));
+        assert!(!browser_epub_enabled(&setting(serde_yaml::Value::Bool(false)), true));
+        assert!(!browser_epub_enabled(&setting(serde_yaml::Value::String("off".into())), true));
+        assert!(browser_epub_enabled(&setting(serde_yaml::Value::String("yes".into())), false));
+        assert!(browser_epub_enabled(&HashMap::new(), true));
+        assert!(!browser_epub_enabled(&HashMap::new(), false));
+        assert!(browser_epub_enabled(&setting(serde_yaml::Value::String("unexpected".into())), true));
     }
 
     #[test]

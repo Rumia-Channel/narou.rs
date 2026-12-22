@@ -68,3 +68,58 @@ node worker_entry/tests/ui_latency.mjs --base https://YOUR-TEST-WORKER \
 ## 5. 本改修の対象外（今後の課題）
 
 本文や EPUB のストリーミング、アニメーション処理のメモリ消費、D1 オブジェクトストアの keyset ページネーション、全レコード投影の削減、重複する非フィルタ件数カウント、フロントエンドのリクエスト合流（coalescing）、リクエスト間のしおり保持、重いジョブの分離などは本改修には含まれません。実測による検証が行われるまで、本番環境でのミリ秒単位の短縮やメモリ削減を保証するものではありません。
+
+
+## 6. 第2フェーズ: D1 書き込み経路・転送エンジンの最適化 (2026-12-22)
+
+### D1 オブジェクト書き込み・一覧クエリ
+
+- `D1ObjectStore::writer_for_key` は、全 `novel_access_gates` と `novel_gate_bindings` を
+  UNION + `substr` で走査していた。キーの祖先 prefix を `json_each` の IN 照会へ変え、
+  各 prefix 索引を SEARCH する (最長一致の `ORDER BY length(prefix) DESC LIMIT 1` は維持)。
+  オブジェクトの書き込み・削除のたびに発生していた全 gate/binding の読み取りを除去。
+- migration `0026_novel_sort_indexes_and_total_count.sql`:
+  `novels(length,id)` / `novels(general_all_no,id)` / `novels(novel_type,id)` を追加。
+  `novel_total_count` 単一行カウンタを `novels` の INSERT/DELETE トリガで維持し、
+  `NovelFilter::is_unrestricted()` の total カウントだけをこの 1 行から返す。
+  検索・属性・非表示などの制限付きカウントは従来どおり実 `COUNT(*)` を実行する。
+- `worker_entry/tests/test_sql_access_paths.py` に EXPLAIN/SEARCH・最長一致・
+  トリガ/バックフィルの回帰テストを追加 (全 SQL Python テスト 94 件成功)。
+
+### 転送リクエストの固定費と D1 往復
+
+- `build_transfer_service` は `transfer_library_id` の INSERT OR IGNORE と SELECT を
+  1 回の D1 batch にまとめた。サイト定義は read API と同じ 30 秒 isolate キャッシュ
+  (`load_site_settings`) を使う (同一 isolate のサイト更新は `sites.rs` が即時無効化する。
+  他 isolate の更新は TTL 内に追従する)。
+- `D1TransferJournal::release_request_leases` は、そのリクエストで execution lease を
+  取得していない場合 (`claimed` が空) は DELETE を発行しない。
+- Worker / Native Web のアップロードは、1 HTTP リクエストに含まれる全フレームを
+  1 回の `put_records` / `put_manifest` にまとめて渡す。途中レコードの失敗時は
+  従来どおり手前までの receipt と失敗内容を返し、以降のレコードは処理しない。
+  Worker の upload は末尾の追加 session 再読込も廃止した。
+- `TransferService::receive_claimed_records` はレコードごとの `load_session` をやめ、
+  journal が確定した差分 (confirmed_bytes / revision / manifest_confirmed / finalizing) を
+  メモリ上の session 行へ反映する。失敗時のみ最終状態を 1 回再読込する。
+- D1 journal の `commit_chunk` は、直前の重複確認と重複する chunk の事前 SELECT を削除し、
+  CAS INSERT の失敗時だけ再読込して同一 chunk の冪等再送を判定する。
+
+### ブラウザ側のループ
+
+- `transfer-worker.js` の `advanceUntil` / `driveImport` / `runExport` は、POST/PUT 応答が
+  返す最新の SessionStatus をそのまま次の状態として使う。ハッピーパスで advance / select /
+  seal / ready / publish / upload の後に毎回 GET session をしていた重複を除去し、
+  412/428 の reconcile や paused/cancelled のポーリングは従来どおり GET を使う。
+- `node tests/transfer_streaming.test.mjs`: 44 件成功 (リクエスト列・reconcile 回帰を含む)。
+
+### advance の作業単位
+
+- エクスポート snapshot は 1 回の advance で最大 16 ファイルまで (かつ 100 record /
+  8 MiB 予算内) 処理する。ファイルごとの durable work key は `snapshot_file:<id>` とし、
+  途中の部分チャンクは従来どおり次の advance で同じファイルから再開する。
+  1 回あたりの上限は Worker のサブリクエスト上限を守るため 16 ファイルに抑える。
+- 最終化 (`finalizing` ファイル) も 1 回の advance で最大 16 ファイル処理する。
+- preparing phase 0 の `mark_catalog_selected` はページ内の選択/非選択キーをまとめて
+  最大 2 回の journal 呼び出しにした。
+- workerd の実契約テスト `worker_entry/tests/transfer.mjs` で転送フロー全体
+  (33 作品の gate 保持、途中再開、状態不変条件) を再確認する。

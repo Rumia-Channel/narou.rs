@@ -3,6 +3,15 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
+## v0.7.6 — GPL 版へのブラウザ EPUB エンジン同梱と全ソースのブラウザ変換
+
+- GPL 版の Native ビルド・配布 zip・CI・`cargo local-build --gpl` に、ブラウザで本文変換から EPUB 構築まで行う GPL-3.0-only の `epub_wasm` を同梱するようにしました。Native GPL 版は `/assets/epub-wasm/*` から wasm / ローダー / manifest / ライセンス / ソース情報を配信し、通常（非 GPL）版には埋め込みません。GPL manifest は schema 2 を必須として検証し、ライセンス表記に `narou_epub_wasm` を追加しました。
+- Web UI の「設定 → Global」に `convert.browser-epub` を追加しました。Worker の browser EPUB plan API を ON/OFF でき、OFF のときは `browser_epub_disabled` を返して各クライアントが従来の Worker EPUB にフォールバックします。既定は ON です。
+- ブラウザ EPUB 変換を全ソースレーンへ拡張しました（plan schema 2）。キャッシュ済み `novel.txt` は任意の高速経路となり、未変換・`convert.keep-txt=false`・`novel.txt` 欠落、独自 EPUB 順、仮想小説（メンバー順・章見出し・メンバー挿絵エイリアス）、仮想小説の独自順をブラウザ内 wasm で本文レンダリングして EPUB 化します。Worker と同じ shared Rust コンバーターを使い、生成 EPUB は Worker 生成物と全 entry 一致（OPF の更新時刻のみ差）します。
+- ブラウザ plan API は schema 2 となり、本文レンダリング用の生 TOC・本文セクション・設定・仮想メンバー情報（`plan.source`）と挿絵エイリアス（`illustration_sources`）を返します。S3 に保存されていない本文・挿絵など presigned GET を発行できない入力だけは従来どおり Worker EPUB へフォールバックします。Dantalian 連携の設定・手順は `docs/dantalian-worker-handoff.md` を参照してください。
+
+変更一覧は [v0.7.5...v0.7.6](https://github.com/Rumia-Channel/narou.rs/compare/v0.7.5...v0.7.6) を参照してください。
+
 ## v0.7.5 — Native SQLite の最適化とバーチャル小説検索の改善
 
 - Native 版の SQLite 管理で、SQLite やファイルロックの競合が起きた際の再試行・復旧を強化し、Web のジョブ実行や更新・変換がロック競合で失敗しにくくなるよう改善しました。対象作品の解決で起きたエラーを握りつぶさず、原因を返すようにしました (issue #74)。

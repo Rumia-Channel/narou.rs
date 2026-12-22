@@ -18,10 +18,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
-import { brotliCompressSync, constants, deflateSync } from 'node:zlib';
+import { pathToFileURL } from 'node:url';
+import { brotliCompressSync, constants, deflateSync, inflateRawSync } from 'node:zlib';
 import {
   assertEpubShape,
   createS3Fixture,
@@ -1775,6 +1776,437 @@ try {
     } finally {
       fixture.releaseHolds();
       await sql(`DELETE FROM novel_reader_leases WHERE prefix=${quote(prefix)}`);
+    }
+  });
+
+  await check('browser EPUB conversion plan is served on v1, v2 and read/v1 with direct S3 inputs and a real wasm conversion', async () => {
+    const artifactDir = join(root, 'public', 'assets', 'epub-wasm');
+    const artifactManifest = JSON.parse(readFileSync(join(artifactDir, 'manifest.json'), 'utf8'));
+    const plainPrefix = novelPrefix(PLAIN);
+    const textKey = `${plainPrefix}/novel.txt`;
+    const blobKey = 'content/browser-plan-text.bin';
+    // Brotli content-object payload plus a dedup-pool illustration referenced
+    // only by the converted text (not discoverable by listing `<prefix>/挿絵`).
+    const textBytes = Buffer.from(
+      'Reader Plain Novel\nSmoke Author\n\nブラウザ変換の検証本文です。\n' +
+      `<img src="挿絵/${budgetImageHash}.png">\n`,
+    );
+    const storedText = brotliCompressSync(textBytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 3 } });
+    const textSha = createHash('sha256').update(textBytes).digest('hex');
+    const fixturePath = `/${bucket}/${prefix}/${blobKey}`;
+    const previousKeep = await sql("SELECT value_json FROM app_state WHERE scope='local' AND key='convert.keep-txt'");
+    await sql([
+      `INSERT OR REPLACE INTO content_objects(object_key,blob_key,size,stored_size,encoding,crc32,sha256,updated_at,content_type,verified) ` +
+        `VALUES (${quote(textKey)},${quote(blobKey)},${textBytes.length},${storedText.length},'brotli',${crc32(textBytes)},${quote(textSha)},'2026-10-15T00:00:00+00:00','text/plain',1)`,
+      `INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','convert.keep-txt','true','true') ` +
+        `ON CONFLICT(scope,key) DO UPDATE SET value_json='true',value_yaml='true'`,
+    ]);
+    fixture.objects.set(fixturePath, storedText);
+
+    function parseZip(bytes) {
+      let eocd = -1;
+      for (let i = bytes.length - 22; i >= 0; i -= 1) if (bytes.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+      assert(eocd >= 0, 'ZIP end of central directory missing');
+      const count = bytes.readUInt16LE(eocd + 10);
+      let cursor = bytes.readUInt32LE(eocd + 16);
+      const entries = new Map();
+      for (let n = 0; n < count; n += 1) {
+        assert.equal(bytes.readUInt32LE(cursor), 0x02014b50);
+        const method = bytes.readUInt16LE(cursor + 10);
+        const compressedSize = bytes.readUInt32LE(cursor + 20);
+        const nameLength = bytes.readUInt16LE(cursor + 28);
+        const extraLength = bytes.readUInt16LE(cursor + 30);
+        const commentLength = bytes.readUInt16LE(cursor + 32);
+        const localOffset = bytes.readUInt32LE(cursor + 42);
+        const name = bytes.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+        const localNameLength = bytes.readUInt16LE(localOffset + 26);
+        const localExtraLength = bytes.readUInt16LE(localOffset + 28);
+        const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+        const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
+        entries.set(name, method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed));
+        cursor += 46 + nameLength + extraLength + commentLength;
+      }
+      return entries;
+    }
+
+    try {
+      let plan;
+      for (const apiPrefix of ['/api/v1', '/api/v2']) {
+        const response = await fetchOn(reader.base, `${apiPrefix}/novels/${PLAIN.id}/browser-epub/plan`, {
+          headers: { Authorization: `Bearer ${apiToken}` },
+        });
+        await expectStatus(response, 200, `${apiPrefix} browser plan`);
+        const body = await response.json();
+        assert.equal(body.supported, true, `${apiPrefix} plan must be supported: ${JSON.stringify(body)}`);
+        assert.equal(body.schema_version, artifactManifest.schema_version);
+        assert.equal(body.plan.engine.build_id, artifactManifest.build_id);
+        plan = body.plan;
+      }
+      const readPlan = await fetchOn(reader.base, `/api/read/v1/novels/${PLAIN.id}/browser-epub/plan`, {
+        headers: { Authorization: `Bearer ${adminToken}`, Origin: allowedOrigin },
+      });
+      await expectStatus(readPlan, 200, 'read/v1 browser plan');
+      assert.equal(readPlan.headers.get('access-control-allow-origin'), allowedOrigin);
+      assert.equal(readPlan.headers.get('access-control-allow-credentials'), 'true');
+      assert.equal(readPlan.headers.get('cache-control'), 'no-store');
+      const readBody = await readPlan.json();
+      assert.equal(readBody.supported, true, JSON.stringify(readBody));
+      const denied = await fetchOn(reader.base, `/api/read/v1/novels/${PLAIN.id}/browser-epub/plan`, {
+        headers: { Authorization: `Bearer ${adminToken}`, Origin: 'https://denied.example' },
+      });
+      await expectStatus(denied, 403, 'browser plan rejects an untrusted origin');
+      assert.equal(denied.headers.get('access-control-allow-origin'), null);
+
+      const text = plan.inputs.find((input) => input.role === 'text');
+      const illustration = plan.inputs.find((input) => input.role === 'illustration');
+      assert(text && illustration, 'plan must include converted text and the pool-only illustration');
+      assert.equal(text.key, textKey);
+      assert.equal(text.encoding, 'brotli');
+      assert.equal(text.size, textBytes.length);
+      assert.equal(text.stored_size, storedText.length);
+      assert(text.url.includes(`/${bucket}/${prefix}/${blobKey}?`), 'signed physical key must include deployment prefix');
+      assert(illustration.url.includes('X-Amz-Signature='), 'illustration must be presigned');
+      assert(plan.stored_illustrations.includes('挿絵/' + budgetImageHash + '.png'), 'pool-only illustration must be discovered');
+      const signedText = Buffer.from(await (await fetch(text.url)).arrayBuffer());
+      assert.deepEqual(signedText, storedText, 'presigned text URL must serve the stored brotli object');
+
+      // Real wasm ABI against the live plan: fetch inputs directly through the
+      // signed URLs, stage in JS slots, and emit EPUB chunks.
+      const wasmBytes = Buffer.from(await (await fetch(plan.engine.wasm_url)).arrayBuffer());
+      assert.equal(createHash('sha256').update(wasmBytes).digest('hex'), plan.engine.wasm_sha256);
+      const glueResponse = await fetch(plan.engine.loader_url);
+      assert.equal(glueResponse.status, 200);
+      assert.equal(glueResponse.headers.get('access-control-allow-origin'), '*');
+      const glue = await import(pathToFileURL(join(artifactDir, 'epub_wasm.js')).href);
+      await glue.default({ module_or_path: wasmBytes });
+      const info = JSON.parse(await glue.codec_info());
+      assert.equal(info.build_id, plan.engine.build_id);
+      const inputBlobs = new Map();
+      async function readInput(key, offset, length) {
+        assert(length >= 0 && length <= 65536);
+        const input = plan.inputs.find((entry) => entry.key === key);
+        assert(input, `unknown input: ${key}`);
+        if (!inputBlobs.has(key)) {
+          const response = await fetch(input.url);
+          assert.equal(response.status, 200, `input fetch ${key}`);
+          inputBlobs.set(key, Buffer.from(await response.arrayBuffer()));
+        }
+        const raw = inputBlobs.get(key);
+        return new Uint8Array(raw.subarray(offset, offset + length));
+      }
+      const staged = new Map();
+      async function stagedRead(key, offset, length) {
+        assert(length >= 0 && length <= 65536);
+        const all = Buffer.concat(staged.get(key) ?? []);
+        return new Uint8Array(all.subarray(offset, offset + length));
+      }
+      async function stagedWrite(key, chunk) {
+        assert(chunk.length <= 65536);
+        if (!staged.has(key)) staged.set(key, []);
+        staged.get(key).push(Buffer.from(chunk));
+      }
+      async function stagedDelete(key) { staged.delete(key); }
+      const outputChunks = [];
+      async function writeOutput(chunk) {
+        assert(chunk.length <= 65536);
+        outputChunks.push(Buffer.from(chunk));
+      }
+      const progress = () => {};
+      const summary = JSON.parse(await glue.convert_epub(
+        JSON.stringify(plan), readInput, stagedRead, stagedWrite, stagedDelete, writeOutput, progress,
+      ));
+      const browserEpub = Buffer.concat(outputChunks);
+      assert.equal(summary.bytes_written, browserEpub.length);
+      assert.equal(staged.size, 0, 'browser conversion must clean staged slots');
+      const browserEntries = parseZip(browserEpub);
+      assert.equal(browserEntries.get('mimetype').toString('utf8'), 'application/epub+zip');
+      assert(Array.from(browserEntries.values()).some((bytes) => bytes.includes(Buffer.from('ブラウザ変換の検証本文です。'))),
+        'browser EPUB must contain the converted text marker');
+      assert(Array.from(browserEntries.keys()).some((name) => name.startsWith('item/image/')), 'browser EPUB must contain the illustration');
+
+      // The same cached lane served by the Worker must produce identical EPUB
+      // entry bytes (ZIP timestamps/ordering are not compared here).
+      const workerEpubResponse = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/epub`);
+      await expectStatus(workerEpubResponse, 200, 'Worker cached-lane EPUB');
+      const workerEntries = parseZip(Buffer.from(await workerEpubResponse.arrayBuffer()));
+      assert.deepEqual(Array.from(browserEntries.keys()).sort(), Array.from(workerEntries.keys()).sort(),
+        'browser and Worker EPUB entry names must match');
+      // OPF embeds the conversion wall-clock timestamp (`dcterms:modified`),
+      // so normalize only that field; every other entry is byte-exact and
+      // OPF is otherwise identical.
+      const normalizeEntry = (name, bytes) => name.endsWith('.opf')
+        ? Buffer.from(bytes.toString('utf8').replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g, '<timestamp>'))
+        : bytes;
+      for (const [name, bytes] of browserEntries) {
+        assert.deepEqual(normalizeEntry(name, bytes), normalizeEntry(name, workerEntries.get(name)), `EPUB entry differs: ${name}`);
+      }
+
+      // Web UI global setting exposes the browser EPUB switch (default true)
+      // and turning it off through /api/global_setting stops plan issuance.
+      const viewResponse = await admin(reader.base, '/api/global_setting');
+      await expectStatus(viewResponse, 200, 'global setting view');
+      const view = await viewResponse.json();
+      const toggle = view.settings.find((item) => item.name === 'convert.browser-epub');
+      assert(toggle, 'convert.browser-epub must be present in the Web UI settings view');
+      assert.equal(toggle.scope, 'global');
+      assert.equal(toggle.tab, 'global');
+      assert.equal(toggle.var_type, 'boolean');
+      assert.equal(toggle.default_value, true, 'browser EPUB toggle defaults to true');
+      const postSetting = async (value) => {
+        const response = await admin(writer.base, '/api/global_setting', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ settings: { 'convert.browser-epub': value } }),
+        });
+        await expectStatus(response, 200, 'POST /api/global_setting browser toggle');
+        const body = await response.json();
+        assert.equal(body.success, true, JSON.stringify(body));
+        assert.equal(body.settings['convert.browser-epub'], value);
+      };
+      const planPath = '/api/read/v1/novels/' + PLAIN.id + '/browser-epub/plan';
+      await postSetting(false);
+      const switchedOff = await admin(reader.base, planPath);
+      await expectStatus(switchedOff, 200, 'browser EPUB disabled by Web UI setting');
+      const switchedOffBody = await switchedOff.json();
+      assert.equal(switchedOffBody.supported, false);
+      assert.equal(switchedOffBody.fallback_reason, 'browser_epub_disabled');
+      assert.equal(switchedOffBody.plan, undefined);
+      await postSetting(true);
+      const switchedOn = await admin(reader.base, planPath);
+      await expectStatus(switchedOn, 200, 'browser EPUB re-enabled by Web UI setting');
+      assert.equal((await switchedOn.json()).supported, true);
+
+      // Turning keep-txt off must not restrict browser conversion: the plan
+      // switches to the raw source render lane instead of requiring novel.txt.
+      await sql("UPDATE app_state SET value_json='false',value_yaml='false' WHERE scope='local' AND key='convert.keep-txt'");
+      const uncached = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/browser-epub/plan`);
+      await expectStatus(uncached, 200, 'uncached source browser plan');
+      const uncachedBody = await uncached.json();
+      assert.equal(uncachedBody.supported, true, JSON.stringify(uncachedBody));
+      assert(uncachedBody.plan.source, 'keep-txt off must use raw source rendering');
+      assert(!uncachedBody.plan.inputs.some((input) => input.role === 'text'), 'source plan has no converted-text input');
+      assert.equal(uncachedBody.plan.source.sections.length, PLAIN.sections.length);
+      assert.equal(uncachedBody.plan.inputs.filter((input) => input.role === 'section').length, PLAIN.sections.length);
+      assert.equal(uncachedBody.plan.source.toc.subtitles.length, PLAIN.sections.length);
+    } finally {
+      fixture.objects.delete(fixturePath);
+      await sql([
+        "DELETE FROM content_objects WHERE object_key=" + quote(textKey),
+        "DELETE FROM app_state WHERE scope='local' AND key='convert.keep-txt'",
+        "DELETE FROM app_state WHERE scope='global' AND key='convert.browser-epub'",
+      ]);
+      if (previousKeep?.[0]?.results?.[0]) {
+        const row = previousKeep[0].results[0];
+        await sql(`INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','convert.keep-txt',${quote(row.value_json)},${quote(JSON.parse(row.value_json) === true ? 'true' : 'false')})`);
+      }
+    }
+  });
+
+  await check('browser EPUB source lane renders uncached, custom-order and virtual books and matches Worker EPUBs', async () => {
+    const artifactDir = join(root, 'public', 'assets', 'epub-wasm');
+    const artifactManifest = JSON.parse(readFileSync(join(artifactDir, 'manifest.json'), 'utf8'));
+    // Load the engine bytes from the installed artifact directory.
+    const rawWasm = readFileSync(join(artifactDir, 'epub_wasm_bg.wasm'));
+    const glue = await import(pathToFileURL(join(artifactDir, 'epub_wasm.js')).href + '?source-lanes=' + Date.now());
+    await glue.default({ module_or_path: rawWasm });
+    const info = JSON.parse(await glue.codec_info());
+    assert.equal(info.build_id, artifactManifest.build_id);
+    assert.equal(artifactManifest.schema_version, 2);
+
+    function parseZip(bytes) {
+      let eocd = -1;
+      for (let i = bytes.length - 22; i >= 0; i -= 1) if (bytes.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+      assert(eocd >= 0, 'ZIP end of central directory missing');
+      const count = bytes.readUInt16LE(eocd + 10);
+      let cursor = bytes.readUInt32LE(eocd + 16);
+      const entries = new Map();
+      for (let n = 0; n < count; n += 1) {
+        assert.equal(bytes.readUInt32LE(cursor), 0x02014b50);
+        const method = bytes.readUInt16LE(cursor + 10);
+        const compressedSize = bytes.readUInt32LE(cursor + 20);
+        const nameLength = bytes.readUInt16LE(cursor + 28);
+        const extraLength = bytes.readUInt16LE(cursor + 30);
+        const commentLength = bytes.readUInt16LE(cursor + 32);
+        const localOffset = bytes.readUInt32LE(cursor + 42);
+        const name = bytes.subarray(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+        const localNameLength = bytes.readUInt16LE(localOffset + 26);
+        const localExtraLength = bytes.readUInt16LE(localOffset + 28);
+        const dataStart = localOffset + 30 + localNameLength + localExtraLength;
+        const compressed = bytes.subarray(dataStart, dataStart + compressedSize);
+        entries.set(name, method === 0 ? Buffer.from(compressed) : inflateRawSync(compressed));
+        cursor += 46 + nameLength + extraLength + commentLength;
+      }
+      return entries;
+    }
+    const normalizeEntry = (name, bytes) => name.endsWith('.opf')
+      ? Buffer.from(bytes.toString('utf8').replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z/g, '<timestamp>'))
+      : bytes;
+    async function convertPlan(plan) {
+      const inputBlobs = new Map();
+      async function readInput(key, offset, length) {
+        assert(length >= 0 && length <= 65536);
+        const input = plan.inputs.find((entry) => entry.key === key);
+        assert(input, 'unknown input: ' + key);
+        if (!inputBlobs.has(key)) {
+          const response = await fetch(input.url);
+          assert.equal(response.status, 200, 'input fetch ' + key);
+          inputBlobs.set(key, Buffer.from(await response.arrayBuffer()));
+        }
+        const raw = inputBlobs.get(key);
+        return new Uint8Array(raw.subarray(offset, offset + length));
+      }
+      const staged = new Map();
+      async function stagedRead(key, offset, length) {
+        assert(length >= 0 && length <= 65536);
+        const all = Buffer.concat(staged.get(key) ?? []);
+        return new Uint8Array(all.subarray(offset, offset + length));
+      }
+      async function stagedWrite(key, chunk) {
+        assert(chunk.length <= 65536);
+        if (!staged.has(key)) staged.set(key, []);
+        staged.get(key).push(Buffer.from(chunk));
+      }
+      async function stagedDelete(key) { staged.delete(key); }
+      const outputChunks = [];
+      async function writeOutput(chunk) {
+        assert(chunk.length <= 65536);
+        outputChunks.push(Buffer.from(chunk));
+      }
+      const summary = JSON.parse(await glue.convert_epub(
+        JSON.stringify(plan), readInput, stagedRead, stagedWrite, stagedDelete, writeOutput, () => {},
+      ));
+      const epub = Buffer.concat(outputChunks);
+      assert.equal(summary.bytes_written, epub.length);
+      assert.equal(staged.size, 0, 'source conversion must clean staged slots');
+      return { epub, entries: parseZip(epub) };
+    }
+    async function assertMatchesWorker(id, browser) {
+      const response = await admin(reader.base, '/api/read/v1/novels/' + id + '/epub');
+      await expectStatus(response, 200, 'Worker EPUB for comparison');
+      const worker = parseZip(Buffer.from(await response.arrayBuffer()));
+      assert.deepEqual(Array.from(browser.entries.keys()).sort(), Array.from(worker.keys()).sort(),
+        'browser and Worker EPUB entry names must match for novel ' + id);
+      for (const [name, bytes] of browser.entries) {
+        assert.deepEqual(normalizeEntry(name, bytes), normalizeEntry(name, worker.get(name)),
+          'EPUB entry differs for novel ' + id + ': ' + name);
+      }
+      assert(Array.from(browser.entries.keys()).some((name) => name.startsWith('item/image/')),
+        'EPUB must embed the member/normal illustration');
+      return browser.entries;
+    }
+
+    // Seed real member illustrations so virtual aliases and normal refs are exercised.
+    const imageKeys = [NOVEL, MEMBER].map((novel) => novelPrefix(novel) + '/挿絵/illust.png');
+    for (const key of imageKeys) fixture.objects.set('/' + bucket + '/' + prefix + '/' + key, BUDGET_IMAGE);
+    try {
+      // Raw source normal novel: keep-txt remains off/default, no novel.txt exists.
+      await sql("DELETE FROM app_state WHERE scope='local' AND key='convert.keep-txt'");
+      const normalResponse = await admin(reader.base, '/api/read/v1/novels/' + NOVEL.id + '/browser-epub/plan');
+      await expectStatus(normalResponse, 200, 'normal source plan');
+      const normalPlan = (await normalResponse.json()).plan;
+      assert(normalPlan.source, 'normal uncached plan must render from raw sources');
+      assert(!normalPlan.inputs.some((input) => input.role === 'text'));
+      assert.equal(normalPlan.source.sections.length, NOVEL.sections.length);
+      assert.equal(normalPlan.inputs.filter((input) => input.role === 'section').length, NOVEL.sections.length);
+      assert(normalPlan.source.toc.subtitles.map((s) => s.subtitle).join('|') === '第一話|第二話');
+      assert(normalPlan.inputs.some((input) => input.role === 'illustration'), 'normal raw reference image input missing');
+      const normalBrowser = await convertPlan(normalPlan);
+      assert(Array.from(normalBrowser.entries.values()).some((bytes) => bytes.includes(Buffer.from('読み取り配信用の第一話の本文'))));
+      await assertMatchesWorker(NOVEL.id, normalBrowser);
+
+      // Custom EPUB order through the real Web UI API (reversed episodes).
+      const orderBeforeResponse = await admin(reader.base, '/api/novels/' + NOVEL.id + '/epub_order');
+      await expectStatus(orderBeforeResponse, 200, 'GET epub_order before custom source plan');
+      const orderBefore = await orderBeforeResponse.json();
+      const orderPost = await admin(reader.base, '/api/novels/' + NOVEL.id + '/epub_order', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ revision: orderBefore.revision, order: [2, 1] }),
+      });
+      await expectStatus(orderPost, 200, 'POST reversed epub_order');
+      assert.deepEqual((await orderPost.json()).episodes.map((episode) => episode.position), [2, 1]);
+      const orderedResponse = await admin(reader.base, '/api/read/v1/novels/' + NOVEL.id + '/browser-epub/plan');
+      await expectStatus(orderedResponse, 200, 'custom order source plan');
+      const orderedBody = await orderedResponse.json();
+      assert.equal(orderedBody.supported, true, JSON.stringify(orderedBody));
+      const orderedPlan = orderedBody.plan;
+      assert(orderedPlan.source, 'custom order must render from raw sources');
+      assert.equal(orderedPlan.source.toc.subtitles.map((s) => s.subtitle).join('|'), '第二話|第一話');
+      assert(orderedPlan.source.sections.every((section) => section.override_headings === true));
+      const orderedBrowser = await convertPlan(orderedPlan);
+      const orderedText = Array.from(orderedBrowser.entries.entries())
+        .filter(([name]) => name.endsWith('.xhtml') || name.endsWith('.html'))
+        .map(([, bytes]) => bytes.toString('utf8')).join('');
+      assert(orderedText.indexOf('第二話') >= 0 && orderedText.indexOf('第二話') < orderedText.indexOf('第一話'),
+        'custom order content/chapter headings must follow the saved order');
+      await assertMatchesWorker(NOVEL.id, orderedBrowser);
+
+      // Virtual novel (members 1 then 3), including aliased member illustrations.
+      const virtualResponse = await admin(reader.base, '/api/read/v1/novels/' + VIRTUAL.id + '/browser-epub/plan');
+      await expectStatus(virtualResponse, 200, 'virtual source plan');
+      const virtualBody = await virtualResponse.json();
+      assert.equal(virtualBody.supported, true, JSON.stringify(virtualBody));
+      const virtualPlan = virtualBody.plan;
+      assert(virtualPlan.source, 'virtual novel must render from raw sources');
+      assert.equal(virtualPlan.source.sections.length, 3);
+      assert.equal(virtualPlan.source.virtual_members.length, 2);
+      assert.deepEqual(virtualPlan.source.sections.map((s) => s.virtual_transform.member_index), [0, 0, 1]);
+      assert(virtualPlan.inputs.filter((input) => input.role === 'illustration').length >= 2,
+        'virtual member illustrations must be presigned aliases');
+      assert(Object.keys(virtualPlan.illustration_sources).length >= 2);
+      const virtualBrowser = await convertPlan(virtualPlan);
+      for (const marker of ['読み取り配信用の第一話の本文', '読み取り配信用の第二話の本文', '読み取り配信用のメンバー第三話の本文']) {
+        assert(Array.from(virtualBrowser.entries.values()).some((bytes) => bytes.includes(Buffer.from(marker))),
+          'virtual EPUB missing marker: ' + marker);
+      }
+      await assertMatchesWorker(VIRTUAL.id, virtualBrowser);
+
+      // Virtual novel with custom EPUB order (third member episode first).
+      const virtualOrderBeforeResponse = await admin(reader.base, '/api/novels/' + VIRTUAL.id + '/epub_order');
+      await expectStatus(virtualOrderBeforeResponse, 200, 'GET virtual epub_order');
+      const virtualOrderBefore = await virtualOrderBeforeResponse.json();
+      const virtualOrderPost = await admin(reader.base, '/api/novels/' + VIRTUAL.id + '/epub_order', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ revision: virtualOrderBefore.revision, order: [3, 1, 2] }),
+      });
+      await expectStatus(virtualOrderPost, 200, 'POST virtual custom epub_order');
+      assert.equal((await virtualOrderPost.json()).custom, true);
+      const virtualOrderedPlanResponse = await admin(reader.base, '/api/read/v1/novels/' + VIRTUAL.id + '/browser-epub/plan');
+      await expectStatus(virtualOrderedPlanResponse, 200, 'virtual custom-order plan');
+      const virtualOrderedBody = await virtualOrderedPlanResponse.json();
+      assert.equal(virtualOrderedBody.supported, true, JSON.stringify(virtualOrderedBody));
+      const virtualOrderedPlan = virtualOrderedBody.plan;
+      assert(virtualOrderedPlan.source, 'virtual custom order must render from raw sources');
+      assert.equal(virtualOrderedPlan.source.toc.subtitles.map((s) => s.subtitle).join('|'), '第三話|第一話|第二話');
+      const virtualOrderedBrowser = await convertPlan(virtualOrderedPlan);
+      const virtualOrderedText = Array.from(virtualOrderedBrowser.entries.entries())
+        .filter(([name]) => name.endsWith('.xhtml') || name.endsWith('.html'))
+        .map(([, bytes]) => bytes.toString('utf8')).join('');
+      assert(virtualOrderedText.indexOf('読み取り配信用のメンバー第三話の本文') < virtualOrderedText.indexOf('読み取り配信用の第一話の本文'),
+        'virtual custom order must put the third member episode first');
+      await assertMatchesWorker(VIRTUAL.id, virtualOrderedBrowser);
+      const virtualOrderAfter = await (await admin(reader.base, '/api/novels/' + VIRTUAL.id + '/epub_order')).json();
+      const virtualReset = await admin(reader.base, '/api/novels/' + VIRTUAL.id + '/epub_order', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ revision: virtualOrderAfter.revision, reset: true }),
+      });
+      await expectStatus(virtualReset, 200, 'reset virtual epub_order');
+    } finally {
+      const currentOrderResponse = await admin(reader.base, '/api/novels/' + NOVEL.id + '/epub_order');
+      if (currentOrderResponse.ok) {
+        const currentOrder = await currentOrderResponse.json();
+        if (currentOrder.custom) {
+          const resetOrder = await admin(reader.base, '/api/novels/' + NOVEL.id + '/epub_order', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ revision: currentOrder.revision, reset: true }),
+          });
+          await resetOrder.text();
+        }
+      }
+      for (const key of imageKeys) fixture.objects.delete('/' + bucket + '/' + prefix + '/' + key);
     }
   });
 

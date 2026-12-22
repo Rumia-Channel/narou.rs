@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 #[path = "scripts/transfer-artifacts.rs"]
 mod transfer_artifacts;
+#[path = "scripts/epub_artifacts.rs"]
+mod epub_artifacts;
 
 fn main() {
     configure_windows_uac_manifest();
@@ -70,6 +72,15 @@ fn main() {
 
     if std::env::var_os("CARGO_FEATURE_NATIVE_RUNTIME").is_some() {
         emit_transfer_artifacts(&out_dir);
+        // Browser EPUB conversion is part of the GPL (lite) Native build.
+        // Standard BSD-only builds must not embed the GPL wasm artifact.
+        if std::env::var_os("CARGO_FEATURE_LITE").is_some() {
+            emit_epub_artifacts(&out_dir);
+        } else {
+            emit_unavailable_epub_artifacts(&out_dir);
+        }
+    } else {
+        emit_unavailable_epub_artifacts(&out_dir);
     }
 }
 
@@ -228,6 +239,88 @@ fn emit_transfer_artifacts(out_dir: &Path) {
 }
 
 fn transfer_content_type(name: &str) -> &'static str {
+    match Path::new(name).extension().and_then(|ext| ext.to_str()) {
+        Some("wasm") => "application/wasm",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Browser EPUB conversion WASM artifacts (GPL-3.0-only, `lite` Native builds).
+///
+/// `scripts/build-epub-wasm.mjs` emits `target/epub-artifacts/` with a
+/// verified manifest. GPL binaries embed the artifacts under
+/// `/assets/epub-wasm/*`; standard (non-GPL) builds emit no artifact constants.
+/// Release packaging sets `NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1` so a GPL build
+/// cannot silently ship without them.
+fn emit_epub_artifacts(out_dir: &Path) {
+    println!("cargo:rerun-if-env-changed=NAROU_RS_REQUIRE_EPUB_ARTIFACTS");
+    let artifact_dir = PathBuf::from("target").join("epub-artifacts");
+    let required = std::env::var("NAROU_RS_REQUIRE_EPUB_ARTIFACTS")
+        .map(|value| !matches!(value.trim(), "" | "0" | "false" | "FALSE"))
+        .unwrap_or(false);
+    let artifacts = match epub_artifacts::load(&artifact_dir) {
+        Ok(artifacts) => Some(artifacts),
+        Err(error) => {
+            let detail = format!(
+                "browser EPUB WASM artifacts unavailable: {error}; run `node scripts/build-epub-wasm.mjs --install-bindgen` before a GPL build"
+            );
+            if required {
+                panic!("{detail}");
+            }
+            println!("cargo:warning={detail}");
+            None
+        }
+    };
+    let Some(artifacts) = artifacts else {
+        emit_unavailable_epub_artifacts(out_dir);
+        return;
+    };
+    let dest_dir = out_dir.join("epub-wasm");
+    fs::create_dir_all(&dest_dir).expect("create epub artifact directory");
+    fs::write(dest_dir.join("manifest.json"), &artifacts.json).expect("copy browser EPUB manifest");
+    let license_source = PathBuf::from("assets").join("aozora_lite").join("LICENSE.md");
+    println!("cargo:rerun-if-changed={}", license_source.display());
+    fs::copy(&license_source, dest_dir.join("LICENSE.md")).expect("copy AozoraEpub3_Lite license");
+    let source_notice = format!(
+        "narou_epub_wasm / AozoraEpub3_Lite (GPL-3.0-only)\nSource and build instructions: https://github.com/Rumia-Channel/narou.rs\nUpstream: https://github.com/Rumia-Channel/AozoraEpub3_Lite\nArtifact build id: {}\nSchema/ABI: {}/{}\n",
+        artifacts.build_id, artifacts.schema_version, artifacts.abi_version
+    );
+    fs::write(dest_dir.join("SOURCE.txt"), source_notice).expect("write browser EPUB source notice");
+    let mut file = fs::File::create(out_dir.join("web_epub_artifacts.rs"))
+        .expect("create generated browser EPUB artifact table");
+    writeln!(
+        file,
+        "pub const EPUB_ARTIFACT_MANIFEST: Option<&'static str> = Some(include_str!(concat!(env!(\"OUT_DIR\"), \"/epub-wasm/manifest.json\")));"
+    ).expect("write epub manifest constant");
+    writeln!(file, "pub const EPUB_ARTIFACT_BUILD_ID: Option<&'static str> = Some({:?});", artifacts.build_id).expect("write epub build id");
+    writeln!(file, "pub const EPUB_ARTIFACT_SCHEMA_VERSION: Option<u32> = Some({});", artifacts.schema_version).expect("write epub schema version");
+    writeln!(file, "pub const EPUB_ARTIFACT_ABI_VERSION: Option<u32> = Some({});", artifacts.abi_version).expect("write epub abi version");
+    writeln!(file, "pub fn web_epub_artifact(name: &str) -> Option<(&'static str, &'static [u8])> {{\n    match name {{").expect("write epub artifact function");
+    for name in artifacts.files.keys() {
+        let target = dest_dir.join(name);
+        fs::create_dir_all(target.parent().expect("artifact parent")).expect("create artifact subdirectory");
+        fs::copy(artifact_dir.join(name), target).expect("copy verified browser EPUB artifact");
+        writeln!(file, "        {:?} => Some(({:?}, &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/epub-wasm/{}\"))[..])),", name, epub_content_type(name), name).expect("write epub artifact entry");
+    }
+    for (name, content_type) in [("LICENSE.md", "text/markdown; charset=utf-8"), ("SOURCE.txt", "text/plain; charset=utf-8")] {
+        writeln!(file, "        {:?} => Some(({:?}, &include_bytes!(concat!(env!(\"OUT_DIR\"), \"/epub-wasm/{}\"))[..])),", name, content_type, name).expect("write epub notice entry");
+    }
+    writeln!(file, "        _ => None,\n    }}\n}}").expect("write epub artifact match end");
+}
+
+fn emit_unavailable_epub_artifacts(out_dir: &Path) {
+    let mut file = fs::File::create(out_dir.join("web_epub_artifacts.rs"))
+        .expect("create generated browser EPUB artifact table");
+    writeln!(file, "pub const EPUB_ARTIFACT_MANIFEST: Option<&'static str> = None;").expect("write epub unavailable manifest");
+    writeln!(file, "pub const EPUB_ARTIFACT_BUILD_ID: Option<&'static str> = None;").expect("write epub unavailable build id");
+    writeln!(file, "pub const EPUB_ARTIFACT_SCHEMA_VERSION: Option<u32> = None;").expect("write epub unavailable schema");
+    writeln!(file, "pub const EPUB_ARTIFACT_ABI_VERSION: Option<u32> = None;").expect("write epub unavailable abi");
+    writeln!(file, "pub fn web_epub_artifact(_name: &str) -> Option<(&'static str, &'static [u8])> {{ None }}").expect("write epub unavailable function");
+}
+
+fn epub_content_type(name: &str) -> &'static str {
     match Path::new(name).extension().and_then(|ext| ext.to_str()) {
         Some("wasm") => "application/wasm",
         Some("js" | "mjs") => "application/javascript; charset=utf-8",

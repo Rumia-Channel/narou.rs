@@ -541,6 +541,14 @@ impl D1TransferJournal {
     }
 
     pub(crate) async fn release_request_leases(&self) -> Result<(),TransferError> {
+        // Every lease this request can hold is recorded by `mark_claimed`:
+        // `ensure_execution` and `begin_operation` are the only acquisition
+        // paths for `transfer_execution_leases`, and both mark the session
+        // claimed only after their batch (lease insert + execution guard)
+        // succeeded. A failed guard means no lease row carries this
+        // request's owner, so an empty claimed map proves there is nothing
+        // to delete and the DELETE round trip can be skipped entirely.
+        if self.claimed.lock().is_empty() { return Ok(()); }
         self.db.prepare("DELETE FROM transfer_execution_leases WHERE owner=?").bind(&[self.request_owner.as_str().into()]).map_err(platform)?.run().await.map_err(platform)?;Ok(())
     }
 
@@ -1321,11 +1329,12 @@ impl TransferJournal for D1TransferJournal {
                 || file.next_chunk_index != chunk.chunk_index.checked_add(1).ok_or_else(|| platform("chunk index overflow"))? {
                 return Err(platform("inconsistent chunk commit"));
             }
-            if let Some(existing) = self.chunk(&chunk.session_id, chunk.file_id, chunk.chunk_index).await? {
-                return if existing == *chunk { Ok(()) } else { Err(TransferError::ChunkConflict {
-                    code: "chunk_conflict", message: "chunk identity already has different bytes".into(),
-                }) };
-            }
+            // No pre-existing-chunk SELECT: `receive_one` already looked the
+            // chunk up (duplicate/conflict) before calling `commit_chunk`,
+            // and the upload execution lease excludes a concurrent writer
+            // for this session. A chunk that appears anyway makes the CAS
+            // insert below fail, and the catch path re-reads and compares it
+            // so identical retries stay idempotent.
             // The first statement elects exactly one offset owner. A failed
             // election aborts the *entire* D1 batch, not just the file UPDATE.
             let insert = bind(self.db.prepare(
@@ -1912,4 +1921,3 @@ fn live_state_set() -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-
