@@ -16,6 +16,20 @@ CLASSIFY_SQL = CLASSIFIED + re.search(r'let update = format!\("\{CLASSIFIED\}(.*
     VIRTUAL_SOURCE, re.S).group(1)
 CANDIDATES_SQL = CLASSIFIED + re.search(r'let enumerate = format!\("\{CLASSIFIED\}(.*?)"\);',
     VIRTUAL_SOURCE, re.S).group(1)
+OBJECT_STORE_SOURCE = (ROOT / 'worker_entry/src/d1_object_store.rs').read_text(encoding='utf-8')
+REPOSITORY_SOURCE = (ROOT / 'worker_entry/src/d1_repository.rs').read_text(encoding='utf-8')
+WRITER_SQL = re.search(r'writer_for_key.*?\.prepare\("(.*?)",vec!\[ancestors',
+                      OBJECT_STORE_SOURCE, re.S).group(1)
+TOTAL_COUNT_SQL = re.search(r'const TOTAL_COUNT_SQL: &str = "(.*?)";',
+                            REPOSITORY_SOURCE).group(1)
+TOTAL_COUNT_MIGRATION = (ROOT / 'worker_entry/migrations/0026_novel_sort_indexes_and_total_count.sql').read_text(encoding='utf-8')
+
+
+def ancestors_json(key):
+    # Mirrors crate::d1_repository::ancestors: every '/'-delimited leading
+    # path of the key, plus the key itself.
+    parts = key.split('/')
+    return json.dumps(['/'.join(parts[:index + 1]) for index in range(len(parts))])
 
 
 class SqlAccessPathTests(unittest.TestCase):
@@ -234,6 +248,97 @@ class SqlAccessPathTests(unittest.TestCase):
         self.db.execute("DELETE FROM transfer_storage_guards")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'novel_recovering'):
             self.db.execute("INSERT INTO objects(object_key,size,updated_at) VALUES('novels/Site/book/obj',1,'now')")
+
+    def test_writer_for_key_seeks_ancestors_and_keeps_longest_prefix_fence(self):
+        self.db.executemany("INSERT INTO novel_access_gates(prefix,updated_at) VALUES(?,0)",
+            [(f'g{i:05d}',) for i in range(15000)])
+        self.db.executemany("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES(?,?)",
+            [(i, f'b{i:05d}') for i in range(15000)])
+        self.db.execute("INSERT INTO novel_access_gates(prefix,epoch,closed,owner,updated_at)"
+                        " VALUES('novels',1,1,'root',0)")
+        # The longest matching gate is open while a shorter ancestor is
+        # closed: the fence follows the longest prefix either way.
+        self.db.execute("INSERT INTO novel_access_gates(prefix,epoch,closed,owner,updated_at)"
+                        " VALUES('novels/Site/book',7,0,'sess_o',0)")
+        self.db.executemany("INSERT INTO novel_gate_bindings(novel_id,prefix) VALUES(?,?)",
+                            [(99998, 'novels/Site'), (99997, 'novels/Site/bookish')])
+        key = 'novels/Site/book/本文/0001.yaml'
+        plan = [row[3] for row in self.db.execute(
+            'EXPLAIN QUERY PLAN ' + WRITER_SQL, (ancestors_json(key),))]
+        self.assertTrue(any('SEARCH novel_access_gates USING' in row for row in plan), plan)
+        self.assertTrue(any('SEARCH novel_gate_bindings USING' in row for row in plan), plan)
+        self.assertFalse(any(row.startswith('SCAN novel_access_gates')
+                             or row.startswith('SCAN novel_gate_bindings') for row in plan), plan)
+        self.assertIn('json_each(?1)', WRITER_SQL)
+        self.assertIn('ORDER BY length(prefix) DESC', WRITER_SQL)
+
+        def fence(candidate):
+            rows = self.bounded(WRITER_SQL, (ancestors_json(candidate),), 3000)
+            return rows[0][0] if rows else None
+
+        self.assertEqual(fence(key), 'novels/Site/book')
+        self.assertEqual(fence('novels/Site/book'), 'novels/Site/book')
+        self.assertEqual(fence('novels/Site/book/'), 'novels/Site/book')
+        self.assertEqual(fence('novels/Site/bookish/1'), 'novels/Site/bookish')
+        # A binding-only prefix (no gate row yet) still fences the key.
+        self.assertEqual(fence('novels/Site/other/1'), 'novels/Site')
+        self.assertEqual(fence('novels/Elsewhere/1'), 'novels')
+        self.assertIsNone(fence('novels2/Site/book/1'))
+        self.assertIsNone(fence('other/1'))
+        # Reserved keys return None in Rust before this query is built, and
+        # the old scan predicate is gone from the production function.
+        writer = OBJECT_STORE_SOURCE.split('pub(crate) async fn writer_for_key', 1)[1]
+        writer = writer.split('pub async fn transfer_reference', 1)[0]
+        self.assertLess(writer.index('is_reserved_key(key)'), writer.index('ancestors(key.as_ref())'))
+        self.assertNotIn('substr(?1,1,length(prefix)', writer)
+
+    def test_novel_total_count_backfills_and_tracks_every_novel_write_shape(self):
+        def assert_total(expected):
+            self.assertEqual(self.db.execute(TOTAL_COUNT_SQL).fetchone()[0], expected)
+            self.assertEqual(
+                self.db.execute('SELECT COUNT(*) FROM novels').fetchone()[0], expected)
+
+        assert_total(0)
+        for novel_id, attribute in ((1, '小説'), (2, '漫画'), (3, '小説')):
+            self.novel(novel_id, attribute)
+        assert_total(3)
+        self.assertEqual(self.bounded(TOTAL_COUNT_SQL, (), 1000), [(3,)])
+        # The production upsert shape: a conflict update must not recount.
+        self.db.execute("INSERT INTO novels(id,author,author_fold,title,title_fold,file_title,"
+                        "toc_url,toc_url_fold,sitename,sitename_fold,last_update,attribute_tag)"
+                        " VALUES(1,'a','a','renamed','t','t','url/1','url/1','s','s','now','漫画')"
+                        " ON CONFLICT(id) DO UPDATE SET title=excluded.title")
+        assert_total(3)
+        self.db.execute("UPDATE novels SET title_fold='changed' WHERE id=1")
+        self.db.execute("UPDATE novels SET id=30 WHERE id=3")
+        assert_total(3)
+        self.db.execute('DELETE FROM novels WHERE id=2')
+        assert_total(2)
+        self.db.execute('SAVEPOINT probe')
+        self.novel(99, '小説')
+        assert_total(3)
+        self.db.execute('ROLLBACK TO probe')
+        self.db.execute('RELEASE probe')
+        assert_total(2)
+        # Re-applying the migration (existing library) backfills from the
+        # live table before reinstalling the triggers.
+        self.db.executescript('''
+            DROP TRIGGER novel_total_count_insert;
+            DROP TRIGGER novel_total_count_delete;
+            DROP TABLE novel_total_count;
+        ''')
+        self.db.executescript(TOTAL_COUNT_MIGRATION)
+        assert_total(2)
+        self.novel(4, '漫画')
+        assert_total(3)
+
+    def test_novel_sort_indexes_cover_the_ordered_keys(self):
+        for index, columns in (
+                ('novels_length_id_idx', ['length', 'id']),
+                ('novels_general_all_no_id_idx', ['general_all_no', 'id']),
+                ('novels_novel_type_id_idx', ['novel_type', 'id'])):
+            info = self.db.execute(f'PRAGMA index_info({index})').fetchall()
+            self.assertEqual([row[2] for row in info], columns, index)
 
     def test_admission_alias_backfill_keeps_collisions_and_literal_url_suffixes(self):
         self.novel(1, '小説')

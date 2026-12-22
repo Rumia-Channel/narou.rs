@@ -1,5 +1,6 @@
 //! Durable, immutable archive input. Validation completes before callers may
 //! publish any file, and decoded bodies are staged one bounded stream at a time.
+use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::{pin::Pin, task::{Context, Poll}};
 
@@ -61,20 +62,33 @@ impl StagedArchive {
             index, toc_url: novel.toc_url.clone(), title: novel.title.clone(), files: Vec::new(),
         }).collect();
         let mut total = 0u64;
+        // Format-v3 illustrations are content-addressed blobs shared by many
+        // novels; staging the same ZIP entry per reference repeated the
+        // decompress+hash+write for every novel. Stage each ZIP index once
+        // and clone the staged asset for the remaining references. The
+        // caller's cleanup list registers each physical stage exactly once.
+        let mut staged_by_index: HashMap<usize, StagedAsset> = HashMap::new();
         for matched in matches {
             let (novel, position, index, size) = (matched.novel, matched.position, matched.zip_index, matched.declared_size);
             total = total.checked_add(size).ok_or_else(|| TransferError::TooLarge("uncompressed total overflow".into()))?;
-            let reader = CancelReader { inner: AssetReader::new(store.clone(), source.key.clone(), source.size), cancelled: cancelled.clone() };
-            let file = ZipArchiveReader::new_with_inner(reader, inner.clone()).file_oneshot(index).await?;
-            let stream: AssetStream = Box::pin(futures::stream::try_unfold(file, |mut file| async move {
-                let mut bytes = vec![0u8; 64 * 1024];
-                let count = file.read(&mut bytes).await?;
-                if count == 0 { return Ok(None); }
-                bytes.truncate(count);
-                Ok(Some((bytes, file)))
-            }));
-            let staged = store.stage_stream(stream).await.map_err(storage)?;
-            cleanup.push(staged.key.clone());
+            let staged = match staged_by_index.get(&index) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let reader = CancelReader { inner: AssetReader::new(store.clone(), source.key.clone(), source.size), cancelled: cancelled.clone() };
+                    let file = ZipArchiveReader::new_with_inner(reader, inner.clone()).file_oneshot(index).await?;
+                    let stream: AssetStream = Box::pin(futures::stream::try_unfold(file, |mut file| async move {
+                        let mut bytes = vec![0u8; 64 * 1024];
+                        let count = file.read(&mut bytes).await?;
+                        if count == 0 { return Ok(None); }
+                        bytes.truncate(count);
+                        Ok(Some((bytes, file)))
+                    }));
+                    let staged = store.stage_stream(stream).await.map_err(storage)?;
+                    cleanup.push(staged.key.clone());
+                    staged_by_index.insert(index, staged.clone());
+                    staged
+                }
+            };
             let expected = &mut manifest.novels[novel].files[position];
             if staged.size != size { return Err(TransferError::InvalidArchive(format!("size mismatch for {:?}", expected.path))); }
             if let Some(hash) = &expected.sha256 && !hash.eq_ignore_ascii_case(&staged.sha256) {
@@ -227,6 +241,61 @@ mod tests {
                 let value = |start| u64::from_le_bytes(descriptor[start..start + 8].try_into().unwrap());
                 assert_eq!(value(8), file.compressed_size());
                 assert_eq!(value(16), file.size());
+            }
+        });
+    }
+
+    #[test]
+    fn shared_blob_is_staged_once_and_restores_to_each_novel() {
+        futures::executor::block_on(async {
+            use std::io::Write as _;
+            use sha2::{Digest, Sha256};
+            use crate::platform::mocks::MemoryObjectStore;
+            let store = Arc::new(MemoryObjectStore::default());
+            let image: &[u8] = b"shared illustration";
+            let sha = hex::encode(Sha256::digest(image));
+            let toc_sha = hex::encode(Sha256::digest(b"toc"));
+            let novel = |name: &str| serde_json::json!({
+                "toc_url": format!("https://example.test/{name}/"), "title": name, "author": "a",
+                "sitename": "s", "novel_type": 1,
+                "files": [
+                    { "path": "toc.yaml", "size": 3, "sha256": toc_sha },
+                    { "path": "挿絵/pic.png", "size": image.len(), "sha256": sha.clone(), "blob": sha.clone() },
+                ],
+            });
+            let manifest = serde_json::json!({
+                "format_version": 3,
+                "novels": [novel("one"), novel("two")],
+            });
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let entries: Vec<(String, Vec<u8>)> = vec![
+                ("manifest.json".into(), serde_json::to_vec(&manifest).unwrap()),
+                ("novels/0/toc.yaml".into(), b"toc".to_vec()),
+                ("novels/1/toc.yaml".into(), b"toc".to_vec()),
+                (format!("blobs/{sha}"), image.to_vec()),
+            ];
+            for (name, data) in &entries {
+                zip.start_file(name.as_str(), options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            let bytes = zip.finish().unwrap().into_inner();
+            let source = store.stage_stream(Box::pin(futures::stream::once(async move { Ok(bytes) }))).await.unwrap();
+            let mut cleanup = vec![source.key.clone()];
+            let parsed = StagedArchive::read(store.clone(), &source, &mut cleanup, None).await.unwrap();
+            let shared_key = |novel: &StagedNovel| {
+                novel.files.iter().find(|(path, _)| path == "挿絵/pic.png").map(|(_, asset)| asset.key.clone()).unwrap()
+            };
+            let (first, second) = (shared_key(&parsed.novels[0]), shared_key(&parsed.novels[1]));
+            assert_eq!(first, second, "shared blob must be staged once and shared");
+            assert_eq!(cleanup.iter().filter(|key| **key == first).count(), 1, "cleanup registers the shared stage once");
+            for key in [&first, &second] {
+                use futures::StreamExt as _;
+                let mut stream = AssetStore::read_stream(store.as_ref(), key).await.unwrap().unwrap();
+                let mut restored = Vec::new();
+                while let Some(chunk) = stream.next().await { restored.extend_from_slice(&chunk.unwrap()); }
+                assert_eq!(restored, image);
             }
         });
     }
