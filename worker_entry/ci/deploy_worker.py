@@ -537,6 +537,7 @@ def build_artifact() -> None:
             if not path.is_file() or not path.stat().st_size:
                 raise SystemExit(f"Missing prebuilt Worker file: {name}")
         run(["node", "../scripts/build-transfer-wasm.mjs", "--verify", "--out", str(WORKER_DIR / "public/assets/transfer")])
+        run(["node", "../scripts/build-epub-wasm.mjs", "--verify", "--out", str(WORKER_DIR / "public/assets/epub-wasm")])
         return
     run(["node", "build_assets.mjs"])
     run(["worker-build", "--release"])

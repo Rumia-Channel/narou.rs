@@ -57,14 +57,16 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Build transfer WASM artifacts
+      - name: Build transfer and GPL browser EPUB WASM artifacts
         run: |
           rustup target add wasm32-unknown-unknown
           node scripts/build-transfer-wasm.mjs --install-bindgen
+          node scripts/build-epub-wasm.mjs --install-bindgen
 
       - name: Build
         env:
           NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+          NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
         run: |
           cargo build --locked --release --features lite \
             --bin narou_rs --bin narou_rs_backup --bin narou_rs_login

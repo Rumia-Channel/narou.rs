@@ -54,7 +54,7 @@ narou_rs は、日本の Web 小説を取得・管理・変換する CLI / Web U
 
 [GitHub Releases](https://github.com/Rumia-Channel/narou.rs/releases) から利用環境に合う配布 zip をダウンロードし、任意の場所に展開してください。
 
-配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えますが、配布物全体が GPL-3.0 の扱いになります。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
+配布 zip はプラットフォームごとに GPL 版（AozoraEpub3_Lite 組込み）と通常版（外部 AozoraEpub3）の 2 種類があります。`narou_rs_win_x64-GPL.zip` のように `-GPL` が付くのが GPL 版、付かないのが通常版です。GPL 版は EPUB 変換を組み込みの AozoraEpub3_Lite (GPL-3.0) で実行するため外部ツールなしで使えます。GPL 版にはブラウザで EPUB を組み立てる GPL の `epub_wasm`（AozoraEpub3_Lite wasm）も埋め込まれ、`/assets/epub-wasm/*` から配信されます（Native のブラウザ変換 plan API は現状 Worker 専用で、標準/非GPL版には `epub_wasm` を含めません）。配布物全体が GPL-3.0 の扱いになります。通常版は BSD-2-Clause で、EPUB 変換には別途 AozoraEpub3 が必要です。
 
 配布 zip は `narou/` ディレクトリをルートに持つ構成です。実行に必要なファイルはその中にまとまっています。
 
@@ -134,7 +134,7 @@ cargo local-build --gpl   # GPL版（AozoraEpub3_Lite 組込み）
 
 `cargo local-build` は GitHub Actions の release と同じ構成の `narou/` フォルダを作成します。release ビルドした `narou_rs(.exe)`、`narou_rs_updater(.exe).new`、`narou_rs_backup(.exe)`、`narou_rs_login(.exe)`、`webnovel/`、`preset/`、`LICENSE`、`README.md`、`Third-Party-License.md`、`commitversion` を `narou/` に配置します。
 
-未指定の場合は従来どおり通常版をビルドし、コピーレフト条項を含まない `Third-Party-License-non-GPL.md` を `Third-Party-License.md` として同梱します。`--gpl` を指定すると本体を `lite` feature 付きでビルドし、GPL 版の `Third-Party-License.md` を同梱します。いずれの場合も同じ `narou/` フォルダを再生成し、`--locked` や `--target <triple>` と併用可能です。
+未指定の場合は従来どおり通常版をビルドし、コピーレフト条項を含まない `Third-Party-License-non-GPL.md` を `Third-Party-License.md` として同梱します。`--gpl` を指定すると本体を `lite` feature 付きでビルドし、GPL 版の `Third-Party-License.md` と GPL の `epub_wasm`（ブラウザ EPUB 変換 wasm）を本体へ埋め込んで同梱します（`wasm32-unknown-unknown` ターゲットと Node.js が必要です）。いずれの場合も同じ `narou/` フォルダを再生成し、`--locked` や `--target <triple>` と併用可能です。
 
 作成された `narou/` は Release 版と同様に `Path` に追加し、小説を管理したいフォルダで `narou_rs init` を実行してください（※ `narou/` の中を作業ディレクトリにはしないでください）。
 

@@ -167,6 +167,16 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
   immutable キャッシュを付け、manifest.json は no-cache。loader/wasm は
   クエリ ?v=build_id でキャッシュを更新する。LICENSE.md と SOURCE.txt
   (ライセンス/ソース/ビルドID) も同じディレクトリに同梱。
+- Native GPL 版 (--features lite): build.rs が target/epub-artifacts を検証し、
+  epub_wasm.js / epub_wasm_bg.wasm / manifest.json / LICENSE.md / SOURCE.txt を
+  バイナリへ埋め込む。Native の /assets/epub-wasm/* が同じ内容を
+  Access-Control-Allow-Origin: * で配信する (manifest/license/source は
+  no-store、?v=build_id 付き loader/wasm は immutable)。標準の非GPL Native
+  ビルドはこの artifact を一切埋め込まず、/assets/epub-wasm/* は 404。
+  Native の plan API は引き続き unsupported_platform (presigned S3 を発行しない)
+  だが、GPL 版の成果物同梱は local-build --gpl / GPL release zip / GPL Linux
+  workflow で NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1 により fail-closed 検証される。
+  package-release.ps1 は -Variant GPL のとき -EpubArtifactsManifest を必須にする。
 - ブラウザ実装は loader JS を (1) 同一 origin にホスト/ベンダーするか、
   (2) worker の CSP で narou.rs origin を許可して import する。wasm は
   engine.wasm_url から fetch し sha256 を engine.wasm_sha256 と照合して
@@ -216,6 +226,9 @@ read_input で処理する。convert_epub は plan.schema_version を照合す�
 - 検証: cargo test --lib (Native ルート/DTO/署名・probe 純関数)、
   cargo clippy -p narou_epub_wasm --target wasm32-unknown-unknown -- -D warnings、
   node scripts/build-epub-wasm.mjs --verify、node epub_wasm/tests/smoke.mjs、
+  Native frontend tests (standard: 欠落/404、--features lite +
+  NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1: manifest/build_id/全 artifact/MIME/CORS 一致)、
+  scripts/package-release.ps1 の GPL manifest 必須/Temp zip 検査、
   workerd read_worker.mjs: 45/45 checks。read_worker では
   /api/v1・/api/v2・/api/read/v1 の plan、オリジン拒否、CORS、brotli
   converted_text と pool-only 挿絵の presigned 取得、実 wasm 変換、

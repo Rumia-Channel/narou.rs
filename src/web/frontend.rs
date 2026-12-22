@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 include!(concat!(env!("OUT_DIR"), "/web_asset_versions.rs"));
 include!(concat!(env!("OUT_DIR"), "/web_transfer_artifacts.rs"));
+include!(concat!(env!("OUT_DIR"), "/web_epub_artifacts.rs"));
 
 /// `/assets/transfer/manifest.json` — the generated WASM artifact manifest.
 ///
@@ -56,6 +57,50 @@ fn transfer_artifact_response(name: &str) -> Response {
             [
                 (header::CONTENT_TYPE, content_type),
                 (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Not found",
+    )
+        .into_response()
+}
+
+/// Serves `/assets/epub-wasm/*` for GPL Native builds. The generated GPL
+/// engine and its license/source notice travel inside the binary; standard
+/// builds embed nothing here and return 404. The public artifacts are fetched
+/// cross-origin by Dantalian/browser workers, so every successful response
+/// carries `Access-Control-Allow-Origin: *` and omits credentials.
+fn epub_artifact_response(name: &str) -> Response {
+    if name == "manifest.json" {
+        if let Some(manifest) = EPUB_ARTIFACT_MANIFEST {
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-store"),
+                    (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                ],
+                manifest,
+            )
+                .into_response();
+        }
+    } else if let Some((content_type, bytes)) = web_epub_artifact(name) {
+        let cache = if name.ends_with(".js") || name.ends_with(".wasm") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-store"
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
             ],
             bytes,
         )
@@ -256,6 +301,9 @@ pub async fn asset(Path(path): Path<String>) -> Response {
     // outside the static table below (exact-name lookup only).
     if let Some(name) = path.strip_prefix("transfer/") {
         return transfer_artifact_response(name);
+    }
+    if let Some(name) = path.strip_prefix("epub-wasm/") {
+        return epub_artifact_response(name);
     }
     // WEB UI assets are embedded at compile time, so this routing table must stay
     // aligned with the files under src/web/assets/.
@@ -591,6 +639,85 @@ mod tests {
                 "embedded artifact {name}"
             );
         }
+    }
+
+    #[test]
+    fn epub_manifest_matches_embedded_artifact_table() {
+        let Some(manifest) = super::EPUB_ARTIFACT_MANIFEST else {
+            // Standard (non-GPL) builds must not embed the GPL browser engine.
+            assert!(super::EPUB_ARTIFACT_BUILD_ID.is_none());
+            assert!(super::EPUB_ARTIFACT_SCHEMA_VERSION.is_none());
+            assert!(super::EPUB_ARTIFACT_ABI_VERSION.is_none());
+            assert!(super::web_epub_artifact("epub_wasm.js").is_none());
+            assert!(super::web_epub_artifact("epub_wasm_bg.wasm").is_none());
+            return;
+        };
+        let json: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        assert_eq!(json["schema_version"].as_u64(), Some(1));
+        assert_eq!(json["abi_version"].as_u64(), Some(1));
+        assert_eq!(json["build_id"].as_str(), super::EPUB_ARTIFACT_BUILD_ID);
+        assert_eq!(super::EPUB_ARTIFACT_SCHEMA_VERSION, Some(1));
+        assert_eq!(super::EPUB_ARTIFACT_ABI_VERSION, Some(1));
+        let files = json["files"].as_object().expect("files map");
+        assert!(files.contains_key("epub_wasm.js"));
+        assert!(files.contains_key("epub_wasm_bg.wasm"));
+        for name in files.keys() {
+            assert!(super::web_epub_artifact(name).is_some(), "embedded artifact {name}");
+        }
+        assert!(super::web_epub_artifact("LICENSE.md").is_some());
+        assert!(super::web_epub_artifact("SOURCE.txt").is_some());
+    }
+
+    #[tokio::test]
+    async fn epub_manifest_route_agrees_with_helper() {
+        let response = super::asset(Path("epub-wasm/manifest.json".to_string())).await;
+        assert_eq!(
+            response.status() == StatusCode::OK,
+            super::EPUB_ARTIFACT_MANIFEST.is_some()
+        );
+        if response.status() == StatusCode::OK {
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "application/json; charset=utf-8"
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        }
+    }
+
+    #[tokio::test]
+    async fn epub_artifact_lookup_is_exact() {
+        for path in ["epub-wasm/", "epub-wasm/../secret", "epub-wasm/nonexistent.js"] {
+            let response = super::asset(Path(path.to_string())).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn epub_wasm_artifact_is_served_with_wasm_mime_and_cors() {
+        let Some(manifest) = super::EPUB_ARTIFACT_MANIFEST else {
+            let response = super::asset(Path("epub-wasm/epub_wasm_bg.wasm".to_string())).await;
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            return;
+        };
+        let json: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        let build_id = json["build_id"].as_str().unwrap();
+        let response = super::asset(Path("epub-wasm/epub_wasm_bg.wasm".to_string())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let loader = super::asset(Path("epub-wasm/epub_wasm.js".to_string())).await;
+        assert_eq!(loader.status(), StatusCode::OK);
+        assert!(loader.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/javascript"));
+        assert_eq!(loader.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let source = super::asset(Path("epub-wasm/SOURCE.txt".to_string())).await;
+        assert_eq!(source.status(), StatusCode::OK);
+        assert!(source.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN] == "*");
+        let _ = build_id;
     }
 
     #[tokio::test]

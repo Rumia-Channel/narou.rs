@@ -33,6 +33,9 @@ fn run() -> Result<(), String> {
     // A local package must ship with the real browser transfer codec; building
     // it is part of the package, not an optional extra (no fallback path).
     build_transfer_wasm_artifacts(&root)?;
+    if options.gpl {
+        build_epub_wasm_artifacts(&root)?;
+    }
 
     build_release_binary(&options, "narou_rs_updater")?;
     build_release_binary(&options, "narou_rs_backup")?;
@@ -97,7 +100,7 @@ impl Options {
 fn help_text() -> String {
     "usage: cargo local-build [--gpl] [--locked] [--target <triple>]\n\
      Builds release binaries and creates a local narou/ package directory.\n\
-     --gpl embeds AozoraEpub3_Lite and includes the GPL license notice."
+     --gpl embeds AozoraEpub3_Lite + browser epub_wasm and includes the GPL license notice."
         .to_string()
 }
 
@@ -112,6 +115,9 @@ fn build_app_binary(options: &Options, updater_hash: &str) -> Result<(), String>
     command.args(["--bin", "narou_rs"]);
     if options.gpl {
         command.args(["--features", "lite"]);
+        // The GPL Native binary embeds the browser EPUB wasm engine; fail
+        // closed if the artifact set was not produced for this build.
+        command.env("NAROU_RS_REQUIRE_EPUB_ARTIFACTS", "1");
     }
     command.env("NAROU_RS_RELEASE_BUILD", "1");
     command.env("NAROU_RS_LOCAL_BUILD", "1");
@@ -129,6 +135,15 @@ fn build_transfer_wasm_artifacts(root: &Path) -> Result<(), String> {
     let mut command = Command::new("node");
     command.arg(&script).current_dir(root);
     run_command(&mut command, "failed to build transfer WASM artifacts")
+}
+
+/// GPL (`--gpl`) packages include the browser EPUB wasm engine in the binary,
+/// matching the GPL release archives. Standard packages never build or embed it.
+fn build_epub_wasm_artifacts(root: &Path) -> Result<(), String> {
+    let script = root.join("scripts").join("build-epub-wasm.mjs");
+    let mut command = Command::new("node");
+    command.arg(&script).arg("--install-bindgen").current_dir(root);
+    run_command(&mut command, "failed to build browser EPUB WASM artifacts")
 }
 
 fn cargo_build_command(options: &Options) -> Command {
