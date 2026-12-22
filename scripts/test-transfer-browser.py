@@ -48,10 +48,22 @@ def validate_archive(path, fixture):
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
         assert len(manifest["novels"]) == fixture["count"]
+        assert manifest["format_version"] == 3
         expected = {"manifest.json"}
         for index, novel in enumerate(manifest["novels"]):
             for file in novel["files"]:
-                name = f"novels/{index}/{file['path']}"
+                # Format 3 stores illustration payloads once in the
+                # content-addressed blobs/<sha256> pool; other files remain
+                # per-novel. Every manifest reference must have exactly one
+                # physical entry (shared blobs are referenced more than once).
+                blob = file.get("blob")
+                if blob is not None:
+                    assert file["path"].startswith("挿絵/"), file["path"]
+                    assert blob == file["sha256"], file["path"]
+                    name = f"blobs/{blob}"
+                else:
+                    assert not file["path"].startswith("挿絵/"), file["path"]
+                    name = f"novels/{index}/{file['path']}"
                 expected.add(name)
                 assert not file["path"].startswith("raw/")
                 assert archive.getinfo(name).file_size == int(file["size"])
