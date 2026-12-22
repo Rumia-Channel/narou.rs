@@ -14,6 +14,8 @@ Dantalian 側の改造だけで完結はしない。**narou.rs 側にブラウ�
 4. 既存の読書起動 /reader/?narou=<id> → Bibi の EPUB 取得経路への組み込み。キャッシュミス時だけブラウザ変換し、既存 IndexedDB キャッシュへ保存。Worker EPUB への自動フォールバック、キャンセル、更新検出を維持する
 5. 新しい静的アセット・wasm のビルド/キャッシュ/SW/ライセンス通知と回帰テスト
 
+- **想定フロー**: (1) 作品を開く → IndexedDB キャッシュヒットなら変換せず Bibi 表示。(2) キャッシュミス → Dantalian のブラウザが narou.rs read API へ plan 要求。(3) 手元に必要な engine_build_id の wasm が無ければ narou.rs から取得・検証・保存。(4) plan に従い入力 (変換済みテキスト/挿絵) の presigned URL をページ単位で要求し、ブラウザが S3 から直接取得。(5) wasm で EPUB をローカル生成し、Bibi へ渡して IndexedDB にキャッシュ。失敗時は従来の Dantalian 302 → narou.rs Worker EPUB にフォールバックする。
+
 Dantalian のサーバー (Native / Worker) は引き続き narou.rs の書誌・本文・EPUB・アクセストークンを保存せず、本文を中継しない。既存の GET /api/narou/novels/{id}/epub → narou.rs /api/read/v1/.../epub への 302 はフォールバックとしてそのまま残す。
 
 ## 1. 現在の Dantalian の narou.rs 連携 (変更の起点)
@@ -51,8 +53,9 @@ GET {api_base}/novels/{id}/browser-epub/inputs?... (plan の job/id と cursor)
 ### 2.3 変換エンジン成果物の契約 (案)
 
 - narou.rs はブラウザ用 epub_wasm (AozoraEpub3_Lite を含む GPL-3.0-only の別成果物) と、plan が要求する engine_build_id / schema version を公開する。Worker と変換ロジックを二重実装しない。
-- Dantalian 側で配信する場合: ビルド工程で narou.rs の artifact をそのまま固定ビルドとして取り込み、ファイルハッシュと build_id をマニフェスト化して plan と照合する。Dantalian は Aozora を再実装しない。
-- あるいは narou.rs の同一 origin から wasm/glue を取得する案もあるが、Dantalian の CSP (script-src 'self')・S3 以外のクロスオリジンコード実行・オフラインキャッシュの面で複雑になる。**固定した同一 build を Dantalian の static/wasm/ に同梱する**方が、CSP・asset version・ライセンス表示・テストを一箇所で管理しやすい (両リポジトリは同一ユーザー所有なのでビルド成果物の受け渡しでよい)。
+- **取得方式 (2026-12-22 更新・ユーザー希望を反映)**: ブラウザはまず Dantalian の origin にキャッシュしたエンジン (versioned wasm とローダー) を確認し、無い/古い場合だけ narou.rs の versioned artifact URL から取得する。narou.rs は artifact 配信用に Dantalian の exact origin へ CORS を許可し、Dantalian 側は取得物の SHA-256 と engine_build_id を検証して Cache Storage / IndexedDB に保存する。以降の変換は手元の wasm を使い、narou.rs から再取得しない (新しい build_id のときだけ更新)。
+- 実装上の注意: wasm バイナリだけでなく wasm-bindgen の glue JS と埋め込みデータが必要になる。CSP の script-src 'self' を維持するなら、Dantalian は薄いローダー/glue を同一 origin に置き、wasm バイナリだけを narou.rs から fetch して instantiate する構築が扱いやすい。glue も narou.rs から cross-origin で読む場合は Dantalian の CSP に narou.rs の exact origin を追加する必要がある。
+- **代替方式**: Dantalian の static/wasm/ に固定 build をビルド同梱する。CORS/取得失敗の経路が減るが、narou.rs の更新に追従するビルド工程が必要。どちらの方式でも plan の engine_build_id と schema version の照合は必須。
 
 ### 2.4 変換出力の保存は Phase 1 では不要
 
@@ -87,7 +90,7 @@ GET {api_base}/novels/{id}/browser-epub/inputs?... (plan の job/id と cursor)
   - Dedicated Worker へ plan、入力ページ取得結果、出力チャンク、進捗を MessageChannel / transferable で橋渡し。
   - キャンセル (AbortController / worker terminate)、タイムアウト、エラー分類、Worker へのフォールバックを管理。
 - **static/js/epub-conversion-worker.js** (Dedicated Worker):
-  - static/wasm/epub_wasm.js + _bg.wasm をロード。build_id/schema を照合。
+  - Dantalian origin にキャッシュ済みの versioned ローダー/wasm を確認し、無い・plan の engine_build_id と不一致なら narou.rs の artifact URL から取得・SHA-256/build_id 検証・保存してからロード。schema を照合。
   - WASM から要求された入力 ID ごとに、main から渡された presigned URL を fetch (credentials: omit, cache: no-store, referrerPolicy: no-referrer) で直接 S3 から取得。必要な image だけ遅延取得し、plan のサイズ/SHA-256 を検証。
   - narou_rs::epub_lite 相当の変換 Rust コードを実行 (Worker と同じ canonical エンジン)。入力/出力は 64 KiB チャンク、背圧付き。
   - 出力 EPUB チャンクを main へ転送。メモリに EPUB 全体を二重保持しない。
