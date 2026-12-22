@@ -1892,6 +1892,7 @@ dependencies = [
  "js-sys",
  "narou_rs",
  "serde_json",
+ "serde_yaml",
  "sha2",
  "wasm-bindgen",
  "wasm-bindgen-futures",

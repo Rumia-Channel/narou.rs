@@ -92,7 +92,7 @@ async fn read_section_bytes(
 }
 
 /// Match the stored body to the generation declared by its TOC entry.
-pub(crate) fn section_matches_generation(section: &SectionFile, subtitle: &SubtitleInfo) -> bool {
+pub fn section_matches_generation(section: &SectionFile, subtitle: &SubtitleInfo) -> bool {
     // Ruby-era bodies can lack download_time even when their TOC has it.
     // This exception only applies to the unstamped legacy generation.
     let unstamped_legacy = section.download_revision == 0 && section.download_time.is_none();

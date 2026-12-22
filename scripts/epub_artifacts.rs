@@ -71,7 +71,7 @@ pub fn load(directory: &Path) -> Result<Artifacts, String> {
     let Value::Object(mut fields) = serde_json::from_str(&json).map_err(|error| format!("invalid browser EPUB manifest: {error}"))? else {
         return Err("browser EPUB manifest must be an object".into());
     };
-    let schema_version = fields.get("schema_version").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value == 1).ok_or("browser EPUB manifest schema_version must be 1")?;
+    let schema_version = fields.get("schema_version").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value == 2).ok_or("browser EPUB manifest schema_version must be 2")?;
     let abi_version = fields.get("abi_version").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok()).filter(|value| *value == 1).ok_or("browser EPUB manifest abi_version must be 1")?;
     let build_id = fields.get("build_id").and_then(Value::as_str).ok_or("browser EPUB manifest build_id must be a string")?.to_owned();
     if !is_hex_digest(&build_id) {

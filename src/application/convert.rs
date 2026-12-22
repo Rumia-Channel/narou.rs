@@ -193,6 +193,37 @@ async fn rendered_sections_stream(
     ))
 }
 
+/// Browser/Worker source conversion: render converted Aozora text from a
+/// fully materialized TOC and ordered sections using the exact same converter
+/// pipeline as the Worker's `ConvertService` (which also serves as the cached
+/// lane's fallback for uncached text, custom order and virtual books).
+///
+/// `settings` must already contain replace patterns resolved from the novel's
+/// `replace.txt` and local settings (`NovelSettings::from_sources`).
+/// `converter_yaml` is the raw per-novel `converter.yaml` text.
+pub async fn render_epub_source_stream(
+    toc: crate::downloader::TocFile,
+    sections: Vec<crate::downloader::SectionFile>,
+    record: crate::db::NovelRecord,
+    settings: NovelSettings,
+    converter_yaml: Option<String>,
+) -> Result<AssetStream> {
+    let toc_object = TocObject {
+        title: toc.title.clone(),
+        author: toc.author.clone(),
+        toc_url: toc.toc_url.clone(),
+        story: toc.story.clone(),
+        subtitles: toc.subtitles.clone(),
+        novel_type: toc.novel_type,
+    };
+    let user_converter = converter_yaml
+        .as_deref()
+        .and_then(|yaml| UserConverter::from_yaml(yaml, &settings.title_for_output(&record.title)));
+    let converter = NovelConverter::build(settings, user_converter, None);
+    let source: SectionStream = Box::pin(futures::stream::iter(sections.into_iter().map(Ok)));
+    Ok(rendered_sections_stream(converter, toc_object, source, &record).await)
+}
+
 /// 1 件の変換結果。native `cmd_convert` の per-target 分岐
 /// (`src/commands/convert.rs`) に対応する。
 #[derive(Debug)]

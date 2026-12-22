@@ -23,7 +23,7 @@ use crate::{epub_download_filename, epub_image_key, load_global_settings_map, lo
 use crate::disconnect::{DisconnectSignal, disconnect_signal};
 
 const CHUNK: usize = 64 * 1024;
-const MAX_IMAGES: usize = 512;
+pub(crate) const MAX_IMAGES: usize = 512;
 
 /// One upstream chunk. A disconnected client ends the response instead of
 /// waiting for a body nobody will read: dropping the pending read aborts the
@@ -310,17 +310,21 @@ pub(crate) async fn build_epub_with_services(
     crate::webui::leased_response(result, scope).await
 }
 
-/// Browser EPUB conversion plan response (cached converted-text lane only).
+/// Browser EPUB conversion plan response.
 ///
-/// Mirrors the cached branch of [`build_epub_with_services`]: only a
-/// non-virtual novel, without a saved EPUB order, whose converted text is
-/// kept (`convert.keep-txt`) can be planned. Everything else returns a
-/// structured `supported:false` plan response (HTTP 200) so the client can
-/// fall back to the server-side EPUB path; a missing novel keeps the
-/// existing application 404. Like the cached lane, the converted text is
-/// scanned and its `挿絵/` references probed, so illustrations that exist
-/// only in the S3 dedup pool are included in the plan. Presigned URLs are
-/// never logged.
+/// The cached converted-text lane mirrors the cached branch of
+/// [`build_epub_with_services`] exactly: a non-virtual novel, without a
+/// saved EPUB order, whose converted text is kept (`convert.keep-txt`) and
+/// presignable from S3. Every other case (virtual novels, custom/reset
+/// EPUB order, `keep-txt` off, missing/non-S3 converted text) is planned
+/// from the raw TOC/sections by the `browser_epub_source` module instead
+/// of falling back. Anything unresolvable returns a structured
+/// `supported:false` plan response (HTTP 200) so the client can fall back
+/// to the server-side EPUB path; a missing novel keeps the existing
+/// application 404. Like the cached lane, the converted text is scanned
+/// and its `挿絵/` references probed, so illustrations that exist only in
+/// the S3 dedup pool are included in the plan. Presigned URLs are never
+/// logged.
 pub(crate) async fn browser_epub_plan_response(
     req: &Request,
     env: &Env,
@@ -353,9 +357,6 @@ pub(crate) async fn browser_epub_plan_response(
         if !narou_rs::setting_core::browser_epub_enabled(&global_map, true) {
             return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("browser_epub_disabled"));
         }
-        if let Some(reason) = cached_lane_fallback(is_virtual, order.is_some(), crate::convert::keep_converted_text_with(&local_map)) {
-            return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(reason));
-        }
         let origin = req.url().ok().map(|url| url.origin().ascii_serialization()).unwrap_or_default();
         let Some(engine) = crate::epub_engine::engine_for_origin(&origin) else {
             return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("engine_unavailable"));
@@ -364,10 +365,17 @@ pub(crate) async fn browser_epub_plan_response(
             .to_rfc3339_opts(SecondsFormat::AutoSi, true);
         let d1 = crate::d1_object_store::D1ObjectStore::new(services.db.clone());
         let text_key = keys.converted_text();
-        let text_input = match resolve_text_input(services, &d1, &text_key, &expires_at).await? {
-            Ok(input) => input,
-            Err(reason) => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(reason)),
-        };
+        // Cached lane only when it mirrors the server exactly AND the
+        // converted text resolves to a presignable S3 input with a digest
+        // to scan. Anything else renders from raw sources.
+        let cached_text = if cached_lane_eligible(is_virtual, order.is_some(), crate::convert::keep_converted_text_with(&local_map)) {
+            match resolve_text_input(services, &d1, &text_key, &expires_at).await? {
+                Ok(input) if input.sha256.is_some() => Some(input),
+                _ => None,
+            }
+        } else { None };
+        match cached_text {
+        Some(text_input) => {
         let settings = load_novel_settings(access.read().map_err(stream_error)?, &record, &keys, &local_map).await.map_err(stream_error)?;
         let filename = epub_download_filename(&record, &settings, &local_map);
         let illust_prefix = narou_rs::platform::ObjectPrefix::new(format!("{}/挿絵", keys.prefix().as_ref())).map_err(stream_error)?;
@@ -468,12 +476,17 @@ pub(crate) async fn browser_epub_plan_response(
             inputs,
             max_images: BROWSER_EPUB_MAX_ILLUSTRATIONS,
             url_ttl_seconds: BROWSER_EPUB_URL_TTL_SECONDS,
+            source: None,
+            illustration_sources: BTreeMap::new(),
         }))
+        }
+        None => crate::browser_epub_source::browser_epub_source_plan(env, services, &mut access, &mut scope, &record, &keys, is_virtual, order.as_ref(), &local_map, &global_map, engine, &expires_at).await,
+        }
     }.await;
     crate::webui::leased_response(result, scope).await
 }
 
-fn browser_epub_plan_json(response: BrowserEpubPlanResponse) -> Result<Response> {
+pub(crate) fn browser_epub_plan_json(response: BrowserEpubPlanResponse) -> Result<Response> {
     let mut response = Response::from_json(&response)?;
     response.headers_mut().set("Cache-Control", "no-store")?;
     Ok(response)
@@ -481,11 +494,10 @@ fn browser_epub_plan_json(response: BrowserEpubPlanResponse) -> Result<Response>
 
 /// Cached-lane eligibility, mirroring `build_epub_with_services` exactly:
 /// non-virtual, no saved EPUB order (`load` is `None`), converted text kept.
-fn cached_lane_fallback(is_virtual: bool, order_present: bool, keep_converted_text: bool) -> Option<&'static str> {
-    if is_virtual { return Some("virtual_not_supported"); }
-    if order_present { return Some("custom_order"); }
-    if !keep_converted_text { return Some("keep_txt_off"); }
-    None
+/// Anything else (or a missing/non-S3 converted text) uses the source
+/// render lane instead of a fallback.
+fn cached_lane_eligible(is_virtual: bool, order_present: bool, keep_converted_text: bool) -> bool {
+    !is_virtual && !order_present && keep_converted_text
 }
 
 /// Whether one scanned text reference still needs a metadata probe: only
@@ -506,7 +518,7 @@ fn transfer_backend_fallback(is_text: bool, backend: &str) -> Option<&'static st
     Some(if is_text { "text_not_s3" } else { "illustrations_not_s3" })
 }
 
-fn browser_input(
+pub(crate) fn browser_input(
     key: &ObjectKey, role: &str, url: String, size: u64, stored_size: u64,
     encoding: &str, crc32: u32, sha256: Option<String>, expires_at: &str,
 ) -> BrowserEpubInput {
@@ -516,7 +528,7 @@ fn browser_input(
     }
 }
 
-fn non_empty(value: String) -> Option<String> { (!value.is_empty()).then_some(value) }
+pub(crate) fn non_empty(value: String) -> Option<String> { (!value.is_empty()).then_some(value) }
 
 /// Resolve the converted-text input: transfer reference first, then the
 /// `content_objects` row. No legacy D1 fallback is presignable.
@@ -547,7 +559,7 @@ async fn resolve_text_input(
 
 /// Resolve one illustration input (cover root keys included): transfer
 /// reference first, then the S3 illustration store keyed by the logical key.
-async fn resolve_illustration_input(
+pub(crate) async fn resolve_illustration_input(
     services: &crate::composition::ReadServices,
     d1: &crate::d1_object_store::D1ObjectStore,
     key: &ObjectKey,
@@ -569,7 +581,7 @@ async fn resolve_illustration_input(
 
 /// Resolve the wire conversion options from the same settings values the
 /// server-side EPUB build uses (see `build_epub_with_services`).
-fn browser_epub_options(
+pub(crate) fn browser_epub_options(
     record: &narou_rs::db::NovelRecord,
     settings: &narou_rs::converter::settings::NovelSettings,
     cover: Option<&str>,
@@ -603,7 +615,7 @@ fn browser_epub_options(
 }
 
 /// 保存済みの挿絵 (cover と `挿絵/` の一覧) を集めた結果。
-enum StoredIllustrations {
+pub(crate) enum StoredIllustrations {
     /// 収集できた (cover は `None` のこともある)。
     Collected { names: Vec<String>, cover: Option<&'static str> },
     /// Worker の枚数上限を超えた (GET は 413 で返す)。
@@ -614,7 +626,7 @@ enum StoredIllustrations {
 ///
 /// `GET` の本文生成と `HEAD` のメタデータ判定で同じ判定を使うので、
 /// 枚数上限 (413) の判定はどちらの経路でも同じになる。
-async fn collect_stored_illustrations(
+pub(crate) async fn collect_stored_illustrations(
     services: &crate::composition::ReadServices,
     keys: &narou_rs::platform::NovelObjectKeys,
     illust_prefix: &narou_rs::platform::ObjectPrefix,
@@ -853,13 +865,12 @@ mod browser_epub_plan_tests {
     use super::*;
 
     #[test]
-    fn cached_lane_fallback_mirrors_server_cached_branch() {
-        assert_eq!(cached_lane_fallback(true, false, true), Some("virtual_not_supported"));
-        assert_eq!(cached_lane_fallback(false, true, true), Some("custom_order"));
-        assert_eq!(cached_lane_fallback(false, false, false), Some("keep_txt_off"));
-        assert_eq!(cached_lane_fallback(false, false, true), None);
-        // Virtual wins over the other cached-lane conditions.
-        assert_eq!(cached_lane_fallback(true, true, false), Some("virtual_not_supported"));
+    fn cached_lane_eligible_mirrors_server_cached_branch() {
+        assert!(cached_lane_eligible(false, false, true));
+        assert!(!cached_lane_eligible(true, false, true));
+        assert!(!cached_lane_eligible(false, true, true));
+        assert!(!cached_lane_eligible(false, false, false));
+        assert!(!cached_lane_eligible(true, true, false));
     }
 
     #[test]

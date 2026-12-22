@@ -653,10 +653,10 @@ mod tests {
             return;
         };
         let json: serde_json::Value = serde_json::from_str(manifest).unwrap();
-        assert_eq!(json["schema_version"].as_u64(), Some(1));
+        assert_eq!(json["schema_version"].as_u64(), Some(2));
         assert_eq!(json["abi_version"].as_u64(), Some(1));
         assert_eq!(json["build_id"].as_str(), super::EPUB_ARTIFACT_BUILD_ID);
-        assert_eq!(super::EPUB_ARTIFACT_SCHEMA_VERSION, Some(1));
+        assert_eq!(super::EPUB_ARTIFACT_SCHEMA_VERSION, Some(2));
         assert_eq!(super::EPUB_ARTIFACT_ABI_VERSION, Some(1));
         let files = json["files"].as_object().expect("files map");
         assert!(files.contains_key("epub_wasm.js"));

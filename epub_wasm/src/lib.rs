@@ -41,11 +41,15 @@ use std::sync::Arc;
 use futures::StreamExt;
 use js_sys::{Function, Promise, Uint8Array};
 use narou_rs::application::browser_epub::{
-    BrowserEpubInput, BrowserEpubPlan, BROWSER_EPUB_ABI_VERSION, BROWSER_EPUB_MAX_ILLUSTRATIONS,
+    BrowserEpubInput, BrowserEpubPlan, BrowserEpubRenderSource, BROWSER_EPUB_ABI_VERSION,
+    BROWSER_EPUB_MAX_ILLUSTRATIONS,
     BROWSER_EPUB_SCHEMA_VERSION,
 };
-use narou_rs::application::convert::ConvertedText;
-use narou_rs::converter::settings::ImageRotation;
+use narou_rs::application::convert::{ConvertedText, render_epub_source_stream};
+use narou_rs::converter::settings::{ImageRotation, NovelSettings};
+use narou_rs::db::NovelRecord;
+use narou_rs::downloader::persistence::section_matches_generation;
+use narou_rs::downloader::{SectionFile, TocFile};
 use narou_rs::epub_lite::{
     self, ChunkSink, EpubBuildOptions, EpubStreamWriter, ImageCompressOptions, ImageScratch,
     StreamingBuild, StreamingPreparation,
@@ -389,15 +393,148 @@ impl Progress {
 
 /// Equivalent of the Worker epub_image_key helper: cover/root sources join
 /// the object prefix, illustration sources go through illustration_key.
+/// Virtual-book aliases in `illustration_sources` resolve first to the
+/// member logical object key; otherwise cover/root sources join the object
+/// prefix and illustration sources go through illustration_key.
 fn epub_image_key(
     prefix: &ObjectKey,
     source: &str,
+    illustration_sources: &BTreeMap<String, String>,
 ) -> narou_rs::error::Result<ObjectKey> {
+    if let Some(logical) = illustration_sources.get(source) {
+        return ObjectKey::try_new(logical.clone());
+    }
     if let Some(filename) = source.strip_prefix("挿絵/") {
         illustration_key(prefix, filename)
     } else {
         prefix.join(source)
     }
+}
+
+/// Render converted text from the plan's raw TOC/sections (schema 2 source
+/// mode: uncached text, custom EPUB order, virtual novels). Sections are
+/// fully read (decoded size + optional SHA-256 verified against the plan
+/// input descriptor), generation-checked against the final TOC subtitle,
+/// localized for virtual books or heading-overridden for custom order,
+/// then rendered through the shared core pipeline and staged into a JS
+/// slot tracked in `cleanup.keys` (the snapshot cleanup also deletes it,
+/// which is a no-op for an already-removed staged slot).
+async fn render_source_text(
+    store: &Arc<dyn AssetStore>,
+    inputs: &[BrowserEpubInput],
+    source: &BrowserEpubRenderSource,
+    cleanup: &mut Cleanup,
+) -> Result<ConvertedText, JsValue> {
+    let record: NovelRecord = serde_json::from_value(source.record.clone())
+        .map_err(|error| js_error(format!("invalid source record: {error}")))?;
+    let settings: NovelSettings = serde_json::from_value(source.settings.clone())
+        .map_err(|error| js_error(format!("invalid source settings: {error}")))?;
+    let toc: TocFile = serde_json::from_value(source.toc.clone())
+        .map_err(|error| js_error(format!("invalid source toc: {error}")))?;
+    if source.sections.len() != toc.subtitles.len() {
+        return Err(js_error(format!(
+            "source sections ({}) do not match toc subtitles ({})",
+            source.sections.len(),
+            toc.subtitles.len()
+        )));
+    }
+    let mut sections = Vec::with_capacity(source.sections.len());
+    for (position, section_input) in source.sections.iter().enumerate() {
+        let descriptor = inputs
+            .iter()
+            .find(|input| input.key == section_input.input_key)
+            .ok_or_else(|| {
+                js_error(format!(
+                    "source section input missing from plan: {}",
+                    section_input.input_key
+                ))
+            })?;
+        let key = ObjectKey::try_new(section_input.input_key.clone()).map_err(js_error)?;
+        let mut stream = store
+            .read_stream(&key)
+            .await
+            .map_err(js_error)?
+            .ok_or_else(|| js_error(format!("missing source section input: {key}")))?;
+        let mut bytes = Vec::new();
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(js_error)?;
+            hash.update(&chunk);
+            total += chunk.len() as u64;
+            bytes.extend_from_slice(&chunk);
+        }
+        if total != descriptor.size {
+            return Err(js_error(format!(
+                "source section decoded size mismatch for {}: {total} != {}",
+                section_input.input_key, descriptor.size
+            )));
+        }
+        if let Some(expected) = descriptor.sha256.as_deref().filter(|sha| !sha.is_empty())
+            && hex::encode(hash.clone().finalize()) != expected
+        {
+            return Err(js_error(format!(
+                "source section sha256 mismatch for {}",
+                section_input.input_key
+            )));
+        }
+        let mut section: SectionFile = serde_yaml::from_slice(&bytes).map_err(|error| {
+            js_error(format!(
+                "invalid source section {}: {error}",
+                section_input.input_key
+            ))
+        })?;
+        let subtitle = &toc.subtitles[position];
+        if !section_matches_generation(&section, subtitle) {
+            return Err(js_error(format!(
+                "source section generation mismatch: {}",
+                section_input.input_key
+            )));
+        }
+        if let Some(transform) = &section_input.virtual_transform {
+            let member = source.virtual_members.get(transform.member_index).ok_or_else(|| {
+                js_error(format!(
+                    "virtual member_index out of range: {}",
+                    transform.member_index
+                ))
+            })?;
+            section.index.clone_from(&transform.index);
+            section.href.clone_from(&transform.href);
+            section.chapter.clone_from(&transform.chapter);
+            section.subchapter.clear();
+            for text in [
+                &mut section.element.introduction,
+                &mut section.element.body,
+                &mut section.element.postscript,
+            ] {
+                let (rewritten, _) = narou_rs::illustration_refs::rewrite(std::mem::take(text), |reference| {
+                    member.aliases.get(reference).cloned()
+                });
+                *text = rewritten;
+            }
+        } else if section_input.override_headings {
+            section.chapter.clone_from(&subtitle.chapter);
+            section.subchapter.clone_from(&subtitle.subchapter);
+        }
+        sections.push(section);
+    }
+    let stream = render_epub_source_stream(
+        toc,
+        sections,
+        record,
+        settings,
+        source.converter_yaml.clone(),
+    )
+    .await
+    .map_err(js_error)?;
+    let stage = store.stage_stream(stream).await.map_err(js_error)?;
+    cleanup.keys.push(stage.key.clone());
+    Ok(ConvertedText::from_snapshot(
+        store.clone(),
+        stage.key.clone(),
+        stage.size,
+        stage.sha256.clone(),
+    ))
 }
 
 struct Cleanup {
@@ -693,24 +830,32 @@ async fn convert_inner(
     cleanup: &mut Cleanup,
 ) -> Result<String, JsValue> {
     let prefix = ObjectKey::try_new(plan.object_prefix.clone()).map_err(js_error)?;
-    let text_input = plan
-        .inputs
-        .iter()
-        .find(|input| input.role == "text")
-        .or_else(|| plan.inputs.iter().find(|input| input.role == "converted_text"))
-        .cloned()
-        .ok_or_else(|| js_error("plan has no text input (role text)"))?;
-    let text_sha256 = text_input
-        .sha256
-        .clone()
-        .filter(|sha| !sha.is_empty())
-        .ok_or_else(|| js_error("converted_text input has no sha256"))?;
-    let source = ConvertedText::from_snapshot(
-        store.clone(),
-        ObjectKey::try_new(text_input.key.clone()).map_err(js_error)?,
-        text_input.size,
-        text_sha256,
-    );
+    let illustration_sources = plan.illustration_sources.clone();
+    let source = match &plan.source {
+        Some(render_source) => {
+            render_source_text(&store, &plan.inputs, render_source, cleanup).await?
+        }
+        None => {
+            let text_input = plan
+                .inputs
+                .iter()
+                .find(|input| input.role == "text")
+                .or_else(|| plan.inputs.iter().find(|input| input.role == "converted_text"))
+                .cloned()
+                .ok_or_else(|| js_error("plan has no text input (role text)"))?;
+            let text_sha256 = text_input
+                .sha256
+                .clone()
+                .filter(|sha| !sha.is_empty())
+                .ok_or_else(|| js_error("converted_text input has no sha256"))?;
+            ConvertedText::from_snapshot(
+                store.clone(),
+                ObjectKey::try_new(text_input.key.clone()).map_err(js_error)?,
+                text_input.size,
+                text_sha256,
+            )
+        }
+    };
     let index: Option<Arc<IllustrationIndex>> = match &plan.illustration_index {
         None => None,
         Some(value) => Some(Arc::new(
@@ -770,7 +915,7 @@ async fn convert_inner(
             pending.push(reference.clone());
         }
         let probes = pending.iter().map(|reference| {
-            let key = epub_image_key(&prefix, reference).map_err(js_error);
+            let key = epub_image_key(&prefix, reference, &illustration_sources).map_err(js_error);
             let store = store.clone();
             async move {
                 let key = key?;
@@ -804,7 +949,8 @@ async fn convert_inner(
         let snapshot = match snapshots.entry(source_name.clone()) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut().clone(),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let key = epub_image_key(&prefix, request.source).map_err(js_error)?;
+                let key = epub_image_key(&prefix, request.source, &illustration_sources)
+                    .map_err(js_error)?;
                 let stream = store
                     .read_stream(&key)
                     .await

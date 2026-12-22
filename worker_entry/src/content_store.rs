@@ -550,6 +550,14 @@ impl ContentStore {
             encoding: row.encoding, crc32: row.crc32, sha256: row.sha256,
         }))
     }
+    /// `content_object_reference` のまとめ版 (browser EPUB source plan の
+    /// section 一括解決用)。`references_many` の IN チャンクを共有する。
+    pub async fn content_object_references_many(&self, keys: &[ObjectKey]) -> Result<std::collections::HashMap<String, ContentObjectReference>> {
+        Ok(self.references_many(keys).await?.into_iter().map(|(key, row)| (key, ContentObjectReference {
+            blob_key: row.blob_key, size: row.size, stored_size: row.stored_size,
+            encoding: row.encoding, crc32: row.crc32, sha256: row.sha256,
+        })).collect())
+    }
     /// `reference` のまとめ版: IN クエリを `FINGERPRINT_BATCH_SIZE` 件ごとに
     /// 分けて (D1 のバインド上限) 1 往復あたり複数キーを引く。
     async fn references_many(&self, keys: &[ObjectKey]) -> Result<std::collections::HashMap<String, Reference>> {

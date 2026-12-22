@@ -104,8 +104,8 @@ if (-not [string]::IsNullOrWhiteSpace($EpubArtifactsManifest)) {
         throw "Browser EPUB WASM artifact manifest not found: $EpubArtifactsManifest"
     }
     $epubManifest = Get-Content -Path $EpubArtifactsManifest -Raw | ConvertFrom-Json
-    if ($epubManifest.schema_version -ne 1 -or $epubManifest.abi_version -ne 1) {
-        throw "Browser EPUB WASM manifest must have schema_version=1 and abi_version=1: $EpubArtifactsManifest"
+    if ($epubManifest.schema_version -ne 2 -or $epubManifest.abi_version -ne 1) {
+        throw "Browser EPUB WASM manifest must have schema_version=2 and abi_version=1: $EpubArtifactsManifest"
     }
     if ($epubManifest.build_id -notmatch '^[0-9a-f]{64}$') {
         throw "Browser EPUB WASM manifest build_id is invalid: $EpubArtifactsManifest"
