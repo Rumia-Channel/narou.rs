@@ -189,7 +189,71 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
 - 認可単位はあくまで小説レコード。plan は現在のライブラリ権限で作成し、
   入力が削除・差替えされた場合は snapshot mismatch で失敗させる。
 
-## 6. GPL / 成果物
+## 6. Dantalian の S3 直送方式との関係 (採用可能)
+
+Dantalian (`C:/Users/rumia/Desktop/APP/Rust/Dantalian`) は同じ
+Cloudflare Workers + Wasabi (S3 互換) 構成で、**ブラウザと S3 の直接送受信 +
+Worker は署名・セッション・finalize だけ**という方式を既に実装している。
+今回のブラウザ EPUB 変換にその接続方式をそのまま採れる。確認した実装:
+
+- Worker の独自 SigV4 (`worker/src/wasabi/sigv4.rs`, `client.rs`):
+  - presigned GET / HEAD (TTL 300 秒) と presigned PUT (TTL 600 秒)
+  - CreateMultipartUpload / UploadPart / Complete / Abort をサーバー間で実行
+  - `head_object` 代替に `Range: bytes=0-0` の 206 / Content-Range を使う
+    (Wasabi が認証付き HEAD に 403 を返すため)
+- ブラウザ `static/js/upload.js`:
+  - `POST /api/uploads/multipart/init` → パートごとに
+    `POST .../parts/:n/sign` で presigned UploadPart URL を取得 → `PUT` を
+    8 MiB パート・3 並列で S3 へ直接送信 → `POST .../complete` →
+    `POST /api/books/:id/files/finalize`
+  - ETag は CORS の `ExposeHeaders` で取得し、complete に渡す。
+  - 直送経路の失敗時に Worker 本文プロキシへフォールバックしない。
+- 配備要件 `docs/DEPLOYMENT_CHECKLIST.md` §4: origin はサービス自身の exact
+  origin のみ、AllowedMethods `PUT, GET, HEAD`、AllowedHeaders 追加不要、
+  ExposeHeaders `ETag`。CORS 未設定をブラウザ側で検出して案内する。
+- ダウンロードは署名付き Wasabi URL への `302` リダイレクトで、Worker を
+  本文中継に使わない。EPUB キャッシュも Wasabi に置く。
+- Native 側のバックアップ / メディア同期は `aws-sdk-s3` を使うが、Worker
+  ランタイムには AWS SDK を持ち込まず独自 SigV4 クライアントにしている。
+- ライセンスは Dantalian / narou.rs とも BSD-2-Clause。コードを持ち込む場合も
+  個別にライセンス表記を付け、Dantalian 固有の書籍/音声ドメイン型は持ち込まず、
+  narou.rs の S3 抽象・転送 journal / lease に合わせて移植するのがよい。
+
+### 6.1 この設計への採用方針
+
+1. **入力 (Phase 1)**: Dantalian の presigned GET と同じ方式。Worker が入力
+   キーの最短 TTL URL をページ単位で発行し、ブラウザが直接 S3 から読む。
+   すでに narou.rs に `S3Store::presign_get_url` があるので、ページ API と
+   CORS 運用を足すだけでよい。Dantalian と同じく `302` で単一オブジェクトを
+   渡す方法は、EPUB の複数入力にはそのままでは使えないため、plan/inputs API
+   で複数 URL を返す形にする。
+2. **出力をローカル保存だけ (Phase 1)**: 書き込みは不要。Dantalian 方式は
+   入力取得にだけ採用する。
+3. **変換結果をライブラリへ保存 (Phase 2, 必要なら)**:
+   Dantalian の presigned multipart 直送 + finalize をそのまま採用する。
+   ただし Dantalian は単純な書籍行への最終紐付けだが、narou.rs は YAML /
+   SQLite / D1 の在庫、Virtual 小説、folder prefix、reader/writer lease、
+   transfer journal の原子性があるため、finalize は直接レコードを書き換えず、
+   **隔離キーへ direct multipart 完了 → Worker がサイズ/SHA-256/Content-Type /
+   multipart 完了メタデータを検証 → 既存の staged/publication 境界 (または
+   転送の durable stage/journal) に取り込んで atomic に公開** する。中止・
+   期限切れセッションの abort / orphan object 削除も必要。
+4. **Dantalian の GET 302 方式**: 変換済み EPUB を S3 に保存できた場合は、
+   Web UI の通常ダウンロードを presigned GET へ 302 する最適化も同じく採用
+   できる。ただし `/api/v1`・`/api/read/v1` の外部クライアントが 302 を
+   追う保証はないため、それらは従来どおり Worker 応答、または明示的仕様変更を
+   別途決める。
+5. **対象ストレージ**: Dantalian は Wasabi 固定で検証されている。narou.rs は
+   R2 / S3 / MinIO も対象なので、presigned UploadPart と CORS `ExposeHeaders:
+   ETag` が対象プロバイダで使えることを capability 検証してから有効化する。
+   使えない環境ではブラウザ保存 (直送) を無効化し、必要なら既存 Worker
+   経由/サーバー変換へフォールバックする。
+
+これにより Phase 1 は「Dantalian の presigned GET 方式」を入力に、
+Phase 2 は「Dantalian の presigned multipart 方式」を保存に取り込む形になり、
+設計の安全性を保ったまま既に実証済みの接続方式を再利用できる。
+
+## 7. GPL / 成果物
 
 - `aozora_epub3_lite` は **GPL-3.0-only**。ブラウザへ wasm を配信する行為は
   そのバイナリの配布に当たるため、ライセンス文言・対応ソースの入手先・
@@ -207,7 +271,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   実測してから既定 on の可否を判断する (少なくとも初回は off、ブラウザに
   immutable キャッシュ、必要なら手動「ブラウザ変換を有効化」)。
 
-## 7. 設定とフォールバック
+## 8. 設定とフォールバック
 
 - グローバル設定 (管理者/配備単位) を提案:
   - `convert.browser-epub.enabled: false` (既定 off)
@@ -224,7 +288,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
 - バックグラウンドの convert ジョブ・更新後自動変換は従来どおり Worker。
   **「保存済み変換を速く」** は Phase 2 (下記) の別課題。
 
-## 8. 性能見込みと制約
+## 9. 性能見込みと制約
 
 - Worker CPU から AozoraEpub3_Lite のテキスト走査/画像処理/ZIP 圧縮が消え、
   S3 → Worker → クライアントの中継バイトも消える。Worker は plan と URL 署名
@@ -242,7 +306,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   ダウンロード量を同じ fixture で before/after 計測する。数値目標は実測前
   なのでこの設計では断定しない。
 
-## 9. 段階案
+## 10. 段階案
 
 **Phase 1 (推奨・今回の設計範囲)**
 - キャッシュ済み `converted_text` がある通常小説の Web UI EPUB ダウンロード。
@@ -259,13 +323,15 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   さらに増えるため Phase 1 の実測後。
 
 **Phase 2b: 変換結果をライブラリへ保存 (必要になった場合のみ)**
-- ブラウザ生成の EPUB / 変換テキストを S3 の隔離キーへアップロードし、
-  Worker がサイズ/SHA-256 を検証して atomic に公開・レコード更新・
-  `convert_failure` 更新・lease/journal 確定を行う。presigned **PUT**
-  ではなく制限付き POST policy など書込み境界を別途設計し、CORS に書込みを
-  追加する必要がある。今回の「GET の一時URLだけ」からは外れる。
+- ブラウザ生成の EPUB / 変換テキストを S3 の隔離キーへ direct multipart で
+  アップロードし、Worker finalize でサイズ/SHA-256 を検証して atomic に公開・
+  レコード更新・`convert_failure` 更新・lease/journal 確定を行う。
+  §6 の Dantalian 方式 (init → 8 MiB パート並列 PUT → complete → finalize) を
+  採用する。fatal でない失敗は abort / orphan 回収し、既存の公開境界を
+  迂回しない。CORS に `PUT` と `ExposeHeaders: ETag` の追加が必要になる。
+  Phase 1 の「GET の一時URLだけ」からは外れる。
 
-## 10. 代替案
+## 11. 代替案
 
 - **Worker 側のまま最適化を続ける**: 既定経路として維持・併用。既に S3
   並列読み出し ([s3-parallel-reads.md](s3-parallel-reads.md)) や D1 最適化を
@@ -281,7 +347,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   Phase 1 の入力は converted_text 1本 + 必要な挿絵なので、 per-object URL
   ページ発行で十分。帯域や RTT の実測で必要なら将来比較する。
 
-## 11. 検証計画 (実装時)
+## 12. 検証計画 (実装時)
 
 - **出力等価性**: 同じ小説・設定・画像で Worker 変換とブラウザ変換の EPUB を
   比較。バイト一致を必須にするか、少なくとも ZIP entry 順・全 XHTML/CSS/
@@ -300,7 +366,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
 - **ライセンス**: epub_wasm 成果物に GPL 通知・ソース提供 URL・第三者表示が
   含まれること、非GPL transfer artifact に混入しないことを検査する。
 
-## 12. 未決事項 (実装前に確認したいこと)
+## 13. 未決事項 (実装前に確認したいこと)
 
 1. 遅いのは **Web UI の EPUB ダウンロード** か、**キュー変換ジョブの保存** か。
    後者が主なら Phase 2b (書込み/確定) または Worker 最適化が先。
