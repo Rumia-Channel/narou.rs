@@ -33,6 +33,35 @@ pub(crate) fn collect_expired_stage_files(root: &Path) -> Result<()> {
     collect_expired_stage_files_with(root, |_, file| fs2::FileExt::try_lock_exclusive(file))
 }
 
+/// Process-wide throttle for the automatic stage-expiry sweep in
+/// `stage_stream`. An import stages one file at a time under a cleanup
+/// guard that keeps every key, so sweeping on every stage costs O(F^2)
+/// directory stats; expired stages (24h TTL) only need a periodic pass.
+/// Direct `collect_expired_stage_files` calls are never throttled.
+static LAST_STAGE_CLEANUP_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const STAGE_CLEANUP_INTERVAL_SECS: u64 = 60;
+
+fn stage_cleanup_due_at(last: u64, now: u64) -> bool {
+    last == 0 || now.saturating_sub(last) >= STAGE_CLEANUP_INTERVAL_SECS
+}
+
+fn claim_stage_cleanup_scan() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|age| age.as_secs())
+        .unwrap_or(0);
+    loop {
+        let last = LAST_STAGE_CLEANUP_SCAN.load(std::sync::atomic::Ordering::Relaxed);
+        if !stage_cleanup_due_at(last, now) { return false; }
+        if LAST_STAGE_CLEANUP_SCAN
+            .compare_exchange(last, now, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 fn stage_file_expired(metadata: &fs::Metadata) -> std::io::Result<bool> {
     Ok(metadata.modified()?.elapsed().is_ok_and(|age| {
         age.as_secs() > crate::platform::staging::STAGE_TTL_SECONDS as u64
@@ -1066,8 +1095,10 @@ impl AssetStore for NativeObjectStore {
 
     fn stage_stream<'a>(&'a self, stream: AssetStream) -> PlatformFuture<'a, Result<crate::platform::staging::StagedAsset>> {
         Box::pin(async move {
-            let this = self.clone();
-            run_blocking(move || collect_expired_stage_files(&this.root)).await?;
+            if claim_stage_cleanup_scan() {
+                let this = self.clone();
+                run_blocking(move || collect_expired_stage_files(&this.root)).await?;
+            }
             let stage=crate::platform::staging::stage(self, stream).await?;
             run_scoped_blocking(||self.save_verified_file(&stage.key,stage.size,&stage.sha256))?;Ok(stage)
         })
@@ -3264,6 +3295,14 @@ mod tests {
             assert_eq!(&bytes[size..], &[5; 19]);
             AssetStore::delete(&store, &stage.key).await.unwrap();
         });
+    }
+
+    #[test]
+    fn stage_cleanup_throttle_allows_first_and_interval_scans_only() {
+        assert!(stage_cleanup_due_at(0, 1_000));
+        assert!(!stage_cleanup_due_at(1_000, 1_059));
+        assert!(stage_cleanup_due_at(1_000, 1_060));
+        assert!(!stage_cleanup_due_at(2_000, 1_000), "clock skew must not force a scan");
     }
 
     #[test]

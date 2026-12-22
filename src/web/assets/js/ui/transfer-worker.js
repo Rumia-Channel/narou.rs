@@ -1144,10 +1144,17 @@ async function postAdvance(ctx) {
 }
 
 async function advanceUntil(ctx, wanted, label) {
+  // Seed from the status the caller (or the last POST/PUT) already adopted;
+  // only fetch when none is known. Each advance returns the next status, so
+  // the happy path is POST-only. Cancelling has no client-driven step, so
+  // that branch alone polls with a GET.
+  let status = ctx.status;
   for (;;) {
     throwIfAborted(ctx);
-    const status = adoptStatus(ctx, (await withRetry(ctx, () => apiRequest(ctx, sessionPath(ctx)),
-      { operation: '状態確認' })).body);
+    if (!status) {
+      status = adoptStatus(ctx, (await withRetry(ctx, () => apiRequest(ctx, sessionPath(ctx)),
+        { operation: '状態確認' })).body);
+    }
     const { state, next_action: next } = status;
     progress(ctx, { phase: label, state, nextAction: next, confirmed: status.confirmed_bytes,
       published: status.published_novels, error: status.error ? { message: String(status.error) } : null });
@@ -1155,9 +1162,9 @@ async function advanceUntil(ctx, wanted, label) {
     if (isTerminal(state)) {
       throw new TransferError(`session_${state}`, `転送状態: ${state}。${status.error || ''}`, { revision: ctx.revision });
     }
-    if (next === 'advance' || next === 'finalize_file') { await postAdvance(ctx); continue; }
+    if (next === 'advance' || next === 'finalize_file') { status = await postAdvance(ctx); continue; }
     if (state === 'paused') throw new TransferError('session_paused', '転送は一時停止しています。');
-    if (state === 'cancelling') { await sleep(500, ctx); continue; }
+    if (state === 'cancelling') { await sleep(500, ctx); status = null; continue; }
     throw new TransferError('protocol_error', `転送状態 ${state} の次の操作 ${next} を実行できません。`);
   }
 }
@@ -1580,10 +1587,18 @@ async function createImportSession(ctx, selection, wireSize, wireSha) {
  */
 async function driveImport(ctx, handle, spool, wireSize, wireSha) {
   let stale = false;
+  // Seed from the create/resume status; seal, advance, upload-batch and
+  // publish responses each adopt the next status, so they are reused
+  // directly instead of re-GETting the session after every POST/PUT. A
+  // fresh GET happens only when no status is known (initial entry) or
+  // after a plan_stale rejection forces a reconcile below.
+  let status = ctx.status;
   for (;;) {
     throwIfAborted(ctx);
-    const status = adoptStatus(ctx, (await withRetry(ctx, () => apiRequest(ctx, sessionPath(ctx)),
-      { operation: '状態確認' })).body);
+    if (!status) {
+      status = adoptStatus(ctx, (await withRetry(ctx, () => apiRequest(ctx, sessionPath(ctx)),
+        { operation: '状態確認' })).body);
+    }
     progress(ctx, { state: status.state, nextAction: status.next_action, confirmed: status.confirmed_bytes, published: status.published_novels });
     if (status.state === 'completed' || status.state === 'completed_with_errors') {
       const summary = summarizePlan(await collectPages(ctx, `${sessionPath(ctx)}/plan`));
@@ -1593,23 +1608,25 @@ async function driveImport(ctx, handle, spool, wireSize, wireSha) {
     if (status.state === 'receiving_manifest') {
       phase(ctx, 'manifest_upload', '取り込むファイルの一覧を送信しています…');
       await uploadManifest(ctx, spool, wireSize, status);
-      await sessionOperation(ctx, `${sessionPath(ctx)}/manifest/seal`, { size: wireSize.toString(), sha256: wireSha });
+      status = await sessionOperation(ctx, `${sessionPath(ctx)}/manifest/seal`, { size: wireSize.toString(), sha256: wireSha });
       await spool.close({ remove: true });
       continue;
     }
     if (status.next_action === 'advance' || status.next_action === 'finalize_file') {
       phase(ctx, status.state === 'publishing' ? 'publish' : 'planning',
         status.state === 'publishing' ? '作品をライブラリに保存しています…' : 'サーバーで取り込み内容を確認しています…');
-      await postAdvance(ctx);
+      status = await postAdvance(ctx);
       continue;
     }
     if (status.state === 'transferring') {
       const files = await collectPages(ctx, `${sessionPath(ctx)}/files`);
       ctx.uploadStats = await uploadFiles(ctx, handle, files);
-      adoptStatus(ctx, (await apiRequest(ctx, sessionPath(ctx))).body);
-      if (['advance', 'finalize_file'].includes(ctx.status.next_action)) continue;
+      // sendBatch adopted the status from the final PUT response (and kept
+      // the loop-entry status when nothing needed sending); reuse it.
+      status = ctx.status;
+      if (!status || ['advance', 'finalize_file'].includes(status.next_action)) continue;
       phase(ctx, 'ready', 'すべてのファイルが正しく届いたか確認しています…');
-      await sessionOperation(ctx, `${sessionPath(ctx)}/ready`);
+      status = await sessionOperation(ctx, `${sessionPath(ctx)}/ready`);
       continue;
     }
     if (status.state === 'ready') {
@@ -1623,10 +1640,11 @@ async function driveImport(ctx, handle, spool, wireSize, wireSha) {
         throw new TransferError('aborted', '取り込みを一時停止しました。送信済みのデータは残っています。');
       }
       try {
-        await sessionOperation(ctx, `${sessionPath(ctx)}/publish`, { plan_revision: summary.planRevision });
+        status = await sessionOperation(ctx, `${sessionPath(ctx)}/publish`, { plan_revision: summary.planRevision });
       } catch (error) {
         if (error.code !== 'plan_stale') throw error;
         stale = true;
+        status = null; // reconcile GET at loop top: ctx.status is pre-publish
       }
       continue;
     }
@@ -1923,11 +1941,17 @@ async function runExport(ctx, payload) {
     ctx.direction = 'exports'; ctx.ids = ids;
     await createExportSession(ctx, ids);
   }
-  let status;
+  // Seed from the create POST response or resumeIfPaused's adopted status;
+  // select/advance responses adopt the next status and are reused, so the
+  // happy path does not GET the session after each POST. The GET remains
+  // as the fallback initial fetch when no status is known.
+  let status = ctx.status;
   for (;;) {
     throwIfAborted(ctx);
-    status = adoptStatus(ctx, (await withRetry(ctx, () => apiRequest(ctx, sessionPath(ctx)),
-      { operation: '状態確認' })).body);
+    if (!status) {
+      status = adoptStatus(ctx, (await withRetry(ctx, () => apiRequest(ctx, sessionPath(ctx)),
+        { operation: '状態確認' })).body);
+    }
     if (status.state === 'released') {
       await requestUi(ctx, 'sink-abort', {});
       await ctx.store.remove(ctx.requestId);
@@ -1956,7 +1980,7 @@ async function runExport(ctx, payload) {
       ctx.policy = { profile: selection.profile, extra_roles: selection.extra_roles };
       const digest = await selectionDigest(selection.profile, selection.extra_roles, catalogRevision, items);
       phase(ctx, 'select', '書き出すファイルを確認しています…');
-      await sessionOperation(ctx, `${sessionPath(ctx)}/select`, { profile: selection.profile,
+      status = await sessionOperation(ctx, `${sessionPath(ctx)}/select`, { profile: selection.profile,
         extra_roles: selection.extra_roles, catalog_revision: catalogRevision, selection_digest: digest });
       continue;
     }
@@ -1964,7 +1988,7 @@ async function runExport(ctx, payload) {
       phase(ctx, status.state === 'cataloguing' ? 'catalog' : 'prepare',
         status.state === 'cataloguing' ? '書き出せるファイルを調べています…' : '選んだファイルを書き出す準備をしています…');
       progress(ctx, { state: status.state, nextAction: status.next_action, confirmed: status.confirmed_bytes, published: status.published_novels });
-      await postAdvance(ctx); continue;
+      status = await postAdvance(ctx); continue;
     }
     throw new TransferError('protocol_error', `書き出し状態 ${status.state}/${status.next_action} を処理できません。`);
   }

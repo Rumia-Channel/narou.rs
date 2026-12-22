@@ -1175,7 +1175,9 @@ impl WorkerRuntime {
     }
 }
 
-/// Transfer decisions and byte reads always use primary-bound, uncached stores.
+/// Transfer decisions and byte reads always use primary-bound stores.
+/// Site definitions are the one deliberate exception: they use the read
+/// APIs' 30 second isolate cache (see the `load_site_settings` call below).
 /// This lightweight composition does not require queue bindings.
 pub(crate) async fn build_transfer_service(env: &Env) -> std::result::Result<(narou_rs::application::transfer::TransferService,narou_rs::application::transfer::AuthScope,Arc<crate::transfer::journal::D1TransferJournal>),narou_rs::application::transfer::TransferError> {
     use narou_rs::application::transfer::{AuthScope,TransferBuildInfo,TransferError,TransferService};
@@ -1186,11 +1188,27 @@ pub(crate) async fn build_transfer_service(env: &Env) -> std::result::Result<(na
     let stage = stores.stage_store.map(|store| store as Arc<dyn TransferStageStore>);
     let journal=Arc::new(crate::transfer::journal::D1TransferJournal::new(db.clone()));
     let candidate=crate::content_store::nonce().map_err(|e|TransferError::Platform{message:e.to_string()})?;
-    db.prepare("INSERT OR IGNORE INTO app_state(scope,key,value_json,value_yaml) VALUES('inv','transfer_library_id',?,?)").bind(&[serde_json::to_string(&candidate).map_err(|e|TransferError::Platform{message:e.to_string()})?.into(),candidate.into()]).map_err(error)?.run().await.map_err(error)?;
-    let id=db.prepare("SELECT value_json FROM app_state WHERE scope='inv' AND key='transfer_library_id'").first::<String>(Some("value_json")).await.map_err(error)?.ok_or_else(||TransferError::Platform{message:"library transfer identity is missing".into()})?;
+    // INSERT OR IGNORE + SELECT in one D1 batch round trip: the batch is
+    // transactional, so the SELECT always observes the insert's effect
+    // (exactly one of the two rows, ours or a pre-existing identity).
+    #[derive(Deserialize)]
+    struct LibraryIdRow { value_json: String }
+    let insert=db.prepare("INSERT OR IGNORE INTO app_state(scope,key,value_json,value_yaml) VALUES('inv','transfer_library_id',?,?)").bind(&[serde_json::to_string(&candidate).map_err(|e|TransferError::Platform{message:e.to_string()})?.into(),candidate.into()]).map_err(error)?;
+    let select=db.prepare("SELECT value_json FROM app_state WHERE scope='inv' AND key='transfer_library_id'");
+    let results=db.batch(vec![insert,select]).await.map_err(error)?;
+    crate::d1_repository::ensure_batch_success(&results).map_err(|e|TransferError::Platform{message:e.to_string()})?;
+    let id=results.get(1).ok_or_else(||TransferError::Platform{message:"library transfer identity is missing".into()})?.results::<LibraryIdRow>().map_err(error)?.into_iter().next().ok_or_else(||TransferError::Platform{message:"library transfer identity is missing".into()})?.value_json;
     let scope=AuthScope{library_id:serde_json::from_str(&id).map_err(|e|TransferError::Platform{message:e.to_string()})?,principal:"admin".into()};
     let key=crate::secrets::require(env,"NAROU_RS_LOGIN_KEY").await.map_err(error)?;
-    let sites=crate::bundled_sites::load_site_settings_uncached(&stores.objects).await.map_err(|e|TransferError::Platform{message:e.to_string()})?;
+    // Same 30s isolate cache as the read APIs: naively this cost a D1
+    // list plus every user YAML read on *every* transfer request, which
+    // dominated small advance/upload calls. `sites.rs` invalidates the
+    // cache on same-isolate writes; a definition changed through another
+    // isolate (or out-of-band) is picked up within the 30s TTL, which is
+    // the documented tradeoff in `bundled_sites.rs`. The transfer backend
+    // only consults sites at publication time (URL matching / attribute
+    // classification), never for byte identity or session admission.
+    let sites=crate::bundled_sites::load_site_settings(&stores.objects).await.map_err(|e|TransferError::Platform{message:e.to_string()})?;
     let backend=Arc::new(crate::transfer::backend::WorkerTransferBackend::new(db,journal.clone(),stores.objects,stores.assets,stage,key.into_bytes(),sites));
     let build_id=option_env!("NAROU_TRANSFER_BUILD_ID").filter(|id|id.len()==64&&id.bytes().all(|b|b.is_ascii_hexdigit())).map(str::to_owned);
     let build=TransferBuildInfo{wasm_build_id:build_id,abi_version:option_env!("NAROU_TRANSFER_ABI_VERSION").filter(|id|*id=="2").map(str::to_owned)};

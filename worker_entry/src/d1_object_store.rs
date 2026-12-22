@@ -436,7 +436,12 @@ impl D1ObjectStore {
 
     pub(crate) async fn writer_for_key(&self,key:&ObjectKey)->Result<Option<WriteFence>>{
         if narou_rs::platform::is_reserved_key(key){return Ok(None);}
-        let prefix=self.prepare("SELECT prefix FROM (SELECT prefix FROM novel_access_gates UNION SELECT prefix FROM novel_gate_bindings) WHERE ?1=prefix OR substr(?1,1,length(prefix)+1)=prefix||'/' ORDER BY length(prefix) DESC LIMIT 1",vec![key.as_ref().into()])?.first::<String>(Some("prefix")).await.map_err(worker_error)?;
+        // The key's ancestors are exactly the prefixes the old substr
+        // predicate matched (`key = prefix`, or `prefix || '/'` leads the
+        // key), so this IN lookup seeks each prefix index instead of
+        // scanning every gate and binding row per object write/delete.
+        let ancestors=crate::d1_repository::ancestors(key.as_ref())?;
+        let prefix=self.prepare("SELECT prefix FROM (SELECT prefix FROM novel_access_gates UNION SELECT prefix FROM novel_gate_bindings) WHERE prefix IN (SELECT value FROM json_each(?1)) ORDER BY length(prefix) DESC LIMIT 1",vec![ancestors.into()])?.first::<String>(Some("prefix")).await.map_err(worker_error)?;
         match prefix{Some(prefix)=>self.capture_writer(&ObjectPrefix::new(prefix)?).await.map(Some),None=>Ok(None)}
     }
     pub async fn transfer_reference(&self,key:&ObjectKey)->Result<Option<TransferReference>>{

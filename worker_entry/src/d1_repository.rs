@@ -370,6 +370,12 @@ impl D1NovelRepository {
             )?);
         }
         let count_statement = |filter: &NovelFilter| {
+            // `NovelFilter::all()` has no hidden/exclusion terms, so an
+            // unrestricted count is the maintained total; restricted
+            // filters (including hidden-state exclusions) count for real.
+            if filter.is_unrestricted() {
+                return primary.prepare(TOTAL_COUNT_SQL, vec![]);
+            }
             let SqlQuery { sql, binds } = novel_query::count_sql(filter, |bind| bind);
             primary.prepare(&sql, binds)
         };
@@ -686,7 +692,13 @@ impl NovelRepository for D1NovelRepository {
     }
 
     fn count<'a>(&'a self, filter: &'a NovelFilter) -> PlatformFuture<'a, Result<u64>> {
-        let SqlQuery { sql, binds } = novel_query::count_sql(filter, |bind| bind);
+        // Unrestricted means every novel, so the maintained total is exact;
+        // any restricted filter keeps its real COUNT(*).
+        let SqlQuery { sql, binds } = if filter.is_unrestricted() {
+            SqlQuery { sql: TOTAL_COUNT_SQL.to_string(), binds: Vec::new() }
+        } else {
+            novel_query::count_sql(filter, |bind| bind)
+        };
         Box::pin(async move {
             let statement = self.prepare(&sql, binds)?;
             let row = statement
@@ -877,6 +889,12 @@ impl D1FreezeStore {
 }
 
 const FROZEN_IDS_SQL: &str = "SELECT novel_id AS id FROM frozen_novels ORDER BY novel_id";
+
+/// Exact all-novels total from the single-row counter migration 0026
+/// maintains with insert/delete triggers. Only unrestricted filters may
+/// use it (see `NovelFilter::is_unrestricted`); filtered counts keep
+/// their real `COUNT(*)`.
+const TOTAL_COUNT_SQL: &str = "SELECT total AS count FROM novel_total_count WHERE id=1";
 
 /// isolate ごとの凍結 ID キャッシュ。一覧の描画や検索のたびに読んでいた
 /// ため (1 回 = D1 往復 1 回)、書き込み側 (`set_frozen`) で即時無効化し、

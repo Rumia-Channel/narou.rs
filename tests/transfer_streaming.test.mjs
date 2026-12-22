@@ -35,7 +35,7 @@ function workerHarness() {
   });
   // Only the module loader is injected; production control flow and codec ABI checks run unchanged.
   vm.runInContext(workerSource.replace(/^export /gm, '').replace('await import(manifest.glue_url)', 'await loadGlue(manifest.glue_url)'), scope);
-  h.api = vm.runInContext('({ LIMITS, MANIFEST_FILE_ID, ByteSpool, SessionStore, encodeRecord, decodeFrames, BatchBuilder, canonicalSelection, summarizeCatalog, selectionDigest, adoptStatus, initWorker, runImport, runExport, runCommand, handleMessage, uploadFiles, uploadManifest, sendBatch, sessionOperation, recoverCreation, restoreSessionRecord, pendingSessions, discardSession, resolvePending, readBoundedBody, createExportReader, createImportSession })', scope);
+  h.api = vm.runInContext('({ LIMITS, MANIFEST_FILE_ID, ByteSpool, SessionStore, encodeRecord, decodeFrames, BatchBuilder, canonicalSelection, summarizeCatalog, selectionDigest, adoptStatus, initWorker, runImport, runExport, runCommand, handleMessage, uploadFiles, uploadManifest, sendBatch, sessionOperation, recoverCreation, restoreSessionRecord, pendingSessions, discardSession, resolvePending, readBoundedBody, createExportReader, createImportSession, advanceUntil, driveImport })', scope);
   h.ctx = { limits: { ...h.api.LIMITS }, abort: false, abortListeners: new Set(), controller: new AbortController(),
     store: new h.api.SessionStore(null), pendingUi: new Map(), uiSequence: 0, codec: { build_id: 'test-build' },
     capabilities: { protocol_version: 2, build: { wasm_build_id: 'test-build', abi_version: '2' },
@@ -348,6 +348,8 @@ test('S3 manifest waits for finalization before seal, including a paused full pr
     assert.equal(uploads, resumed ? 0 : 1);
     assert.equal(steps, 2);
     assert.equal(h.ctx.status.next_action, 'upload');
+    assert.equal(h.requests.filter(({ init }) => init.method === 'GET').length, 0,
+      'finalization advances reuse the PUT/POST-returned status without a session GET');
     await spool.close();
   }
 });
@@ -467,6 +469,8 @@ test('export waits for selection before snapshot and for sink ACK before fetchin
   assert.equal(h.requests.some(({ url }) => url.endsWith('/complete')), false);
   sink.resolve(); const result = await done;
   assert.equal(result.state, 'released'); assert.equal(h.requests.filter(({ url }) => url.includes('/batches/')).length, 2);
+  assert.equal(h.requests.filter(({ url }) => url.endsWith('/exports/session')).length, 0,
+    'create/select/advance responses provide the status; no redundant session GET');
 });
 
 for (const action of ['pause', 'cancel']) {
@@ -502,6 +506,136 @@ for (const action of ['pause', 'cancel']) {
   });
 }
 
+test('advanceUntil reuses POST-returned statuses with no session GETs on the happy path', async () => {
+  const h = workerHarness();
+  Object.assign(h.ctx, { direction: 'exports', sessionId: 'session', requestId: 'request', secretHeader: 'secret' });
+  h.api.adoptStatus(h.ctx, status(h, { direction: 'export', state: 'cataloguing', revision: '1', next_action: 'advance', operation_id: 'op-1' }));
+  let rev = 1, advances = 0; const sentOps = [];
+  h.fetch = async (_url, init) => {
+    assert.equal(init.method, 'POST'); advances += 1; sentOps.push(JSON.parse(init.body).operation_id); rev += 1;
+    const done = advances === 3;
+    return json(status(h, { direction: 'export', state: done ? 'selecting' : 'cataloguing', revision: String(rev),
+      next_action: done ? 'select' : 'advance', operation_id: done ? null : `op-${rev}` }));
+  };
+  const result = await h.api.advanceUntil(h.ctx, (state) => state === 'selecting', 'catalog');
+  assert.equal(result.state, 'selecting'); assert.equal(advances, 3);
+  assert.deepEqual(sentOps, ['op-1', 'op-2', 'op-3']);
+  assert.equal(h.requests.filter(({ init }) => init.method === 'GET').length, 0);
+});
+
+test('advanceUntil keeps its initial GET when no status is known', async () => {
+  const h = workerHarness();
+  Object.assign(h.ctx, { direction: 'exports', sessionId: 'session', requestId: 'request', secretHeader: 'secret' });
+  assert.equal(h.ctx.status, null);
+  let gets = 0, advances = 0;
+  h.fetch = async (_url, init) => {
+    if (init.method === 'GET') { gets += 1; return json(status(h, { direction: 'export', state: 'cataloguing', revision: '1', next_action: 'advance', operation_id: 'op-1' })); }
+    advances += 1;
+    return json(status(h, { direction: 'export', state: 'selecting', revision: '2', next_action: 'select', operation_id: null }));
+  };
+  const result = await h.api.advanceUntil(h.ctx, (state) => state === 'selecting', 'catalog');
+  assert.equal(result.state, 'selecting'); assert.equal(gets, 1); assert.equal(advances, 1);
+});
+
+test('advanceUntil polls cancelling sessions with GETs and throws on paused status without requests', async () => {
+  const h = workerHarness();
+  Object.assign(h.ctx, { direction: 'exports', sessionId: 'session', requestId: 'request', secretHeader: 'secret' });
+  h.api.adoptStatus(h.ctx, status(h, { direction: 'export', state: 'cancelling', revision: '1', next_action: 'none', operation_id: null }));
+  let gets = 0;
+  h.fetch = async () => { gets += 1; const done = gets === 2;
+    return json(status(h, { direction: 'export', state: done ? 'cancelled' : 'cancelling', revision: String(1 + gets), next_action: 'none', operation_id: null })); };
+  const result = await h.api.advanceUntil(h.ctx, (state) => state === 'cancelled', 'cancel');
+  assert.equal(result.state, 'cancelled'); assert.equal(gets, 2);
+
+  const paused = workerHarness();
+  Object.assign(paused.ctx, { direction: 'exports', sessionId: 'session', requestId: 'request', secretHeader: 'secret' });
+  paused.api.adoptStatus(paused.ctx, status(paused, { direction: 'export', state: 'paused', revision: '1', next_action: 'none', operation_id: null }));
+  await assert.rejects(paused.api.advanceUntil(paused.ctx, (state) => state === 'selecting', 'catalog'), (error) => error.code === 'session_paused');
+  assert.equal(paused.requests.length, 0);
+});
+
+for (const { seeded, afterUpload, publishStale = false } of [{ seeded: false, afterUpload: 'advance' }, { seeded: true, afterUpload: 'ready' }, { seeded: true, afterUpload: 'advance', publishStale: true }]) {
+  test(`driveImport reuses POST/PUT statuses (seeded=${seeded}, upload->${afterUpload}, publishStale=${publishStale}) with no per-step session GET`, async () => {
+    const h = workerHarness();
+    const manifestBytes = new TextEncoder().encode('mani'), fileBytes = new TextEncoder().encode('wxyz'), fileSha = hash(fileBytes);
+    Object.assign(h.ctx, { direction: 'imports', sessionId: 'session', requestId: 'request', secretHeader: 'secret',
+      createRequest: { manifest_sha256: hash(manifestBytes) } });
+    const st = (fields) => status(h, fields);
+    const seed = () => st({ state: 'receiving_manifest', revision: '1', next_action: 'upload', operation_id: null,
+      manifest_confirmed_bytes: '0', manifest_next_chunk_index: 0 });
+    if (seeded) h.api.adoptStatus(h.ctx, seed());
+    let rev = 1, advanceCalls = 0, planGets = 0, sessionGets = 0, publishCalls = 0;
+    const nextRev = () => String(++rev);
+    const expectedOps = afterUpload === 'advance' ? ['op-finalize', 'op-plan', 'op-after-upload', 'op-publish'] : ['op-finalize', 'op-plan', 'op-publish'];
+    const fileItem = { file_id: 0, manifest_file_index: 0, size: '4', sha256: fileSha, state: 'pending',
+      upload_required: true, confirmed_bytes: '0', next_chunk_index: 0, confirmed_prefix_sha256: '' };
+    h.ctx.wasm = { stream_entry: async (_handle, id, offset, prefixSha, write) => {
+      assert.equal(id, 0); assert.equal(offset, '0'); assert.equal(prefixSha, null); await write(fileBytes);
+      return JSON.stringify({ emitted: '4', file_size: '4', sha256: fileSha }); } };
+    h.ui = async (name) => { assert.equal(name, 'plan-confirm'); return true; };
+    h.fetch = async (url, init) => {
+      const path = url.replace('/api/transfer/v2', '');
+      if (init.method === 'GET' && path === '/imports/session') { sessionGets += 1;
+        if (!seeded && sessionGets === 1) return json(seed());
+        return json(st({ state: 'ready', revision: nextRev(), next_action: 'none', operation_id: null, plan_revision: 'plan2' })); }
+      if (path === '/imports/session/manifest/chunks/0') {
+        const [record] = h.api.decodeFrames(init.body);
+        return json({ receipts: [receipt(record, 4)], failure: null,
+          status: st({ state: 'receiving_manifest', revision: nextRev(), next_action: 'finalize_file', operation_id: 'op-finalize', manifest_confirmed_bytes: '4', manifest_next_chunk_index: 1 }) });
+      }
+      if (path.endsWith('/manifest/seal')) { assert.equal(init.headers['if-match'], '"3"');
+        return json(st({ state: 'planning', revision: nextRev(), next_action: 'advance', operation_id: 'op-plan' })); }
+      if (path.endsWith('/advance')) {
+        assert.equal(JSON.parse(init.body).operation_id, expectedOps[advanceCalls]); advanceCalls += 1;
+        if (advanceCalls === 1) return json(st({ state: 'receiving_manifest', revision: nextRev(), next_action: 'upload', operation_id: null, manifest_confirmed_bytes: '4', manifest_next_chunk_index: 1 }));
+        if (advanceCalls === 2) return json(st({ state: 'transferring', revision: nextRev(), next_action: 'upload', operation_id: null }));
+        if (afterUpload === 'advance' && advanceCalls === 3) return json(st({ state: 'ready', revision: nextRev(), next_action: 'none', operation_id: null, plan_revision: 'plan1' }));
+        return json(st({ state: 'completed', revision: nextRev(), next_action: 'none', operation_id: null }));
+      }
+      if (path.endsWith('/files')) return json({ items: [fileItem], next_cursor: null });
+      if (path.endsWith('/chunks')) {
+        const [record] = h.api.decodeFrames(init.body, h.ctx.limits); assert.equal(record.header.final, true);
+        return json({ receipts: [receipt(record, 4)], failure: null,
+          status: st({ state: 'transferring', revision: nextRev(), next_action: afterUpload === 'advance' ? 'advance' : 'none',
+            operation_id: afterUpload === 'advance' ? 'op-after-upload' : null, confirmed_bytes: '4' }) });
+      }
+      if (path.endsWith('/ready')) { assert.equal(init.headers['if-match'], '"6"');
+        return json(st({ state: 'ready', revision: nextRev(), next_action: 'none', operation_id: null, plan_revision: 'plan1' })); }
+      if (path.endsWith('/plan')) { planGets += 1;
+        if (planGets === 1) return json({ items: [], next_cursor: null, plan_revision: 'plan1' });
+        if (publishStale && planGets === 2) return json({ items: [], next_cursor: null, plan_revision: 'plan2' });
+        return json({ items: [{ title: 'work', action: 'create', receipt: { outcome: 'created' } }], next_cursor: null, plan_revision: publishStale ? 'plan2' : 'plan1' }); }
+      if (path.endsWith('/publish')) { publishCalls += 1;
+        assert.equal(init.headers['if-match'], publishCalls === 1 ? '"7"' : '"8"');
+        assert.equal(JSON.parse(init.body).plan_revision, publishCalls === 1 ? 'plan1' : 'plan2');
+        if (publishStale && publishCalls === 1) return json({ error: { code: 'plan_stale', message: 'stale plan', retryable: false }, revision: String(rev) }, 409);
+        return json(st({ state: 'publishing', revision: nextRev(), next_action: 'advance', operation_id: 'op-publish' })); }
+      throw new Error(`Unexpected ${init.method} ${path}`);
+    };
+    const spool = new h.api.ByteSpool(); await spool.append(manifestBytes); await spool.finalize();
+    const result = await h.api.driveImport(h.ctx, 1, spool, 4n, hash(manifestBytes));
+    assert.equal(result.state, 'completed'); assert.equal(result.counts.create, 1);
+    assert.equal(result.uploaded.files, 1); assert.equal(result.uploaded.bytes, '4');
+    const sequence = h.requests.map(({ url, init }) => `${init.method} ${url.replace('/api/transfer/v2', '')}`);
+    assert.deepEqual(sequence, [
+      ...(seeded ? [] : ['GET /imports/session']),
+      'PUT /imports/session/manifest/chunks/0',
+      'POST /imports/session/advance',
+      'POST /imports/session/manifest/seal',
+      'POST /imports/session/advance',
+      'GET /imports/session/files',
+      'PUT /imports/session/chunks',
+      ...(afterUpload === 'advance' ? ['POST /imports/session/advance'] : ['POST /imports/session/ready']),
+      'GET /imports/session/plan',
+      'POST /imports/session/publish',
+      ...(publishStale ? ['GET /imports/session', 'GET /imports/session/plan', 'POST /imports/session/publish'] : []),
+      'POST /imports/session/advance',
+      'GET /imports/session/plan',
+    ]);
+    assert.equal(sequence.filter((entry) => entry === 'GET /imports/session').length, (seeded ? 0 : 1) + (publishStale ? 1 : 0),
+      'only the initial GET (when unseeded) fetches the session; every later status comes from a POST/PUT response');
+  });
+}
 test('authentication retry keeps the session and binary record identity unchanged', async () => {
   const h = workerHarness(); Object.assign(h.ctx, { direction: 'imports', sessionId: 'session', requestId: 'request', secretHeader: 'secret' });
   const builder = new h.api.BatchBuilder(); builder.addRecord({ file_id: 0, chunk_index: 0, final: true, sha256: emptyHash }, new Uint8Array());
