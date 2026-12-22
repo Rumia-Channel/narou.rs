@@ -622,6 +622,72 @@ mod tests {
     }
 
     #[test]
+    fn unpublished_creation_releases_its_generation_across_native_storage_modes() {
+        let _global = crate::test_support::global_state_guard();
+        for (mode, compat) in [("yaml", false), ("yaml", true), ("sqlite", false), ("sqlite", true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let _cwd = crate::test_support::set_current_dir_for_test(temp.path());
+            std::fs::create_dir(temp.path().join(".narou")).unwrap();
+            std::fs::write(temp.path().join(".narou/storage-backend"), mode).unwrap();
+            std::fs::write(
+                temp.path().join(".narou/local_setting.yaml"),
+                format!("narou-compat: {compat}\n"),
+            ).unwrap();
+            let _database = DatabaseGuard(db::DATABASE.lock().take());
+            db::init_database().unwrap();
+            let state = crate::native::sqlite::state::active_for(&temp.path().join(".narou"));
+            assert_eq!(state.is_some(), mode == "sqlite", "{mode} compat={compat}");
+            if let Some(state) = &state {
+                assert_eq!(state.compat_now(), compat, "{mode} must observe its configured metadata authority");
+            }
+            let repository = NativeNovelRepository::new();
+            let stores = crate::native::object_store::NativeStores::for_current_root().unwrap();
+            let reservation = crate::native::materialization::block_on(repository.allocate_id()).unwrap();
+            let (id, generation) = (reservation.id(), reservation.generation());
+            let keys = crate::platform::NovelObjectKeys::new("Example", "book-1", false).unwrap();
+            let mut write = crate::native::materialization::block_on(
+                crate::application::novel_access::NovelWriteGuard::capture_for(
+                    &stores.objects, Some(&stores.assets), &keys,
+                ),
+            ).unwrap();
+            write.retain_reservation(&reservation).unwrap();
+            crate::native::materialization::block_on(
+                repository.reserve_create(write.fence(), &reservation, "https://example.com/1/"),
+            ).unwrap();
+            // A failed download before publication returns only the ID reservation.
+            // Empty owned namespaces retire their gate first; startup recovery then
+            // finishes the deferred teardown and ledger release.
+            crate::native::materialization::block_on(repository.release_id(reservation))
+                .unwrap_or_else(|error| panic!("{mode} compat={compat}: {error}"));
+            drop(write);
+            crate::native::application::recover_removals().unwrap();
+            if let Some(state) = &state {
+                let conn = state.conn();
+                let conn = conn.lock();
+                let available: i64 = conn.query_row(
+                    "SELECT available FROM novel_id_reservations WHERE id=?1 AND generation=?2",
+                    (id.0, generation), |row| row.get(0),
+                ).unwrap();
+                assert_eq!(available, 1, "recovered SQLite claim must be reusable");
+                let liveness: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM native_id_liveness WHERE allocator='sqlite' AND novel_id=?1",
+                    [id.0], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(liveness, 0, "recovered creation must not remain an abandoned liveness owner");
+                let claims: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM native_transfer_target_claims WHERE owner_kind='ordinary' AND novel_id=?1",
+                    [id.0], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(claims, 0, "recovered creation must no longer claim its namespace");
+            }
+            let next = crate::native::materialization::block_on(repository.allocate_id()).unwrap();
+            assert_eq!(next.id(), id, "{mode} compat={compat}: released ID returns to the pool");
+            assert!(next.generation() > generation, "{mode} compat={compat}: stale generation cannot be reused");
+            crate::native::materialization::block_on(repository.release_id(next)).unwrap();
+        }
+    }
+
+    #[test]
     fn metadata_page_native_uses_atomic_snapshot_without_leases_across_all_modes() {
         let _global = crate::test_support::global_state_guard();
         for (mode, compat) in [("yaml", false), ("yaml", true), ("sqlite", true), ("sqlite", false)] {
