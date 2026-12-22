@@ -5,6 +5,9 @@
 develop) のブラウザ EPUB 変換 API / wasm は実装・検証済みです。以下の仕様に従って
 Dantalian の Web 小説 (narou.rs) 直接連携を対応させてください。
 
+参照する narou.rs 側実装: develop commit b1a8e673 (feature commit 3767d52d)。
+正本仕様: C:/Users/rumia/Desktop/APP/Rust/narou.rs/docs/browser-epub-api.md
+
 まず Dantalian の AGENTS.md と既存のテスト規約を確認し、ブランチ・作業ツリー
 (Dantalian には未追跡の .wrangler/ がある) を汚さないこと。narou.rs 側のファイルは
 編集しない。不明点が残る場合は実装前に Lead へ質問すること。
