@@ -492,7 +492,7 @@ impl SettingsService {
                 name: name.to_string(),
                 scope: SettingScope::Global,
                 value: global.get(*name).cloned(),
-                default_value: None,
+                default_value: crate::setting_info::default_global_setting_value(name),
                 var_type: info.var_type,
                 help: info.help.to_string(),
                 select_keys: info.select_keys.clone(),

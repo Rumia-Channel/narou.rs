@@ -59,6 +59,15 @@ pub fn default_local_setting_value(name: &str) -> Option<serde_yaml::Value> {
     }
 }
 
+/// Default values for global-scope settings that have a meaningful default
+/// when not stored (currently only the browser EPUB conversion switch).
+pub fn default_global_setting_value(name: &str) -> Option<serde_yaml::Value> {
+    match name {
+        "convert.browser-epub" => Some(serde_yaml::Value::Bool(true)),
+        _ => None,
+    }
+}
+
 impl SettingVariables {
     pub fn get(&self, name: &str) -> Option<&VarInfo> {
         for (n, info) in &self.local {
@@ -191,6 +200,7 @@ pub fn tab_for_setting(name: &str) -> Option<&'static str> {
         | "self-update.variant"
         | "convert.epub-engine"
         | "convert.epub-font"
+        | "convert.browser-epub"
         | "over18" => Some("global"),
 
         _ => None,
@@ -1165,6 +1175,13 @@ pub fn setting_variables() -> SettingVariables {
             sel(
                 "EPUB の本文フォント。auto: 濁点注記のある小説だけ濁点フォント (DMincho) を使う / always: 常に DMincho を埋め込んで本文を組む (Reader が全角スペース等を描けない場合の回避策)",
                 vec!["auto", "always"],
+            ),
+        ),
+        (
+            "convert.browser-epub",
+            vis(
+                VarType::Boolean,
+                "ブラウザでの EPUB 作成 (Worker の browser-epub plan API) を有効にする (既定 true)。false にすると plan は browser_epub_disabled を返し、各クライアントは従来の Worker 側 EPUB 生成へフォールバックする",
             ),
         ),
         (

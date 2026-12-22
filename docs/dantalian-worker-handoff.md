@@ -132,7 +132,11 @@ browser-epub-api.md §5 が正。要点:
 ### 4.1 設定
 
 - 新規グローバル設定 narou.browser_epub (true/false、既定 false) を追加。
-  narou.rs 側に別の有効化トグルは無い (plan の supported がサーバー側判定)。
+- narou.rs 側にも Web UI の Global タブ / GET・POST /api/global_setting で変更できる
+  グローバル設定 convert.browser-epub (boolean、既定 true) があり、OFF にすると
+  plan が supported:false / fallback_reason:"browser_epub_disabled" を返す。
+  Dantalian の設定と narou.rs の設定の両方が有効なときだけブラウザ変換を使い、
+  どちらかが OFF なら従来の 302 EPUB にフォールバックする (エラー画面にしない)。
 - 変更箇所: src/narou.rs (Config/Connection に browser_epub を追加。
   Connection JSON に browser_epub: bool を返す)、src/api/settings.rs と
   worker/src/settings_api.rs (allowlist と "true"/"false" 検証)、

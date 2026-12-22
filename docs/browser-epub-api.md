@@ -27,6 +27,20 @@ unsupported_platform を返す (既存の Worker EPUB へフォールバック)�
 
 ## 2. エンドポイント (v1 / v2 / read v1)
 
+### 2.0 ON/OFF 設定 (Web UI Global タブ)
+
+- グローバル設定 `convert.browser-epub` (Boolean、既定 true) を Web UI の
+  「設定 → Global」タブ (GET/POST `/api/global_setting`) から変更できる。
+- false にすると Worker の plan API は supported:false、fallback_reason
+  `browser_epub_disabled` を返し、入力の presign も engine 参照も行わない。
+  各クライアントは従来の Worker EPUB 取得へフォールバックする。
+- plan は設定を毎回 fresh に読む (30秒キャッシュ越しに読まない) ため、保存直後
+  から挙動が切り替わる。Native の plan API は元々 unsupported_platform。
+- Dantalian 側の `narou.browser_epub` はクライアント側のオプトイン設定で、
+  narou.rs の convert.browser-epub とは独立。両方有効なときだけ使う。
+- グローバル設定のデフォルト表示のため、`default_global_setting_value` で
+  convert.browser-epub の既定値 true を Web UI に返す。
+
 すべて GET / HEAD のみ。カスタムリクエストヘッダー不要。
 
 | パス | 認証 | CORS | 備考 |
@@ -109,9 +123,9 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 
 - schema_version: DTO スキーマ番号 (現在 1)。一致しなければフォールバック。
 - supported / fallback_reason: false の理由。既知の理由:
-  virtual_not_supported, custom_order, keep_txt_off, engine_unavailable,
-  s3_unavailable, text_not_s3, illustrations_not_s3, not_cached,
-  illustration_limit。未知の理由もフォールバックとして扱う。
+  browser_epub_disabled, virtual_not_supported, custom_order, keep_txt_off,
+  engine_unavailable, s3_unavailable, text_not_s3, illustrations_not_s3,
+  not_cached, illustration_limit。未知の理由もフォールバックとして扱う。
 - engine: ビルド済み wasm-bindgen artifact。loader_url/wasm_url は ?v=build_id
   付きで Worker の静的アセットから配信される。loader_sha256 / wasm_sha256 は
   取得後のハッシュ検証に使う。build_id は artifact のビルド入力と worker

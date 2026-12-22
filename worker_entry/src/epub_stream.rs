@@ -348,6 +348,11 @@ pub(crate) async fn browser_epub_plan_response(
             narou_rs::application::epub_order::load(access.read().map_err(stream_error)?, &keys),
         );
         let order = order.map_err(stream_error)?;
+        // Web UI のグローバル設定 (既定 true)。OFF なら plan を発行せず、
+        // クライアントは従来の Worker EPUB 生成へフォールバックする。
+        if !narou_rs::setting_core::browser_epub_enabled(&global_map, true) {
+            return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("browser_epub_disabled"));
+        }
         if let Some(reason) = cached_lane_fallback(is_virtual, order.is_some(), crate::convert::keep_converted_text_with(&local_map)) {
             return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(reason));
         }

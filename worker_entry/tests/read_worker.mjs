@@ -1941,6 +1941,41 @@ try {
         assert.deepEqual(normalizeEntry(name, bytes), normalizeEntry(name, workerEntries.get(name)), `EPUB entry differs: ${name}`);
       }
 
+      // Web UI global setting exposes the browser EPUB switch (default true)
+      // and turning it off through /api/global_setting stops plan issuance.
+      const viewResponse = await admin(reader.base, '/api/global_setting');
+      await expectStatus(viewResponse, 200, 'global setting view');
+      const view = await viewResponse.json();
+      const toggle = view.settings.find((item) => item.name === 'convert.browser-epub');
+      assert(toggle, 'convert.browser-epub must be present in the Web UI settings view');
+      assert.equal(toggle.scope, 'global');
+      assert.equal(toggle.tab, 'global');
+      assert.equal(toggle.var_type, 'boolean');
+      assert.equal(toggle.default_value, true, 'browser EPUB toggle defaults to true');
+      const postSetting = async (value) => {
+        const response = await admin(writer.base, '/api/global_setting', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ settings: { 'convert.browser-epub': value } }),
+        });
+        await expectStatus(response, 200, 'POST /api/global_setting browser toggle');
+        const body = await response.json();
+        assert.equal(body.success, true, JSON.stringify(body));
+        assert.equal(body.settings['convert.browser-epub'], value);
+      };
+      const planPath = '/api/read/v1/novels/' + PLAIN.id + '/browser-epub/plan';
+      await postSetting(false);
+      const switchedOff = await admin(reader.base, planPath);
+      await expectStatus(switchedOff, 200, 'browser EPUB disabled by Web UI setting');
+      const switchedOffBody = await switchedOff.json();
+      assert.equal(switchedOffBody.supported, false);
+      assert.equal(switchedOffBody.fallback_reason, 'browser_epub_disabled');
+      assert.equal(switchedOffBody.plan, undefined);
+      await postSetting(true);
+      const switchedOn = await admin(reader.base, planPath);
+      await expectStatus(switchedOn, 200, 'browser EPUB re-enabled by Web UI setting');
+      assert.equal((await switchedOn.json()).supported, true);
+
       // Eligibility fallback: turning keep-txt off must report a structured
       // unsupported plan rather than signing objects.
       await sql("UPDATE app_state SET value_json='false',value_yaml='false' WHERE scope='local' AND key='convert.keep-txt'");
@@ -1954,6 +1989,7 @@ try {
       await sql([
         "DELETE FROM content_objects WHERE object_key=" + quote(textKey),
         "DELETE FROM app_state WHERE scope='local' AND key='convert.keep-txt'",
+        "DELETE FROM app_state WHERE scope='global' AND key='convert.browser-epub'",
       ]);
       if (previousKeep?.[0]?.results?.[0]) {
         const row = previousKeep[0].results[0];
