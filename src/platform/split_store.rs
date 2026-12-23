@@ -162,6 +162,20 @@ impl ObjectStore for SplitStore {
     fn retire_legacy_guarded<'a>(&'a self,fence:&'a super::WriteFence,logical:&'a ObjectKey,pool:&'a ObjectKey,size:u64,sha:&'a str)->PlatformFuture<'a,Result<()>>{self.pair_for(logical).objects.retire_legacy_guarded(fence,logical,pool,size,sha)}
     fn update_small_guarded<'a,'data:'a>(&'a self,fence:&'a super::WriteFence,key:&'a ObjectKey,mutate:&'a mut SmallObjectMutator<'data>)->PlatformFuture<'a,Result<ObjectUpdateResult>>{self.pair_for(key).objects.update_small_guarded(fence,key,mutate)}
     fn access_fence(&self) -> Option<&dyn super::NovelAccessFence> { self.primary.objects.access_fence() }
+    fn pinned_digests<'a>(&'a self, keys: &'a [ObjectKey]) -> PlatformFuture<'a, Result<Vec<Option<[u8; 32]>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(keys.len());
+            let mut index = 0usize;
+            while index < keys.len() {
+                let side = &self.pair_for(&keys[index]).objects;
+                let mut end = index + 1;
+                while end < keys.len() && Arc::ptr_eq(&self.pair_for(&keys[end]).objects, side) { end += 1; }
+                out.extend(side.pinned_digests(&keys[index..end]).await?);
+                index = end;
+            }
+            Ok(out)
+        })
+    }
     /// Route to the side that owns `key`; only the Fs-backed side yields a
     /// real file (remote illustrations return `None` → snapshot copies them).
     fn native_source_path(&self, key: &ObjectKey) -> Option<std::path::PathBuf> {

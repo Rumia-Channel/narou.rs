@@ -291,6 +291,15 @@ pub trait ObjectStore: PlatformService {
     /// without the fast path keep their existing snapshot and control reads.
     fn leased_read_batch_hint(&self) -> Option<usize> { None }
 
+    /// Content digests already committed in immutable storage metadata, one
+    /// entry per key. `None` means the store cannot pin that key without
+    /// reading its body (mutable legacy rows or unsupported stores), so callers
+    /// fall back to an explicit discovery pass instead of weakening snapshot
+    /// consistency.
+    fn pinned_digests<'a>(&'a self, keys: &'a [ObjectKey]) -> PlatformFuture<'a, Result<Vec<Option<[u8; 32]>>>> {
+        Box::pin(async move { Ok(vec![None; keys.len()]) })
+    }
+
     fn read_stream_leased<'a>(&'a self, prefix: &'a ObjectPrefix, lease: &'a super::GateLease, key: &'a ObjectKey, range: std::ops::Range<u64>) -> PlatformFuture<'a, Result<Option<AssetStream>>> {
         let _ = (prefix, lease, key, range);
         Box::pin(async { Err(NarouError::Platform("leased content reads unsupported".into())) })

@@ -655,7 +655,8 @@ pub fn convert_virtual(
                 serde_yaml::to_string(&section).map_err(NarouError::Yaml)?,
             )?;
         }
-        for (name, key) in &book.illustrations {
+        let illustrations = book.illustrations.snapshot();
+        for (name, key) in &illustrations {
             let destination = temp.path().join(name);
             let owner = key.as_ref().split_once("/挿絵/").map(|(owner, _)| owner)
                 .ok_or_else(|| NarouError::Platform("virtual illustration has no owning novel prefix".into()))?;

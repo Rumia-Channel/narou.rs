@@ -119,11 +119,15 @@ pub(crate) async fn build_epub_with_services(
             let converted = if is_virtual {
                 let persistence = narou_rs::downloader::persistence::PersistenceService::new(services.objects.clone());
                 let book = crate::virtual_novels::load_book(scope.clone(), &services.db.primary_view(), &record, services.novels.as_ref(), &persistence, order.as_ref()).await.map_err(stream_error)?;
-                illustration_sources = book.illustrations;
-                services.conversion.convert_source(&mut access, &record, book.toc, book.sections, false).await
+                let illustrations = book.illustrations;
+                let converted = services.conversion.convert_source(&mut access, &record, book.toc, book.sections, false).await.map_err(stream_error)?;
+                // Single-pass loading registers aliases as sections stream;
+                // snapshot the completed map before staging illustrations.
+                illustration_sources = illustrations.snapshot();
+                converted
             } else if let Some(order) = order.filter(|o| o.is_custom()) {
-                services.conversion.convert_ordered_epub(&mut access, &record, &order).await
-            } else { services.conversion.convert_only(&mut access, &record).await }.map_err(stream_error)?;
+                services.conversion.convert_ordered_epub(&mut access, &record, &order).await.map_err(stream_error)?
+            } else { services.conversion.convert_only(&mut access, &record).await.map_err(stream_error)? };
             cleanup.keys.push(converted.source.key.clone());
             (converted.source, converted.settings)
         };

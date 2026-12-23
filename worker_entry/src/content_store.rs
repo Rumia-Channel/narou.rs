@@ -22,6 +22,12 @@ pub(crate) fn metadata_in_d1(role: FileRole) -> bool {
     matches!(role, FileRole::Toc | FileRole::Metadata | FileRole::Settings | FileRole::IllustrationIndex)
 }
 
+fn sha256_digest(value: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(value.trim(), &mut out).ok()?;
+    Some(out)
+}
+
 fn role_for(fence: &narou_rs::platform::WriteFence, key: &ObjectKey) -> Result<FileRole> {
     let relative = key.as_ref().strip_prefix(fence.prefix.as_ref().trim_end_matches('/'))
         .ok_or_else(|| error("write outside captured fence"))?.trim_start_matches('/');
@@ -182,6 +188,32 @@ impl ObjectStore for TransferReferenceStore{
         }Ok(ObjectUpdateResult::Conflict)
     })}
     fn access_fence(&self)->Option<&dyn narou_rs::platform::NovelAccessFence>{Some(self.d1.as_ref())}
+    fn pinned_digests<'a>(&'a self, keys: &'a [ObjectKey]) -> PlatformFuture<'a, Result<Vec<Option<[u8; 32]>>>> {
+        Box::pin(async move {
+            let references = self.d1.transfer_references_many(keys).await?;
+            let mut out = Vec::with_capacity(keys.len());
+            let mut misses = Vec::new();
+            let mut positions = Vec::new();
+            for (index, key) in keys.iter().enumerate() {
+                let reference = references.get(key.as_ref());
+                let digest = reference.and_then(|row| match row.backend.as_str() {
+                    "s3" => sha256_digest(&row.sha256),
+                    "d1" if !row.blob_generation.is_empty() => sha256_digest(&row.sha256),
+                    _ => None,
+                });
+                if reference.is_none() {
+                    misses.push(key.clone());
+                    positions.push(index);
+                }
+                out.push(digest);
+            }
+            if !misses.is_empty() {
+                let resolved = self.ordinary_objects.pinned_digests(&misses).await?;
+                for (position, digest) in positions.into_iter().zip(resolved) { out[position] = digest; }
+            }
+            Ok(out)
+        })
+    }
     fn read_stream_leased<'a>(&'a self,prefix:&'a narou_rs::platform::ObjectPrefix,lease:&'a narou_rs::platform::GateLease,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{
         if !prefix.matches(key){return Err(error("reader outside novel"));}
         self.d1.check_open_reader(self.d1.as_ref(),prefix,lease).await?;
@@ -797,6 +829,12 @@ impl ObjectStore for ContentStore {
         self.remove_content_guarded(key,"*",Some(fence)).await?;Ok(())
     })}
     fn access_fence(&self)->Option<&dyn narou_rs::platform::NovelAccessFence>{Some(self.legacy.as_ref())}
+    fn pinned_digests<'a>(&'a self, keys: &'a [ObjectKey]) -> PlatformFuture<'a, Result<Vec<Option<[u8; 32]>>>> {
+        Box::pin(async move {
+            let references = self.references_many(keys).await?;
+            Ok(keys.iter().map(|key| references.get(key.as_ref()).and_then(|row| sha256_digest(&row.sha256))).collect())
+        })
+    }
     fn read_stream_leased<'a>(&'a self,prefix:&'a narou_rs::platform::ObjectPrefix,lease:&'a narou_rs::platform::GateLease,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{
         if !prefix.matches(key){return Err(error("reader outside novel"));}
         self.legacy.check_open_reader(self.legacy.as_ref(),prefix,lease).await?;
