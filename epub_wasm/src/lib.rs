@@ -1041,7 +1041,8 @@ async fn convert_inner(
         .map_err(js_error)?;
         asset_plan.provide_dimensions(dimensions).map_err(js_error)?;
     }
-    let (mut assets, mut cover) = asset_plan.complete().map_err(js_error)?;
+    let (assets, cover) = asset_plan.complete().map_err(js_error)?;
+    let (mut assets, mut cover) = epub_lite::deduplicate_assets_by_content(assets, cover, &snapshots);
     let mut original_media: BTreeMap<String, String> = BTreeMap::new();
     let mut jpeg_outputs: HashMap<String, bool> = HashMap::new();
     if preparation.compress_enabled() {

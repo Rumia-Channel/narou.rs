@@ -210,7 +210,8 @@ pub(crate) async fn build_epub_with_services(
             let dimensions = epub_lite::image_metadata(services.assets.clone(), snapshot.key.clone(), snapshot.size, request.media_type).await.map_err(stream_error)?;
             plan.provide_dimensions(dimensions).map_err(stream_error)?;
         }
-        let (mut assets, mut cover) = plan.complete().map_err(stream_error)?;
+        let (assets, cover) = plan.complete().map_err(stream_error)?;
+        let (mut assets, mut cover) = epub_lite::deduplicate_assets_by_content(assets, cover, &snapshots);
         // 圧縮 (`ImageCompress`) が有効なとき、透過の無い静止画は出力が JPEG になる。
         // XHTML が参照する EPUB 内パスを `.jpg` に揃えるため、リネームは `finish` より
         // 前に行う (Lite `collect_assets` と同じ規則)。`prepare_image` のデコードは

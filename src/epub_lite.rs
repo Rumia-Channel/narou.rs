@@ -33,7 +33,7 @@ use crate::illustration_refs::collect;
 
 #[path = "epub_lite_stream.rs"]
 mod streaming;
-pub use streaming::{ImageScratch, PrepareImageSpec, StreamingBuild, StreamingPreparation, apply_jpeg_renames, compress_probe, image_metadata, prepare_image};
+pub use streaming::{ImageScratch, PrepareImageSpec, StreamingBuild, StreamingPreparation, apply_jpeg_renames, compress_probe, deduplicate_assets_by_content, image_metadata, prepare_image};
 
 /// ライブラリ利用側 (Worker など) が入力源を実装するために使う。
 pub use aozora_epub3_lite::{FileSource, InputError};
