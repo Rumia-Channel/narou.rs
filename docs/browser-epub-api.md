@@ -278,7 +278,7 @@ plan.source があれば全セクション入力を読んで本文レンダリ�
 
 - 通常ソース/cached plan builder: worker_entry/src/epub_stream.rs
   (browser_epub_plan_response, resolve_text_input,
-  resolve_illustration_input, probe, options, cached_lane_eligible)。
+  resolve_illustration_inputs, probe, options, cached_lane_eligible)。
   fresh settings read で convert.keep-txt やトグルの変更をキャッシュ越しに読まない。
 - 全ソース plan builder: worker_entry/src/browser_epub_source.rs
   (source_settings, normal_source_plan, virtual_source_plan, section 入力を
@@ -294,8 +294,22 @@ plan.source があれば全セクション入力を読んで本文レンダリ�
   illustration_sources を優先しエイリアスをメンバー論理キーへ解決する。
 - S3 署名: S3Store::presign_storage_key は content/transfer 行の bucket
   相対 blob キーに deployment prefix を前置して署名する。挿絵は
+  transfer 参照なら presign_storage_key、参照のない通常の挿絵キーは
+  S3Store::stat_with_presigned_get が pool/legacy のメタデータ probe で layout
+  を確定してその URL を署名するので、presign 前の再 probe をしない。
+  挿絵以外の通常アセット (cover 等) は従来どおり
   presign_get_url_prefer_existing を使う。
-- 現行 artifact: build_id 218b4a43d864195884b2aa25d92ec4e5a7ec0124a3119de238540641bc3aa636
+- plan の読み出しバッチ化 (2026-12-24): 通常ソース plan は
+  setting.ini/replace.txt/converter.yaml を `lease.read_small_many` でまとめ、
+  生本文は 64 話・4 MiB の窓で `read_small_many` して既存の 4 並列 S3 GET と
+  lease 検査の共有に載せる (canonical 欠落時だけ legacy filename fallback)。
+  挿絵は `transfer_object_refs` を IN でまとめて参照ありは署名だけ、参照なしは
+  通常アセットを 4 並列 stat/presign、挿絵キーは単一 probe で解決する。
+  cached lane と virtual (metadata/独自順) も同じ `resolve_illustration_inputs`
+  を使う。以前は 205 話の通常ソース plan が本文ごとに単独 `read_small`
+  (各 S3 GET の前後で lease 確認) と transfer 参照の単独 SELECT を繰り返し、
+  挿絵も 1 枚ずつ D1 参照・stat・pool 再 probe を直列に行っていた。
+- 現行 artifact: build_id 7dce7a0cb7cc15b58eb156c6e933de5625e84e4979b166ede0a7b6b80addac84
   (schema 3 / abi 2、loader / wasm はビルドごとに manifest.json が正)。
 - 検証: cargo test --lib (Native ルート/DTO/settings/virtual/source 純関数)、
   cargo clippy -p narou_epub_wasm --target wasm32-unknown-unknown -- -D warnings、
@@ -304,10 +318,14 @@ plan.source があれば全セクション入力を読んで本文レンダリ�
   Native frontend tests (standard: 欠落/404、--features lite +
   NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1: manifest/build_id/全 artifact/MIME/CORS 一致)、
   scripts/package-release.ps1 の GPL manifest 必須/Temp zip 検査、
-  workerd read_worker.mjs: 46/46 checks。read_worker では
+  workerd read_worker.mjs: 48/48 checks。read_worker では
   /api/v1・/api/v2・/api/read/v1 の plan、オリジン拒否、CORS、Web UI
   convert.browser-epub ON/OFF、brotli converted_text と pool-only 挿絵の
   presigned 取得、実 wasm 変換、通常 cached/未変換 (keep-txt off)・独自 EPUB
   順・仮想小説 (メンバー画像エイリアス) のそれぞれで plan→wasm→EPUB を実行し、
   Worker 生成 EPUB との全 entry 一致 (OPF の dcterms:modified のみ正規化)、
-  staged slot の完全クリーンアップを確認。
+  staged slot の完全クリーンアップを確認。plan の回帰では S3 遅延下の 205 話
+  通常ソース plan が 29,546 ms (単独 transfer SELECT 211・lease/参照を含む D1
+  呼び出し 856) から 6,885 ms (同 3・48) へ短縮し、24 枚の cached 挿絵 plan は
+  1,378 ms・画像 GET 40 回 (旧 probe 構成なら 56 回)・transfer SELECT 5 回で
+  完了することを固定した。

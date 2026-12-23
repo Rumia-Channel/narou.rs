@@ -452,15 +452,31 @@ pub(crate) async fn browser_epub_plan_response(
         drop(preparation); drop(epub_options); drop(source);
         let mut inputs = vec![text_input];
         let mut seen: HashSet<String> = HashSet::from([text_key.as_ref().to_string()]);
+        let mut candidate_keys = Vec::new();
+        let mut candidate_slots = Vec::with_capacity(names.len());
         for name in &names {
-            if inputs.len() - 1 >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
+            let logical = epub_image_key(&keys, &sources, name).map_err(stream_error)?.into_owned();
+            if seen.insert(logical.as_ref().to_string()) {
+                candidate_keys.push(logical);
+                candidate_slots.push(true);
+            } else {
+                candidate_slots.push(false);
+            }
+        }
+        let mut resolved = resolve_illustration_inputs(services, &d1, &candidate_keys, &expires_at, false).await?.into_iter();
+        for is_new in candidate_slots {
+            if inputs.len() > BROWSER_EPUB_MAX_ILLUSTRATIONS {
                 return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("illustration_limit"));
             }
-            let logical = epub_image_key(&keys, &sources, name).map_err(stream_error)?.into_owned();
-            if !seen.insert(logical.as_ref().to_string()) { continue; }
-            match resolve_illustration_input(services, &d1, &logical, &expires_at).await? {
-                Ok(input) => inputs.push(input),
-                Err(reason) => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(reason)),
+            if !is_new { continue; }
+            match resolved.next().expect("illustration candidate state") {
+                IllustrationLookup::Ready(input) => inputs.push(input),
+                IllustrationLookup::Missing | IllustrationLookup::Tombstone => {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported("illustrations_not_s3"));
+                }
+                IllustrationLookup::Unavailable(reason) => {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(reason));
+                }
             }
         }
         let options = browser_epub_options(&record, &settings, cover, &local_map, &global_map);
@@ -567,26 +583,127 @@ async fn resolve_text_input(
     Ok(Ok(browser_input(key, "text", url, reference.size, reference.stored_size, &encoding, reference.crc32, non_empty(reference.sha256), expires_at)))
 }
 
-/// Resolve one illustration input (cover root keys included): transfer
-/// reference first, then the S3 illustration store keyed by the logical key.
-pub(crate) async fn resolve_illustration_input(
+/// Result of resolving one planned illustration. `Missing`/`Tombstone` exist
+/// only for callers that also discovered candidates by existence probing;
+/// the other lanes treat them like an unavailable illustration.
+pub(crate) enum IllustrationLookup {
+    Missing,
+    Tombstone,
+    Unavailable(&'static str),
+    Ready(BrowserEpubInput),
+}
+
+type NativeIllustrationResult = Result<(usize, Option<(narou_rs::platform::ObjectMetadata, String)>)>;
+type OrdinaryIllustrationResult = Result<(usize, narou_rs::platform::ObjectMetadata, String)>;
+
+/// Resolve illustration inputs in input order: one batched transfer-reference
+/// lookup, then bounded (four-wide) existence probes and legacy-layout presign
+/// checks only for keys without a reference. `probe_unmapped_without_s3`
+/// preserves normal/virtual source-lane discovery: they stat every candidate
+/// before deciding whether a non-S3 illustration is a fallback or merely
+/// unreferenced. Cached/metadata lanes keep the original early
+/// `illustrations_not_s3` answer without touching ordinary storage when no S3
+/// illustration store exists.
+pub(crate) async fn resolve_illustration_inputs(
     services: &crate::composition::ReadServices,
     d1: &crate::d1_object_store::D1ObjectStore,
-    key: &ObjectKey,
+    keys: &[ObjectKey],
     expires_at: &str,
-) -> Result<std::result::Result<BrowserEpubInput, &'static str>> {
-    if let Some(row) = d1.transfer_reference(key).await.map_err(stream_error)? {
-        if let Some(reason) = transfer_backend_fallback(false, &row.backend) { return Ok(Err(reason)); }
-        let Some(s3) = &services.s3_presign else { return Ok(Err("s3_unavailable")); };
-        let url = s3.presign_storage_key(&row.blob_key, BROWSER_EPUB_URL_TTL_SECONDS);
-        return Ok(Ok(browser_input(key, "illustration", url, row.size, row.size, "none", 0, non_empty(row.sha256), expires_at)));
+    probe_unmapped_without_s3: bool,
+) -> Result<Vec<IllustrationLookup>> {
+    if keys.is_empty() { return Ok(Vec::new()); }
+    let transfers = d1.transfer_references_many(keys).await.map_err(stream_error)?;
+    let mut resolved: Vec<Option<IllustrationLookup>> = Vec::with_capacity(keys.len());
+    let mut ordinary = Vec::new();
+    let mut native_illustrations = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let Some(row) = transfers.get(key.as_ref()) else {
+            if let Some(store) = services.s3_illustrations.as_ref()
+                && narou_rs::platform::split_store::is_illustration_key(key)
+            {
+                // SplitStore routes illustration keys to this same S3 store.
+                // Its combined probe returns the final layout's URL without
+                // repeating the pool-existence GET before presigning.
+                resolved.push(None);
+                native_illustrations.push((index, store.clone()));
+            } else if !probe_unmapped_without_s3 && services.s3_illustrations.is_none() {
+                resolved.push(Some(IllustrationLookup::Unavailable("illustrations_not_s3")));
+            } else {
+                resolved.push(None);
+                ordinary.push(index);
+            }
+            continue;
+        };
+        let state = if row.backend == "deleted" {
+            IllustrationLookup::Tombstone
+        } else if let Some(reason) = transfer_backend_fallback(false, &row.backend) {
+            IllustrationLookup::Unavailable(reason)
+        } else if let Some(s3) = &services.s3_presign {
+            let url = s3.presign_storage_key(&row.blob_key, BROWSER_EPUB_URL_TTL_SECONDS);
+            IllustrationLookup::Ready(browser_input(key, "illustration", url, row.size, row.size, "none", 0, non_empty(row.sha256.clone()), expires_at))
+        } else {
+            IllustrationLookup::Unavailable("s3_unavailable")
+        };
+        resolved.push(Some(state));
     }
-    let Some(store) = &services.s3_illustrations else { return Ok(Err("illustrations_not_s3")); };
-    let Some(metadata) = services.assets.stat(key).await.map_err(stream_error)? else {
-        return Ok(Err("illustrations_not_s3"));
-    };
-    let url = store.presign_get_url_prefer_existing(key, BROWSER_EPUB_URL_TTL_SECONDS).await.map_err(stream_error)?;
-    Ok(Ok(browser_input(key, "illustration", url, metadata.size, metadata.size, "none", 0, None, expires_at)))
+    if !native_illustrations.is_empty() {
+        let found: Vec<NativeIllustrationResult> = futures::stream::iter(native_illustrations.into_iter().map(|(index, store)| {
+            let key = &keys[index];
+            async move {
+                let resolved = store.stat_with_presigned_get(key, BROWSER_EPUB_URL_TTL_SECONDS).await.map_err(stream_error)?;
+                Ok((index, resolved))
+            }
+        })).buffered(4).collect().await;
+        for item in found {
+            let (index, resolved_object) = item?;
+            let state = match resolved_object {
+                None => IllustrationLookup::Missing,
+                Some((metadata, url)) => IllustrationLookup::Ready(browser_input(
+                    &keys[index], "illustration", url, metadata.size, metadata.size, "none", 0, None, expires_at,
+                )),
+            };
+            resolved[index] = Some(state);
+        }
+    }
+    if !ordinary.is_empty() {
+        let stats: Vec<Result<Option<narou_rs::platform::ObjectMetadata>>> = futures::stream::iter(ordinary.iter().map(|&index| {
+            let key = &keys[index];
+            async move { services.ordinary_assets.stat(key).await.map_err(stream_error) }
+        })).buffered(4).collect().await;
+        let mut pending_presign = Vec::new();
+        for (&index, stat) in ordinary.iter().zip(stats) {
+            let metadata = stat?;
+            let state = match metadata {
+                None => IllustrationLookup::Missing,
+                Some(metadata) => match &services.s3_illustrations {
+                    None => IllustrationLookup::Unavailable("illustrations_not_s3"),
+                    Some(_) => {
+                        pending_presign.push((index, metadata));
+                        continue;
+                    }
+                },
+            };
+            resolved[index] = Some(state);
+        }
+        if !pending_presign.is_empty() {
+            let store = services.s3_illustrations.as_ref().expect("ordinary illustrations with an S3 store");
+            let signed: Vec<OrdinaryIllustrationResult> = futures::stream::iter(pending_presign.into_iter().map(|(index, metadata)| {
+                let key = &keys[index];
+                let store = store.clone();
+                async move {
+                    let url = store.presign_get_url_prefer_existing(key, BROWSER_EPUB_URL_TTL_SECONDS).await.map_err(stream_error)?;
+                    Ok((index, metadata, url))
+                }
+            })).buffered(4).collect().await;
+            for item in signed {
+                let (index, metadata, url) = item?;
+                resolved[index] = Some(IllustrationLookup::Ready(browser_input(
+                    &keys[index], "illustration", url, metadata.size, metadata.size, "none", 0, None, expires_at,
+                )));
+            }
+        }
+    }
+    Ok(resolved.into_iter().map(|state| state.expect("every illustration key resolved")).collect())
 }
 
 /// Resolve the wire conversion options from the same settings values the
