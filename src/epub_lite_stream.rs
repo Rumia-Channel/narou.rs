@@ -58,8 +58,15 @@ pub fn deduplicate_assets_by_content(
 ) -> (Vec<CollectedAsset>, Option<String>) {
     let mut canonical_by_hash: HashMap<String, usize> = HashMap::new();
     let mut output: Vec<CollectedAsset> = Vec::with_capacity(assets.len());
-    let mut cover_path = cover;
+    let cover_path = cover;
     for asset in assets {
+        // Cover assets are promoted out of the body by the renderer, so a
+        // body illustration with identical bytes must stay a separate asset
+        // (an explicit cover must never replace the body image).
+        if asset.is_cover {
+            output.push(asset);
+            continue;
+        }
         let Some(hash) = snapshots.get(&asset.source).map(|snapshot| snapshot.sha256.clone()) else {
             output.push(asset);
             continue;
@@ -68,10 +75,6 @@ pub fn deduplicate_assets_by_content(
             let canonical = &mut output[index];
             canonical.references.extend(asset.references);
             canonical.available.extend(asset.available);
-            if asset.is_cover { canonical.is_cover = true; }
-            if cover_path.as_deref() == Some(asset.asset.path.as_str()) {
-                cover_path = Some(canonical.asset.path.clone());
-            }
         } else {
             canonical_by_hash.insert(hash, output.len());
             output.push(asset);
@@ -632,20 +635,21 @@ mod tests {
         };
         let assets = vec![
             asset("image/0001.png", "挿絵/a.png", "a.png", "0001.png", false),
-            asset("image/0002.png", "挿絵/b.png", "b.png", "0002.png", true),
-            asset("image/0003.png", "挿絵/c.png", "c.png", "0003.png", false),
+            asset("image/0002.png", "挿絵/b.png", "b.png", "0002.png", false),
+            asset("image/0003.png", "挿絵/c.png", "c.png", "0003.png", true),
         ];
         let mut snapshots = BTreeMap::new();
         snapshots.insert("a.png".to_string(), staged("same"));
         snapshots.insert("b.png".to_string(), staged("same"));
-        snapshots.insert("c.png".to_string(), staged("other"));
-        let (assets, cover) = deduplicate_assets_by_content(assets, Some("image/0002.png".into()), &snapshots);
+        snapshots.insert("c.png".to_string(), staged("same"));
+        let (assets, cover) = deduplicate_assets_by_content(assets, Some("image/0003.png".into()), &snapshots);
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].asset.path, "image/0001.png");
         assert_eq!(assets[0].references, vec!["挿絵/a.png", "挿絵/b.png"]);
-        assert!(assets[0].is_cover);
-        assert_eq!(cover.as_deref(), Some("image/0001.png"));
+        assert!(!assets[0].is_cover);
+        assert_eq!(cover.as_deref(), Some("image/0003.png"));
         assert_eq!(assets[1].source, "c.png");
+        assert!(assets[1].is_cover);
     }
 
     #[test]
