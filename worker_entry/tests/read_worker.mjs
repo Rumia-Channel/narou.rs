@@ -2162,6 +2162,46 @@ try {
       }
       await assertMatchesWorker(VIRTUAL.id, virtualBrowser);
 
+      // Schema-3 manifest cache: the first plan populated S3, a second plan
+      // reads the cached manifest, and writer-side stores retain only the
+      // newest K manifests for this virtual novel.
+      const cacheRoot = `/${bucket}/${prefix}/virtual-cache/${VIRTUAL.id}/`;
+      const manifestKeys = () => [...fixture.objects.keys()]
+        .filter((key) => key.startsWith(cacheRoot) && key.endsWith('/manifest.json'));
+      const populated = manifestKeys();
+      assert(populated.length >= 1, 'virtual plan must populate the S3 manifest cache');
+      const originalManifestKey = populated[0];
+      const originalManifestLogical = originalManifestKey.slice(`/${bucket}/${prefix}/`.length);
+      const cachedStart = fixture.requests.length;
+      const cachedResponse = await admin(reader.base, `/api/read/v1/novels/${VIRTUAL.id}/browser-epub/plan`);
+      await expectStatus(cachedResponse, 200, 'cached virtual plan');
+      const cachedBody = await cachedResponse.json();
+      assert.equal(cachedBody.supported, true, JSON.stringify(cachedBody));
+      assert.equal(cachedBody.plan.source.sections.length, 3);
+      assert(fixture.requests.slice(cachedStart).some((request) =>
+        request.method === 'GET' && request.logicalKey === originalManifestLogical),
+        'second virtual plan must read the cached manifest from S3');
+
+      const originalManifest = JSON.parse(fixture.objects.get(originalManifestKey).toString('utf8'));
+      let newestFingerprint = '';
+      for (let index = 0; index < 8; index += 1) {
+        newestFingerprint = createHash('sha256').update(`virtual-manifest-gc-${index}`).digest('hex');
+        const manifest = { ...originalManifest, fingerprint: newestFingerprint, created_at_ms: 0 };
+        const key = `virtual-cache/${VIRTUAL.id}/${newestFingerprint}/manifest.json`;
+        const stored = await fetchOn(writer.base, '/api/control/virtual-manifest', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ key, manifest }),
+        });
+        await expectStatus(stored, 200, 'virtual manifest writer store');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const retained = manifestKeys();
+      assert.equal(retained.length, 8, 'latest-K GC must retain exactly 8 manifests');
+      assert(!retained.includes(originalManifestKey), 'oldest manifest must be pruned');
+      assert(retained.includes(`/${bucket}/${prefix}/virtual-cache/${VIRTUAL.id}/${newestFingerprint}/manifest.json`),
+        'newest manifest must be retained');
+
       // Virtual novel with custom EPUB order (third member episode first).
       const virtualOrderBeforeResponse = await admin(reader.base, '/api/novels/' + VIRTUAL.id + '/epub_order');
       await expectStatus(virtualOrderBeforeResponse, 200, 'GET virtual epub_order');

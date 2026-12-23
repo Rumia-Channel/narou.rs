@@ -438,7 +438,7 @@ async fn virtual_source_plan(
     // custom interleaving order or any legacy/non-S3 input falls back to the
     // discovery lane below.
     if let Some(response) = virtual_metadata_plan(
-        services, d1, scope, record, keys, settings, converter_yaml.clone(), &member_ids,
+        env, services, d1, scope, record, keys, settings, converter_yaml.clone(), &member_ids,
         order, local_map, global_map, engine.clone(), expires_at,
     ).await? {
         return Ok(response);
@@ -524,11 +524,13 @@ async fn virtual_source_plan(
     }, local_map, global_map, engine)
 }
 
-/// Schema-3 metadata-only virtual plan. Returns `Ok(None)` when the caller
-/// must use the discovery lane (custom order, legacy/non-S3 section rows,
-/// missing metadata digest, or too many illustration candidates).
+/// Schema-3 metadata-only virtual plan with an immutable S3 manifest cache.
+/// Returns `Ok(None)` when the caller must use the discovery lane (custom
+/// order, legacy/non-S3 section rows, missing metadata digest, or too many
+/// illustration candidates).
 #[allow(clippy::too_many_arguments)]
 async fn virtual_metadata_plan(
+    env: &Env,
     services: &crate::composition::ReadServices,
     d1: &D1ObjectStore,
     scope: &mut NovelReadScope,
@@ -544,12 +546,61 @@ async fn virtual_metadata_plan(
     expires_at: &str,
 ) -> Result<Option<Response>> {
     let persistence = PersistenceService::new(services.objects.clone());
+    let cache = match crate::virtual_manifest_cache::fingerprint(
+        &services.db, services.novels.as_ref(), record, member_ids, order,
+    ).await {
+        Ok(Some(fingerprint)) => crate::virtual_manifest_cache::cache_key(record.id, &fingerprint)
+            .ok().map(|key| (fingerprint, key)),
+        _ => None,
+    };
+    if let Some((fingerprint, key)) = &cache
+        && let Some(manifest) = crate::virtual_manifest_cache::read(services, key).await
+        && manifest.schema_version == narou_rs::application::virtual_book::VIRTUAL_MANIFEST_SCHEMA_VERSION
+        && manifest.virtual_id == record.id
+        && manifest.fingerprint == fingerprint.as_str()
+        && let Ok(metadata) = manifest.into_plan()
+        && let Some(response) = virtual_plan_response_from_metadata(
+            services, d1, &metadata, record, keys, settings, converter_yaml.clone(),
+            local_map, global_map, engine.clone(), expires_at,
+        ).await?
+    {
+        return Ok(Some(response));
+    }
     let metadata = match narou_rs::application::virtual_book::load_browser_plan_metadata(
         scope, record, member_ids, services.novels.as_ref(), &persistence, order,
     ).await {
         Ok(Some(metadata)) => metadata,
         _ => return Ok(None),
     };
+    let response = virtual_plan_response_from_metadata(
+        services, d1, &metadata, record, keys, settings, converter_yaml,
+        local_map, global_map, engine, expires_at,
+    ).await?;
+    if response.is_some() && let Some((fingerprint, key)) = cache {
+        let manifest = narou_rs::application::virtual_book::VirtualManifest::from_plan(
+            record.id, fingerprint, &metadata,
+        );
+        // Cache population is best-effort; a read never fails because the
+        // writer-side manifest store is unavailable.
+        let _ = crate::virtual_manifest_cache::store(env, services, &key, &manifest).await;
+    }
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn virtual_plan_response_from_metadata(
+    services: &crate::composition::ReadServices,
+    d1: &D1ObjectStore,
+    metadata: &narou_rs::application::virtual_book::BrowserVirtualPlan,
+    record: &NovelRecord,
+    keys: &NovelObjectKeys,
+    settings: &NovelSettings,
+    converter_yaml: Option<String>,
+    local_map: &LocalMap,
+    global_map: &LocalMap,
+    engine: BrowserEpubEngine,
+    expires_at: &str,
+) -> Result<Option<Response>> {
     if metadata.sections.is_empty() {
         return Ok(Some(browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_MISSING))?));
     }

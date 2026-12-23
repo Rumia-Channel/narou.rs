@@ -198,6 +198,11 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 - TTL 切れや変換中の更新検出時は plan を再取得してよい。再取得 plan が同じ
   novel.revision と入力なら再試行、変わっていれば新しい plan で最初から。
 
+仮想小説のメンバー順 plan は、メタデータのみのマニフェストを S3 の
+`virtual-cache/<virtual_id>/<fingerprint>/manifest.json` にキャッシュする。
+仮想小説ごとに最新 8 件を残し、保存時に古い指紋を整理する。詳細は
+[virtual-manifest-cache.md](virtual-manifest-cache.md) を参照。
+
 ## 4. WASM artifact とビルド
 
 - crate: epub_wasm/ (package narou_epub_wasm, license GPL-3.0-only)。

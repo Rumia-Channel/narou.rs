@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::application::convert::SectionStream;
 use crate::application::novel_access::NovelReadScope;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::NovelRecord;
@@ -258,6 +259,101 @@ pub struct BrowserVirtualMember {
     /// plan; an unknown reference fails conversion and the client falls back
     /// to the server-side EPUB path.
     pub candidates: Vec<ObjectKey>,
+}
+
+/// Version of the immutable virtual manifest stored in S3. Bump whenever the
+/// serialized manifest shape or its semantics change; old manifests then miss
+/// the schema check and are replaced by a fresh build.
+pub const VIRTUAL_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Serializable metadata-only manifest for a virtual browser EPUB plan.
+/// It contains no section bodies; it only caches member TOCs, synthetic order,
+/// per-member illustration indexes/candidate keys and creation time for GC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualManifest {
+    pub schema_version: u32,
+    pub fingerprint: String,
+    pub virtual_id: i64,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    pub toc: TocFile,
+    pub sections: Vec<VirtualManifestSection>,
+    pub members: Vec<VirtualManifestMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualManifestSection {
+    pub key: String,
+    pub index: String,
+    pub href: String,
+    pub chapter: String,
+    pub member_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualManifestMember {
+    pub id: i64,
+    pub sitename: String,
+    pub file_title: String,
+    pub use_subdirectory: bool,
+    pub illustration_index: Option<IllustrationIndex>,
+    pub candidates: Vec<String>,
+}
+
+impl VirtualManifest {
+    pub fn from_plan(virtual_id: i64, fingerprint: String, plan: &BrowserVirtualPlan) -> Self {
+        Self {
+            schema_version: VIRTUAL_MANIFEST_SCHEMA_VERSION,
+            fingerprint,
+            virtual_id,
+            created_at_ms: 0,
+            toc: plan.toc.clone(),
+            sections: plan.sections.iter().map(|section| VirtualManifestSection {
+                key: section.key.as_ref().to_owned(),
+                index: section.index.clone(),
+                href: section.href.clone(),
+                chapter: section.chapter.clone(),
+                member_index: section.member_index,
+            }).collect(),
+            members: plan.members.iter().map(|member| VirtualManifestMember {
+                id: member.id,
+                sitename: member.sitename.clone(),
+                file_title: member.file_title.clone(),
+                use_subdirectory: member.use_subdirectory,
+                illustration_index: member.illustration_index.clone(),
+                candidates: member.candidates.iter().map(|key| key.as_ref().to_owned()).collect(),
+            }).collect(),
+        }
+    }
+
+    pub fn into_plan(self) -> Result<BrowserVirtualPlan> {
+        let mut sections = Vec::with_capacity(self.sections.len());
+        for section in self.sections {
+            sections.push(BrowserVirtualSection {
+                key: ObjectKey::try_new(section.key)?,
+                index: section.index,
+                href: section.href,
+                chapter: section.chapter,
+                member_index: section.member_index,
+            });
+        }
+        let mut members = Vec::with_capacity(self.members.len());
+        for member in self.members {
+            let mut candidates = Vec::with_capacity(member.candidates.len());
+            for candidate in member.candidates {
+                candidates.push(ObjectKey::try_new(candidate)?);
+            }
+            members.push(BrowserVirtualMember {
+                id: member.id,
+                sitename: member.sitename,
+                file_title: member.file_title,
+                use_subdirectory: member.use_subdirectory,
+                illustration_index: member.illustration_index,
+                candidates,
+            });
+        }
+        Ok(BrowserVirtualPlan { toc: self.toc, sections, members })
+    }
 }
 
 struct Discovered {
@@ -1117,6 +1213,13 @@ mod tests {
             assert_eq!(plan.members[0].id, 1);
             assert!(plan.members[0].candidates.contains(&image), "stored illustration candidate missing");
             assert_eq!(plan.sections[0].key, keys_one.section("1", "episode"));
+            let manifest = VirtualManifest::from_plan(9, "a".repeat(64), &plan);
+            let encoded = serde_json::to_vec(&manifest).unwrap();
+            let decoded: VirtualManifest = serde_json::from_slice(&encoded).unwrap();
+            let restored = decoded.into_plan().unwrap();
+            assert_eq!(restored.sections.len(), plan.sections.len());
+            assert_eq!(restored.sections[0].key, plan.sections[0].key);
+            assert_eq!(restored.members[0].candidates, plan.members[0].candidates);
             scope.release_all().await.unwrap();
         });
     }
