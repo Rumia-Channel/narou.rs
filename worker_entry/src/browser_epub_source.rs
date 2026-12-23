@@ -29,14 +29,13 @@ use narou_rs::db::NovelRecord;
 use narou_rs::downloader::persistence::{
     deserialize_section, section_matches_generation, PersistenceService,
 };
-use narou_rs::downloader::SubtitleInfo;
 use narou_rs::platform::{NovelObjectKeys, ObjectEncoding, ObjectKey, ObjectPrefix};
 use worker::{Env, Response, Result};
 
 use crate::d1_object_store::{D1ObjectStore, TransferReference};
 use crate::epub_stream::{
     browser_epub_options, browser_epub_plan_json, browser_input, collect_stored_illustrations,
-    non_empty, resolve_illustration_input, StoredIllustrations,
+    non_empty, resolve_illustration_inputs, IllustrationLookup, StoredIllustrations,
 };
 use crate::{epub_download_filename, epub_image_key, load_illustration_index, stream_error};
 
@@ -46,6 +45,12 @@ const SECTION_MISSING: &str = "section_missing";
 const SECTION_CHANGED: &str = "section_changed";
 const TOC_MISSING: &str = "toc_missing";
 const ILLUSTRATION_LIMIT: &str = "illustration_limit";
+
+/// Raw-section prefetch window. The lease/store caps each response at the
+/// byte budget and may return a shorter prefix, so callers advance by the
+/// returned count instead of assuming all requested keys were consumed.
+const SOURCE_SECTION_BATCH_KEYS: usize = 64;
+const SOURCE_SECTION_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 
 type LocalMap = HashMap<String, serde_yaml::Value>;
 
@@ -85,11 +90,27 @@ async fn source_settings(
     keys: &NovelObjectKeys,
     local_map: &LocalMap,
 ) -> Result<(NovelSettings, Option<String>)> {
-    let lease = access.read().map_err(stream_error)?;
-    let ini_bytes = lease.read_small(&keys.setting()).await.map_err(stream_error)?;
-    let replace_bytes = lease.read_small(&keys.replace()).await.map_err(stream_error)?;
     let converter_key = ObjectKey::try_new(format!("{}/converter.yaml", keys.prefix())).map_err(stream_error)?;
-    let yaml_bytes = lease.read_small(&converter_key).await.map_err(stream_error)?;
+    let controls = [keys.setting(), keys.replace(), converter_key];
+    // Mirror ConvertService::conversion_inputs: share admission checks and
+    // transfer resolution for the three small controls, then read any suffix
+    // left past the byte budget through the lease.
+    let mut prefetched = {
+        let lease = access.read().map_err(stream_error)?;
+        lease.read_small_many(&controls, narou_rs::platform::staging::ASSET_CHUNK_BYTES as u64).await.map_err(stream_error)?
+    }.into_iter();
+    let ini_bytes = match prefetched.next() {
+        Some(bytes) => bytes,
+        None => access.read().map_err(stream_error)?.read_small(&controls[0]).await.map_err(stream_error)?,
+    };
+    let replace_bytes = match prefetched.next() {
+        Some(bytes) => bytes,
+        None => access.read().map_err(stream_error)?.read_small(&controls[1]).await.map_err(stream_error)?,
+    };
+    let yaml_bytes = match prefetched.next() {
+        Some(bytes) => bytes,
+        None => access.read().map_err(stream_error)?.read_small(&controls[2]).await.map_err(stream_error)?,
+    };
     let ini = ini_bytes.map_or_else(IniData::new, |bytes| IniData::load(&String::from_utf8_lossy(&bytes)));
     let settings = build_source_settings(record, &ini, replace_bytes.as_deref(), local_map);
     let converter_yaml = yaml_bytes.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
@@ -163,27 +184,6 @@ async fn section_references(
         None => HashMap::new(),
     };
     Ok((transfers, contents))
-}
-
-/// Raw section bytes + the key they were actually read from, mirroring
-/// `persistence::read_section_bytes`: canonical key first, then the legacy
-/// fallbacks, one lease read at a time.
-async fn read_raw_section(
-    access: &mut NovelAccess,
-    keys: &NovelObjectKeys,
-    subtitle: &SubtitleInfo,
-) -> Result<Option<(Vec<u8>, ObjectKey)>> {
-    let lease = access.read().map_err(stream_error)?;
-    let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
-    if let Some(bytes) = lease.read_small(&key).await.map_err(stream_error)? {
-        return Ok(Some((bytes, key)));
-    }
-    for fallback in keys.legacy_section_fallbacks(&subtitle.index, &subtitle.file_subtitle) {
-        if let Some(bytes) = lease.read_small(&fallback).await.map_err(stream_error)? {
-            return Ok(Some((bytes, fallback)));
-        }
-    }
-    Ok(None)
 }
 
 /// Append one candidate, remembering its first position; a later raw
@@ -301,23 +301,54 @@ async fn normal_source_plan(
     let mut section_keys: Vec<ObjectKey> = Vec::with_capacity(toc.subtitles.len());
     let mut raw_refs: Vec<String> = Vec::new();
     let mut seen_refs: HashSet<String> = HashSet::new();
-    for subtitle in &toc.subtitles {
-        let Some((bytes, actual_key)) = read_raw_section(access, keys, subtitle).await? else {
-            return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_MISSING));
+    let mut offset = 0usize;
+    while offset < toc.subtitles.len() {
+        let end = (offset + SOURCE_SECTION_BATCH_KEYS).min(toc.subtitles.len());
+        let batch = &toc.subtitles[offset..end];
+        let canonical: Vec<ObjectKey> = batch.iter()
+            .map(|subtitle| keys.section(&subtitle.index, &subtitle.file_subtitle)).collect();
+        let mut loaded = {
+            let lease = access.read().map_err(stream_error)?;
+            lease.read_small_many(&canonical, SOURCE_SECTION_BATCH_BYTES).await.map_err(stream_error)?
         };
-        let section = match deserialize_section(&bytes) {
-            Ok(section) => section,
-            Err(_) => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_CHANGED)),
-        };
-        if !section_matches_generation(&section, subtitle) {
-            return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_CHANGED));
+        if loaded.is_empty() || loaded.len() > canonical.len() {
+            return Err(stream_error("leased section batch returned an invalid result length"));
         }
-        for text in [&section.element.introduction, &section.element.body, &section.element.postscript] {
-            for reference in narou_rs::illustration_refs::collect(text) {
-                if seen_refs.insert(reference.clone()) { raw_refs.push(reference); }
+        let consumed = loaded.len();
+        for (position, canonical_bytes) in loaded.drain(..).enumerate() {
+            let subtitle = &batch[position];
+            let (bytes, actual_key) = match canonical_bytes {
+                Some(bytes) => (bytes, canonical[position].clone()),
+                None => {
+                    let mut found = None;
+                    for fallback in keys.legacy_section_fallbacks(&subtitle.index, &subtitle.file_subtitle) {
+                        let lease = access.read().map_err(stream_error)?;
+                        if let Some(bytes) = lease.read_small(&fallback).await.map_err(stream_error)? {
+                            found = Some((bytes, fallback));
+                            break;
+                        }
+                    }
+                    match found {
+                        Some(found) => found,
+                        None => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_MISSING)),
+                    }
+                }
+            };
+            let section = match deserialize_section(&bytes) {
+                Ok(section) => section,
+                Err(_) => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_CHANGED)),
+            };
+            if !section_matches_generation(&section, subtitle) {
+                return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_CHANGED));
             }
+            for text in [&section.element.introduction, &section.element.body, &section.element.postscript] {
+                for reference in narou_rs::illustration_refs::collect(text) {
+                    if seen_refs.insert(reference.clone()) { raw_refs.push(reference); }
+                }
+            }
+            section_keys.push(actual_key);
         }
-        section_keys.push(actual_key);
+        offset += consumed;
     }
     let (transfers, contents) = section_references(services, d1, &section_keys).await?;
     let mut inputs: Vec<BrowserEpubInput> = Vec::new();
@@ -366,21 +397,26 @@ async fn normal_source_plan(
             add_candidate(&mut candidates, &mut positions, key, true);
         }
     }
+    let candidate_keys: Vec<ObjectKey> = candidates.iter().map(|(key, _)| key.clone()).collect();
+    let resolved = resolve_illustration_inputs(services, d1, &candidate_keys, expires_at, true).await?;
     let mut illustration_inputs = 0usize;
-    for group in candidates.chunks(4) {
-        let probes = group.iter().map(|(key, _)| async move { services.assets.stat(key).await });
-        let results = futures::future::join_all(probes).await;
-        for ((key, referenced), stat) in group.iter().zip(results) {
-            if stat.map_err(stream_error)?.is_none() { continue; }
-            if illustration_inputs >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
-                return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT));
+    for ((_, referenced), state) in candidates.into_iter().zip(resolved) {
+        match state {
+            IllustrationLookup::Missing | IllustrationLookup::Tombstone => continue,
+            IllustrationLookup::Ready(input) => {
+                if illustration_inputs >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT));
+                }
+                inputs.push(input);
+                illustration_inputs += 1;
             }
-            match resolve_illustration_input(services, d1, key, expires_at).await? {
-                Ok(input) => { inputs.push(input); illustration_inputs += 1; }
-                Err(_) if *referenced => {
+            IllustrationLookup::Unavailable(_) => {
+                if illustration_inputs >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT));
+                }
+                if referenced {
                     return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATIONS_NOT_S3));
                 }
-                Err(_) => {}
             }
         }
     }
@@ -481,18 +517,23 @@ async fn virtual_source_plan(
     for key in plan.illustrations.values() {
         if seen_images.insert(key.as_ref().to_string()) { images.push(key.clone()); }
     }
+    let resolved = resolve_illustration_inputs(services, d1, &images, expires_at, true).await?;
     let mut illustration_inputs = 0usize;
-    for group in images.chunks(4) {
-        let probes = group.iter().map(|key| async move { services.assets.stat(key).await });
-        let results = futures::future::join_all(probes).await;
-        for (key, stat) in group.iter().zip(results) {
-            if stat.map_err(stream_error)?.is_none() { continue; }
-            if illustration_inputs >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
-                return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT));
+    for state in resolved {
+        match state {
+            IllustrationLookup::Missing | IllustrationLookup::Tombstone => continue,
+            IllustrationLookup::Ready(input) => {
+                if illustration_inputs >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT));
+                }
+                inputs.push(input);
+                illustration_inputs += 1;
             }
-            match resolve_illustration_input(services, d1, key, expires_at).await? {
-                Ok(input) => { inputs.push(input); illustration_inputs += 1; }
-                Err(_) => return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATIONS_NOT_S3)),
+            IllustrationLookup::Unavailable(_) => {
+                if illustration_inputs >= BROWSER_EPUB_MAX_ILLUSTRATIONS {
+                    return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT));
+                }
+                return browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATIONS_NOT_S3));
             }
         }
     }
@@ -641,10 +682,9 @@ async fn virtual_plan_response_from_metadata(
             Err(_) => return Ok(None),
         }
     }
-    for key in &candidate_keys {
-        if let Ok(input) = resolve_illustration_input(services, d1, key, expires_at).await? {
-            inputs.push(input);
-        }
+    let resolved = resolve_illustration_inputs(services, d1, &candidate_keys, expires_at, false).await?;
+    for state in resolved {
+        if let IllustrationLookup::Ready(input) = state { inputs.push(input); }
     }
     let mut virtual_members: Vec<BrowserEpubVirtualMember> = Vec::with_capacity(metadata.members.len());
     for member in &metadata.members {

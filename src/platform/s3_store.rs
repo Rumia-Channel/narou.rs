@@ -335,9 +335,17 @@ impl S3Store {
     pub fn illustration_pool_enabled_for(&self,key:&ObjectKey)->bool{self.location.has_pool_alternate(key)}
 
 
-    async fn stat_object(&self, key: &ObjectKey) -> Result<Option<ObjectMetadata>> {
+    /// Stat an object and report whether the legacy `挿絵/` layout answered
+    /// (only possible for a dedup-pool-eligible key).
+    async fn stat_object_with_layout(&self, key: &ObjectKey) -> Result<Option<(ObjectMetadata, bool)>> {
         self.renew_stage_progress(key).await?;
-        let response = self.stream_get_object(key, &[("range", "bytes=0-0")]).await?;
+        let mut legacy = false;
+        let mut response = self.stream_get(&self.location.object_url(key), &[("range", "bytes=0-0")]).await?;
+        if response.status == 404 && self.location.has_pool_alternate(key) {
+            drop(response);
+            response = self.stream_get(&self.location.legacy_object_url(key), &[("range", "bytes=0-0")]).await?;
+            legacy = true;
+        }
         if response.status == 404 { return Ok(None); }
         // 416 の分類は `bytes */N` のサイズ可否で決める。
         //   `bytes */0`          … 0 バイト(または不在)。stat は 0 サイズの
@@ -359,13 +367,37 @@ impl S3Store {
             .header("last-modified")
             .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
             .map(|value| value.with_timezone(&chrono::Utc));
-        Ok(Some(ObjectMetadata {
+        Ok(Some((ObjectMetadata {
             key: key.clone(),
             size,
             etag,
             content_type,
             last_modified,
-        }))
+        }, legacy)))
+    }
+
+    async fn stat_object(&self, key: &ObjectKey) -> Result<Option<ObjectMetadata>> {
+        Ok(self.stat_object_with_layout(key).await?.map(|(metadata, _)| metadata))
+    }
+
+    /// Resolve an existing dedup/legacy illustration, its size and a presigned
+    /// GET URL in one metadata read. `presign_get_url_prefer_existing` repeats
+    /// the pool probe after a separate stat, doubling S3 round trips when a
+    /// browser EPUB plan resolves many legacy illustrations.
+    pub async fn stat_with_presigned_get(
+        &self,
+        key: &ObjectKey,
+        expires_secs: u64,
+    ) -> Result<Option<(ObjectMetadata, String)>> {
+        let Some((metadata, legacy)) = self.stat_object_with_layout(key).await? else {
+            return Ok(None);
+        };
+        let storage_key = if legacy {
+            self.location.legacy_storage_key(key)
+        } else {
+            self.location.storage_key(key)
+        };
+        Ok(Some((metadata, self.presign_storage_url(&storage_key, expires_secs))))
     }
 
     async fn read_object(&self, key: &ObjectKey, limit: Option<usize>) -> Result<Option<Vec<u8>>> {
@@ -1849,6 +1881,57 @@ mod tests {
         )
         .unwrap();
         assert!(url.contains("illustrations"), "pool URL: {url}");
+    }
+
+    #[test]
+    fn stat_with_presigned_get_probes_each_layout_at_most_once() {
+        let hex = "1187327c6d0f0b0b19b33ab211a549023aa9a41f359c6d0a827d7bd99f8d5994";
+        let key = key(&format!("novels/site/title/挿絵/{hex}.png"));
+        let ranged = || HttpResponse {
+            status: 206,
+            headers: vec![
+                ("content-range".to_string(), "bytes 0-0/10".to_string()),
+                ("content-length".to_string(), "1".to_string()),
+            ],
+            body: b"x".to_vec(),
+        };
+
+        // Pool hit: one GET, signed directly against the pool layout.
+        let http = Arc::new(MockHttpClient::new());
+        let store = dedup_store(http.clone());
+        let pool_url = store.location.object_url(&key);
+        http.add_response(&pool_url, ranged());
+        let (metadata, url) = futures::executor::block_on(
+            store.stat_with_presigned_get(&key, 60),
+        ).unwrap().expect("pool object");
+        assert_eq!(metadata.size, 10);
+        assert!(url.contains("illustrations"), "pool URL: {url}");
+        assert_eq!(http.requested_urls(), vec![format!("GET {pool_url}")]);
+
+        // Legacy fallback: pool 404 then legacy metadata, with no third probe.
+        let http = Arc::new(MockHttpClient::new());
+        let store = dedup_store(http.clone());
+        let pool_url = store.location.object_url(&key);
+        let legacy_url = store.location.legacy_object_url(&key);
+        http.add_response(&pool_url, HttpResponse { status: 404, headers: Vec::new(), body: Vec::new() });
+        http.add_response(&legacy_url, ranged());
+        let (metadata, url) = futures::executor::block_on(
+            store.stat_with_presigned_get(&key, 60),
+        ).unwrap().expect("legacy object");
+        assert_eq!(metadata.size, 10);
+        assert!(url.contains("%E6%8C%BF%E7%B5%B5"), "legacy URL: {url}");
+        assert!(!url.contains("illustrations"), "legacy URL: {url}");
+        assert_eq!(http.requested_urls(), vec![format!("GET {pool_url}"), format!("GET {legacy_url}")]);
+
+        // Missing in both layouts: no metadata and no presigned URL.
+        let http = Arc::new(MockHttpClient::new());
+        let store = dedup_store(http.clone());
+        let pool_url = store.location.object_url(&key);
+        let legacy_url = store.location.legacy_object_url(&key);
+        http.add_response(&pool_url, HttpResponse { status: 404, headers: Vec::new(), body: Vec::new() });
+        http.add_response(&legacy_url, HttpResponse { status: 404, headers: Vec::new(), body: Vec::new() });
+        assert!(futures::executor::block_on(store.stat_with_presigned_get(&key, 60)).unwrap().is_none());
+        assert_eq!(http.requested_urls(), vec![format!("GET {pool_url}"), format!("GET {legacy_url}")]);
     }
 
     #[test]

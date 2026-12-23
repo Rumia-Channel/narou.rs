@@ -185,6 +185,10 @@ pub(crate) fn required_s3(env: &Env) -> worker::Result<bool> {
 struct WorkerObjectStores {
     objects: Arc<dyn ObjectStore>,
     assets: Arc<dyn AssetStore>,
+    /// Transfer-unaware view of the same assets. Browser EPUB planning resolves
+    /// `transfer_object_refs` in batches and only reaches ordinary storage for
+    /// keys that have no reference.
+    ordinary_assets: Arc<dyn AssetStore>,
     s3_illustrations: Option<Arc<S3Store>>,
     stage_store: Option<Arc<S3Store>>,
 }
@@ -249,6 +253,7 @@ async fn build_object_stores(
         split = split.with_staging((store.clone(), store.clone()));
     }
     let split = Arc::new(split);
+    let ordinary_assets: Arc<dyn AssetStore> = split.clone();
     let lease_store = Arc::new(D1ObjectStore::new(db.primary_view()));
     let refs = crate::content_store::TransferReferenceStore::new(
         db.primary_view(), split.clone(), split, lease_store.clone(),
@@ -278,6 +283,7 @@ async fn build_object_stores(
     Ok(WorkerObjectStores {
         objects,
         assets,
+        ordinary_assets,
         s3_illustrations: s3_handle,
         stage_store,
     })
@@ -1221,6 +1227,10 @@ pub struct ReadServices {
     pub app: AppServices,
     pub objects: Arc<dyn ObjectStore>,
     pub assets: Arc<dyn AssetStore>,
+    /// Ordinary (non-transfer-reference) asset tier. Callers that already
+    /// batched `transfer_object_refs` use this to avoid repeating per-key D1
+    /// reference lookups.
+    pub ordinary_assets: Arc<dyn AssetStore>,
     pub novels: Arc<dyn NovelRepository>,
     pub conversion: narou_rs::application::convert::ConvertService,
     pub db: DbHandle,
@@ -1244,7 +1254,7 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
     let reader = crate::worker_role::is_reader(env)?;
     let db = DbHandle::primary(Arc::new(env.d1("DB")?));
     let subrequests = crate::budget::SubrequestBudget::new();
-    let WorkerObjectStores { objects, assets, s3_illustrations, stage_store, .. } =
+    let WorkerObjectStores { objects, assets, ordinary_assets, s3_illustrations, stage_store, .. } =
         build_object_stores(env, &db, subrequests, false, reader).await?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let freeze = Arc::new(D1FreezeStore::new(db.clone()));
@@ -1277,6 +1287,7 @@ pub async fn build_read_services(env: &Env) -> worker::Result<ReadServices> {
         app,
         objects,
         assets,
+        ordinary_assets,
         novels,
         conversion,
         db,

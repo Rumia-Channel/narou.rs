@@ -2002,6 +2002,115 @@ try {
     }
   });
 
+  await check('browser EPUB source plans batch leased section reads under S3 latency', async () => {
+    const saved = await sql("SELECT value_json,value_yaml FROM app_state WHERE scope='local' AND key='convert.keep-txt'");
+    await sql("INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','convert.keep-txt','false','false') ON CONFLICT(scope,key) DO UPDATE SET value_json='false',value_yaml='false'");
+    fixture.simulateLatency(true);
+    try {
+      const startIndex = fixture.requests.length;
+      const start = performance.now();
+      const response = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/browser-epub/plan`, {
+        headers: { 'x-test-epub-reads': '1' },
+        signal: AbortSignal.timeout(60_000),
+      });
+      const elapsedMs = Math.round(performance.now() - start);
+      await expectStatus(response, 200, 'uncached browser plan under latency');
+      const body = await response.json();
+      const reads = JSON.parse(response.headers.get('x-test-epub-reads'));
+      const sectionReads = fixture.requests.slice(startIndex).filter(request =>
+        request.method === 'GET' && request.logicalKey.startsWith('content/'));
+      console.log('    Browser source plan ' + JSON.stringify({ elapsedMs, sectionReads: sectionReads.length, reads }));
+      assert.equal(body.supported, true, JSON.stringify(body));
+      assert.equal(body.plan.source.sections.length, PLAIN.sections.length);
+      assert.equal(sectionReads.length, PLAIN.sections.length, 'prefetching must fetch each section body once');
+      assert(reads.singleTransfer < 40,
+        `section reads must batch transfer lookups (saw ${reads.singleTransfer} single-key queries)`);
+      assert.equal(reads.singleContent, 0, 'source plan must batch content lookups');
+      assert(reads.transferBatches >= 4, 'section batches must use one transfer lookup per window');
+      assert(reads.contentBatches >= 4, 'section batches must use one content lookup per window');
+      assert(elapsedMs < 20_000, `source plan exceeded the latency budget (${elapsedMs}ms)`);
+    } finally {
+      fixture.simulateLatency(false);
+      const row = saved?.[0]?.results?.[0];
+      if (row) {
+        await sql(`INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','convert.keep-txt',${quote(row.value_json)},${quote(row.value_yaml)}) ON CONFLICT(scope,key) DO UPDATE SET value_json=excluded.value_json,value_yaml=excluded.value_yaml`);
+      } else {
+        await sql("DELETE FROM app_state WHERE scope='local' AND key='convert.keep-txt'");
+      }
+    }
+  });
+
+  await check('browser EPUB cached plans batch illustration lookups and probe each layout once', async () => {
+    const plainPrefix = novelPrefix(PLAIN);
+    const textKey = `${plainPrefix}/novel.txt`;
+    const blobKey = 'content/browser-plan-image-batch.bin';
+    const textBytes = Buffer.from(`${PLAIN.title}\n${PLAIN.author}\n\n挿絵バッチ検証本文です。\n`);
+    const textSha = createHash('sha256').update(textBytes).digest('hex');
+    const addedObjects = [];
+    const savedKeep = await sql("SELECT value_json,value_yaml FROM app_state WHERE scope='local' AND key='convert.keep-txt'");
+    try {
+      // 16 hash-named illustrations live only at the legacy `挿絵/` layout:
+      // each must probe the pool, fall back once, and reuse that decision for
+      // presigning. 8 ordinary legacy names need a single metadata GET.
+      for (let index = 0; index < 16; index += 1) {
+        const bytes = Buffer.concat([BUDGET_IMAGE, Buffer.from(`pool-fallback-${index}`)]);
+        const hash = createHash('sha256').update(bytes).digest('hex');
+        const path = `/${bucket}/${prefix}/${plainPrefix}/挿絵/${hash}.png`;
+        fixture.objects.set(path, bytes);
+        addedObjects.push(path);
+      }
+      for (let index = 0; index < 8; index += 1) {
+        const path = `/${bucket}/${prefix}/${plainPrefix}/挿絵/batch-plain-${index}.png`;
+        fixture.objects.set(path, BUDGET_IMAGE);
+        addedObjects.push(path);
+      }
+      const textPath = `/${bucket}/${prefix}/${blobKey}`;
+      fixture.objects.set(textPath, textBytes);
+      addedObjects.push(textPath);
+      await sql([
+        `INSERT OR REPLACE INTO content_objects(object_key,blob_key,size,stored_size,encoding,crc32,sha256,updated_at,content_type,verified) ` +
+          `VALUES (${quote(textKey)},${quote(blobKey)},${textBytes.length},${textBytes.length},'none',${crc32(textBytes)},${quote(textSha)},'2026-10-15T00:00:00+00:00','text/plain',1)`,
+        "INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','convert.keep-txt','true','true') ON CONFLICT(scope,key) DO UPDATE SET value_json='true',value_yaml='true'",
+      ]);
+      fixture.simulateLatency(true);
+      const startIndex = fixture.requests.length;
+      const start = performance.now();
+      const response = await admin(reader.base, `/api/read/v1/novels/${PLAIN.id}/browser-epub/plan`, {
+        headers: { 'x-test-epub-reads': '1' },
+        signal: AbortSignal.timeout(30_000),
+      });
+      const elapsedMs = Math.round(performance.now() - start);
+      await expectStatus(response, 200, 'cached browser plan with many illustrations');
+      const body = await response.json();
+      const reads = JSON.parse(response.headers.get('x-test-epub-reads'));
+      const imageReads = fixture.requests.slice(startIndex).filter(request =>
+        request.method === 'GET' && request.logicalKey.endsWith('.png'));
+      const illustrations = body.plan?.inputs?.filter(input => input.role === 'illustration') ?? [];
+      console.log('    Browser cached illustration plan ' + JSON.stringify({ elapsedMs, imageReads: imageReads.length, reads }));
+      assert.equal(body.supported, true, JSON.stringify(body));
+      assert(body.plan.inputs.some(input => input.role === 'text'), 'this workload must use the cached converted-text lane');
+      assert.equal(illustrations.length, 24);
+      assert(illustrations.every(input => input.url.includes('X-Amz-Signature=')), 'every resolved illustration must be presigned');
+      assert(illustrations.every(input => !input.url.includes('/illustrations/')), 'legacy-layout objects must sign their legacy URL');
+      assert.equal(imageReads.length, 40,
+        '16 legacy hash keys use pool+legacy probes and 8 ordinary keys use one GET, with no presign re-probe');
+      assert(reads.transferBatches >= 1, 'illustration transfer references must use one batched lookup');
+      assert(reads.singleTransfer < 20,
+        `illustration lookups must not repeat per-key transfer queries (saw ${reads.singleTransfer})`);
+      assert(elapsedMs < 4_000, `illustration plan exceeded the latency budget (${elapsedMs}ms)`);
+    } finally {
+      fixture.simulateLatency(false);
+      await sql("DELETE FROM content_objects WHERE object_key=" + quote(textKey));
+      const row = savedKeep?.[0]?.results?.[0];
+      if (row) {
+        await sql(`INSERT INTO app_state(scope,key,value_json,value_yaml) VALUES ('local','convert.keep-txt',${quote(row.value_json)},${quote(row.value_yaml)}) ON CONFLICT(scope,key) DO UPDATE SET value_json=excluded.value_json,value_yaml=excluded.value_yaml`);
+      } else {
+        await sql("DELETE FROM app_state WHERE scope='local' AND key='convert.keep-txt'");
+      }
+      for (const path of addedObjects) fixture.objects.delete(path);
+    }
+  });
+
   await check('browser EPUB source lane renders uncached, custom-order and virtual books and matches Worker EPUBs', async () => {
     const artifactDir = join(root, 'public', 'assets', 'epub-wasm');
     const artifactManifest = JSON.parse(readFileSync(join(artifactDir, 'manifest.json'), 'utf8'));
