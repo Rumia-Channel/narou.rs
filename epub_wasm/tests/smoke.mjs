@@ -532,4 +532,41 @@ function sourcePlan(o) {
   assert(epubHasBytes(outD.entries, pngBytes), "(d) dynamically aliased illustration missing from EPUB");
   console.log("source (d) dynamic virtual PASS");
 }
+// (e) identical image bytes under different names are embedded once and both
+// references are rewritten to the canonical EPUB image path.
+{
+  const sectionKeyE = "novels/test/book/本文/1 第一話.yaml";
+  const imageKeyE1 = "novels/test/book/挿絵/dup-a.png";
+  const imageKeyE2 = "novels/test/book/挿絵/dup-b.png";
+  const sectionBytesE = sectionYaml({
+    body: "重複画像の検証です。\n［＃挿絵（挿絵/dup-a.png）入る］\n間の文章。\n［＃挿絵（挿絵/dup-b.png）入る］\n",
+  });
+  const planE = sourcePlan({
+    stored: ["挿絵/dup-a.png", "挿絵/dup-b.png"],
+    inputs: [
+      planInput(sectionKeyE, "section", sectionBytesE, sha256Hex(sectionBytesE)),
+      planInput(imageKeyE1, "illustration", pngBytes, sha256Hex(pngBytes)),
+      planInput(imageKeyE2, "illustration", pngBytes, sha256Hex(pngBytes)),
+    ],
+    source: {
+      record: recordJson(),
+      settings: defaultSettingsJson(),
+      toc: {
+        title: "テスト小説", author: "テスト著者", toc_url: "https://example.invalid/novel/",
+        subtitles: [subtitleJson({ index: "1", href: "1.html", chapter: "", subtitle: "第一話", file_subtitle: "第一話" })],
+      },
+      sections: [{ input_key: sectionKeyE, override_headings: false }],
+      virtual_members: [],
+    },
+  });
+  const blobsE = new Map([[sectionKeyE, sectionBytesE], [imageKeyE1, pngBytes], [imageKeyE2, pngBytes]]);
+  const outE = await runPlan2(planE, blobsE);
+  const imagesE = Array.from(outE.entries.keys()).filter((name) => /^item\/image\//.test(name));
+  assert(imagesE.length === 1, "identical image bytes must be embedded once: " + imagesE.join(", "));
+  assert(outE.summary.images === 1, "image summary must count the deduplicated image once");
+  const textE = epubTextAll(outE.entries);
+  assert(textE.includes("重複画像の検証です") && textE.includes("間の文章"), "(e) body text missing");
+  assert(!textE.includes("dup-a.png") && !textE.includes("dup-b.png"), "(e) duplicate source references must be rewritten");
+  console.log("source (e) duplicate image bytes PASS");
+}
 console.log("smoke source-mode PASS");

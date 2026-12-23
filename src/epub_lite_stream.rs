@@ -1,6 +1,6 @@
 //! Bounded asynchronous EPUB preparation. Only metadata and one section are resident.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -45,8 +45,42 @@ fn rewrite_line(line: String, index: Option<&IllustrationIndex>) -> String {
     }).0
 }
 
-/// 圧縮で JPEG になることが確定したアセットの EPUB 内パスを `.jpg` へ
-/// 揃える。Lite `collect_assets` のリネームと同じ規則: 拡張子だけを差し替え、
+/// Collapse image assets whose original staged bytes have the same SHA-256.
+/// The first occurrence keeps its EPUB path; later references are merged into
+/// that canonical asset so the renderer rewrites all of them to one image.
+/// This handles identical bytes stored under different logical names (for
+/// example the same illustration shared by multiple virtual-book members),
+/// which reference-based planning alone cannot deduplicate.
+pub fn deduplicate_assets_by_content(
+    assets: Vec<CollectedAsset>,
+    cover: Option<String>,
+    snapshots: &BTreeMap<String, StagedAsset>,
+) -> (Vec<CollectedAsset>, Option<String>) {
+    let mut canonical_by_hash: HashMap<String, usize> = HashMap::new();
+    let mut output: Vec<CollectedAsset> = Vec::with_capacity(assets.len());
+    let mut cover_path = cover;
+    for asset in assets {
+        let Some(hash) = snapshots.get(&asset.source).map(|snapshot| snapshot.sha256.clone()) else {
+            output.push(asset);
+            continue;
+        };
+        if let Some(&index) = canonical_by_hash.get(&hash) {
+            let canonical = &mut output[index];
+            canonical.references.extend(asset.references);
+            canonical.available.extend(asset.available);
+            if asset.is_cover { canonical.is_cover = true; }
+            if cover_path.as_deref() == Some(asset.asset.path.as_str()) {
+                cover_path = Some(canonical.asset.path.clone());
+            }
+        } else {
+            canonical_by_hash.insert(hash, output.len());
+            output.push(asset);
+        }
+    }
+    (output, cover_path)
+}
+
+/// 圧縮で JPEG になることが確定したアセットの EPUB 内パスを `.jpg` へ/// 揃える。Lite `collect_assets` のリネームと同じ規則: 拡張子だけを差し替え、
 /// media type を `image/jpeg` にする。表紙パス (`cover`) はリネーム前の位置を
 /// 覚えてから追従させる。`conversions` は `compress_probe` の結果
 /// (source → JPEG 出力になるか)。native / Worker 共通。
@@ -575,6 +609,43 @@ mod tests {
         // 変換対象でない方は触らない
         assert_eq!(assets[1].asset.path, "image/0002.png");
         assert_eq!(assets[1].asset.media_type, "image/png");
+    }
+
+    #[test]
+    fn identical_image_bytes_are_merged_and_references_follow_the_canonical_asset() {
+        let asset = |path: &str, reference: &str, source: &str, resolved: &str, is_cover: bool| {
+            aozora_epub3_lite::pipeline::CollectedAsset {
+                asset: aozora_epub3_lite::EpubAsset::lazy(path.to_string(), "image/png"),
+                references: vec![reference.to_string()],
+                available: vec![true],
+                source: source.to_string(),
+                resolved: resolved.to_string(),
+                dimensions: None,
+                is_cover,
+                rotate: 0,
+            }
+        };
+        let staged = |sha: &str| StagedAsset {
+            key: ObjectKey::try_new("fixture/stage").unwrap(),
+            size: 1,
+            sha256: sha.to_string(),
+        };
+        let assets = vec![
+            asset("image/0001.png", "挿絵/a.png", "a.png", "0001.png", false),
+            asset("image/0002.png", "挿絵/b.png", "b.png", "0002.png", true),
+            asset("image/0003.png", "挿絵/c.png", "c.png", "0003.png", false),
+        ];
+        let mut snapshots = BTreeMap::new();
+        snapshots.insert("a.png".to_string(), staged("same"));
+        snapshots.insert("b.png".to_string(), staged("same"));
+        snapshots.insert("c.png".to_string(), staged("other"));
+        let (assets, cover) = deduplicate_assets_by_content(assets, Some("image/0002.png".into()), &snapshots);
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].asset.path, "image/0001.png");
+        assert_eq!(assets[0].references, vec!["挿絵/a.png", "挿絵/b.png"]);
+        assert!(assets[0].is_cover);
+        assert_eq!(cover.as_deref(), Some("image/0001.png"));
+        assert_eq!(assets[1].source, "c.png");
     }
 
     #[test]
