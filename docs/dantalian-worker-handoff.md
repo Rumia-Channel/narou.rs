@@ -28,7 +28,7 @@ Dantalian の Web 小説 (narou.rs) 直接連携を対応させてください�
   すべて対象: 未変換/`convert.keep-txt=false`、独自 EPUB 順 (話の並び替え)、
   仮想小説 (メンバー結合・メンバー内画像)、通常作品すべて。cached converted_text
   (`novel.txt`) は任意の高速経路であり、前提ではない。
-- plan は schema 2。cached lane なら `source` 無しで `role:"text"` 入力、それ以外は
+- plan は schema 3。cached lane なら `source` 無しで `role:"text"` 入力、それ以外は
   `plan.source` に生の TOC・本文セクション・設定・仮想メンバー情報を入れ、wasm が
   本文レンダリングから AozoraEpub3_Lite を通して EPUB を生成する。
 - ブラウザ/Worker が扱えない入力だけが structured fallback になる: 入力や参照画像が
@@ -59,7 +59,7 @@ API 詳細/ABI/フォールバック理由は browser-epub-api.md が正。
 
 ### 2.2 Plan の主な値 (詳細は browser-epub-api.md)
 
-- plan.engine: build_id, abi_version=1, schema_version=2, manifest_url,
+- plan.engine: build_id, abi_version=2, schema_version=3, manifest_url,
   loader_url, loader_sha256, wasm_url, wasm_sha256。
 - plan.novel: id, revision (RFC3339 last_update), title, author, filename。
 - plan.options: title, author, vertical, cover_from_first_image, font_always,
@@ -92,7 +92,7 @@ API 詳細/ABI/フォールバック理由は browser-epub-api.md が正。
 
 - 現時点の artifact manifest build_id:
   218b4a43d864195884b2aa25d92ec4e5a7ec0124a3119de238540641bc3aa636
-  (schema 2 / abi 1)。loader は 19,994 バイト、wasm は 7,267,844 バイト
+  (schema 3 / abi 2)。artifact のサイズは manifest.json を参照。
   (本文レンダラーを wasm に含むため schema 1 の約6.6MB から増加)。
 - narou.rs Worker が /assets/epub-wasm/epub_wasm.js, epub_wasm_bg.wasm,
   manifest.json, LICENSE.md, SOURCE.txt を配信する。Access-Control-Allow-Origin: *
@@ -172,7 +172,7 @@ browser-epub-api.md §5 が正。要点:
 - 例: static/js/narou-epub-conversion.js (メインスレッドのオーケストレータ) と
   static/js/narou-epub-conversion-worker.js (Dedicated Worker)。
 - メインは設定・キャッシュミス・オンラインを確認し、narouClient と同じ
-  connection.api_base へ plan を fetch。plan.supported && plan.schema_version===2
+  connection.api_base へ plan を fetch。plan.supported && plan.schema_version===3
   を確認。novel.id/revision が現在 loaded novel と一致することを確認。
   `keep-txt` や `novel.txt` の有無、独自順、仮想小説かどうかで門前払いしない
   (それらは plan 側/`plan.source` が扱う)。plan JSON は加工せず Worker に渡す。

@@ -230,6 +230,36 @@ pub struct VirtualPlanMember {
     pub aliases: BTreeMap<String, String>,
 }
 
+/// Metadata-only plan for the schema-3 browser EPUB source lane. No section
+/// body is read on the server; the wasm engine fetches each body through the
+/// presigned inputs and allocates first-appearance aliases itself.
+pub struct BrowserVirtualPlan {
+    pub toc: TocFile,
+    pub sections: Vec<BrowserVirtualSection>,
+    pub members: Vec<BrowserVirtualMember>,
+}
+
+pub struct BrowserVirtualSection {
+    pub key: ObjectKey,
+    pub index: String,
+    pub href: String,
+    pub chapter: String,
+    pub member_index: usize,
+}
+
+pub struct BrowserVirtualMember {
+    pub id: i64,
+    pub sitename: String,
+    pub file_title: String,
+    pub use_subdirectory: bool,
+    pub illustration_index: Option<IllustrationIndex>,
+    /// Superset of member illustrations the wasm engine may reference. Only
+    /// candidates that resolve to presignable S3 inputs are included in the
+    /// plan; an unknown reference fails conversion and the client falls back
+    /// to the server-side EPUB path.
+    pub candidates: Vec<ObjectKey>,
+}
+
 struct Discovered {
     subtitles: Vec<crate::downloader::SubtitleInfo>,
     references: Vec<SectionReference>,
@@ -685,6 +715,71 @@ pub async fn load_plan(
     })
 }
 
+/// Metadata-only counterpart of [`load_plan`] for the browser EPUB source
+/// lane. Reads member records, TOCs and illustration indexes only; section
+/// bodies are never opened. Returns `Ok(None)` when a custom interleaving
+/// order needs the existing discovery pass to preserve alias ordering.
+pub async fn load_browser_plan_metadata(
+    scope: &mut NovelReadScope,
+    record: &NovelRecord,
+    members: &[i64],
+    repository: &dyn NovelRepository,
+    persistence: &PersistenceService,
+    order: Option<&super::epub_order::SavedOrder>,
+) -> Result<Option<BrowserVirtualPlan>> {
+    if members.is_empty() {
+        return Err(NarouError::InvalidTarget("バーチャル小説にメンバーがありません".into()));
+    }
+    if order.is_some_and(|saved| saved.is_custom()) {
+        return Ok(None);
+    }
+    let records = load_admitted_member_records(scope, repository, members).await?;
+    let mut toc = plan_toc(record, Vec::new());
+    let mut sections = Vec::new();
+    let mut browser_members = Vec::with_capacity(members.len());
+    for (member_index, id) in members.iter().enumerate() {
+        let member = &records[id];
+        let keys = NovelObjectKeys::new(&member.sitename, &member.file_title, member.use_subdirectory)?;
+        let prefix = ObjectPrefix::from(keys.prefix().clone());
+        let toc_key = keys.toc();
+        let toc_bytes = scope.read_small(&prefix, &toc_key).await?
+            .ok_or_else(|| NarouError::NotFound(toc_key.to_string()))?;
+        let member_toc = deserialize_toc(&toc_bytes)?;
+        let illustration_index = persistence.load_cache(&mut scope.lease_for(&prefix).await?, &keys).await?;
+        let mut candidates = std::collections::BTreeSet::new();
+        if let Some(index) = &illustration_index {
+            for filename in index.filenames() {
+                if let Ok(key) = keys.illustration(&filename) { candidates.insert(key); }
+            }
+        }
+        if let Some(names) = persistence.list_illustration_names(&keys, 16).await {
+            for name in names {
+                if let Ok(key) = keys.illustration(&name) { candidates.insert(key); }
+            }
+        }
+        for (position, mut subtitle) in member_toc.subtitles.into_iter().enumerate() {
+            let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
+            let sequence = (toc.subtitles.len() + 1).to_string();
+            let chapter = if position == 0 { member.title.clone() } else { String::new() };
+            let href = subtitle.href.clone();
+            subtitle.index.clone_from(&sequence);
+            subtitle.chapter = chapter.clone();
+            subtitle.subchapter.clear();
+            toc.subtitles.push(subtitle);
+            sections.push(BrowserVirtualSection { key, index: sequence, href, chapter, member_index });
+        }
+        browser_members.push(BrowserVirtualMember {
+            id: *id,
+            sitename: member.sitename.clone(),
+            file_title: member.file_title.clone(),
+            use_subdirectory: member.use_subdirectory,
+            illustration_index,
+            candidates: candidates.into_iter().collect(),
+        });
+    }
+    Ok(Some(BrowserVirtualPlan { toc, sections, members: browser_members }))
+}
+
 fn verify_revision(key: &ObjectKey, bytes: &[u8], expected: &[u8; 32]) -> Result<()> {
     let actual: [u8; 32] = Sha256::digest(bytes).into();
     if actual != *expected {
@@ -996,6 +1091,33 @@ mod tests {
             let illustrations = book.illustrations.snapshot();
             assert_eq!(illustrations.get("挿絵/v1-0.png"), Some(&image_one));
             assert_eq!(illustrations.get("挿絵/v2-1.png"), Some(&image_two));
+        });
+    }
+
+    #[test]
+    fn browser_metadata_plan_builds_synthetic_toc_without_section_reads() {
+        use crate::platform::ObjectStore;
+        futures::executor::block_on(async {
+            let store = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+            let one = record(1, "小説");
+            let two = record(2, "小説");
+            let (keys_one, _) = save_member(&store, &one, "first body").await;
+            save_member(&store, &two, "second body").await;
+            let image = keys_one.illustration("a.png").unwrap();
+            store.write_small(&image, b"image".to_vec()).await.unwrap();
+            let repository = MemoryNovelRepository::from_records(vec![one, two]);
+            let persistence = PersistenceService::new(store);
+            let mut scope = NovelReadScope::new(persistence.objects(), "metadata-plan");
+            let plan = load_browser_plan_metadata(&mut scope, &record(9, "小説"), &[1, 2], &repository, &persistence, None).await.unwrap().unwrap();
+            assert_eq!(plan.sections.len(), 2);
+            assert_eq!(plan.sections.iter().map(|section| section.member_index).collect::<Vec<_>>(), vec![0, 1]);
+            assert_eq!(plan.toc.subtitles[0].index, "1");
+            assert_eq!(plan.toc.subtitles[0].chapter, "Book 1");
+            assert_eq!(plan.toc.subtitles[1].chapter, "Book 2");
+            assert_eq!(plan.members[0].id, 1);
+            assert!(plan.members[0].candidates.contains(&image), "stored illustration candidate missing");
+            assert_eq!(plan.sections[0].key, keys_one.section("1", "episode"));
+            scope.release_all().await.unwrap();
         });
     }
 

@@ -2011,7 +2011,7 @@ try {
     await glue.default({ module_or_path: rawWasm });
     const info = JSON.parse(await glue.codec_info());
     assert.equal(info.build_id, artifactManifest.build_id);
-    assert.equal(artifactManifest.schema_version, 2);
+    assert.equal(artifactManifest.schema_version, 3);
 
     function parseZip(bytes) {
       let eocd = -1;
@@ -2153,7 +2153,8 @@ try {
       assert.deepEqual(virtualPlan.source.sections.map((s) => s.virtual_transform.member_index), [0, 0, 1]);
       assert(virtualPlan.inputs.filter((input) => input.role === 'illustration').length >= 2,
         'virtual member illustrations must be presigned aliases');
-      assert(Object.keys(virtualPlan.illustration_sources).length >= 2);
+      assert(virtualPlan.source.virtual_members.some((member) => member.dynamic_aliases),
+        'member-order virtual plans use the metadata-only dynamic alias lane');
       const virtualBrowser = await convertPlan(virtualPlan);
       for (const marker of ['読み取り配信用の第一話の本文', '読み取り配信用の第二話の本文', '読み取り配信用のメンバー第三話の本文']) {
         assert(Array.from(virtualBrowser.entries.values()).some((bytes) => bytes.includes(Buffer.from(marker))),

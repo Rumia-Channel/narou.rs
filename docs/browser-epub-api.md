@@ -1,7 +1,7 @@
 # ブラウザ EPUB 変換 API / WASM ABI (実装済み)
 
 日付: 2026-12-23
-状態: **narou.rs 側実装済み (全ソースレーン対応・schema 2)** (Worker の plan API + GPL epub_wasm 成果物)。
+状態: **narou.rs 側実装済み (全ソースレーン対応・schema 3)** (Worker の plan API + GPL epub_wasm 成果物)。
 Dantalian 側の組み込み手順は [dantalian-worker-handoff.md](dantalian-worker-handoff.md) を参照。
 
 ## 1. 概要
@@ -61,7 +61,7 @@ S3 入力の presigned URL を含める。wasm は各セクション YAML を取
 | GET/HEAD /api/read/v1/novels/{id}/browser-epub/plan | 既存 UI セッション/Access 認証 | 既存の external-api.allowed-origins による credentialed CORS (GET/HEAD、Range のみ preflight 許可) | Dantalian 等ブラウザ連携用 |
 
 Native でも同じ 3 ルートを認証込みで登録するが、200 で
-{"schema_version":2,"supported":false,"fallback_reason":"unsupported_platform"}
+{"schema_version":3,"supported":false,"fallback_reason":"unsupported_platform"}
 を返す。認証失敗は既存どおり 401/403。不正な ID は 400。存在しない作品は
 Worker では 404。応答はすべて Cache-Control: no-store。許可 Origin の
 preflight は既存の read API と同じ。
@@ -77,14 +77,14 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 形 (例。engine URL/hash と inputs は実際の値):
 
     {
-      "schema_version": 2,
+      "schema_version": 3,
       "supported": true,
       "plan": {
-        "schema_version": 2,
+        "schema_version": 3,
         "engine": {
           "build_id": "218b4a43...64hex",
-          "abi_version": 1,
-          "schema_version": 2,
+          "abi_version": 2,
+          "schema_version": 3,
           "manifest_url": "https://narou.example/assets/epub-wasm/manifest.json?v=...",
           "loader_url": "https://narou.example/assets/epub-wasm/epub_wasm.js?v=...",
           "loader_sha256": "...",
@@ -133,8 +133,8 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 
 ### フィールド
 
-- schema_version: DTO スキーマ番号 (現在 2)。plan は 2 を返し、wasm は
-  schema_version 2 のみ受け付ける。一致しなければフォールバック。
+- schema_version: DTO スキーマ番号 (現在 3)。plan は 3 を返し、wasm は
+  schema_version 3 のみ受け付ける。一致しなければフォールバック。
 - supported / fallback_reason: false の理由。既知の理由:
   browser_epub_disabled, engine_unavailable, s3_unavailable, text_not_s3,
   sections_not_s3, illustrations_not_s3, section_missing, section_changed,
@@ -176,9 +176,14 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
   - sections: 最終出力順の [{input_key, override_headings,
     virtual_transform?}]。override_headings は独自順で見出しを TOC から上書き。
     virtual_transform は {member_index,index,href,chapter} を持つ。
-  - virtual_members: 仮想小説の [{id, aliases: {参照文字列 -> エイリアス}}]。
+  - virtual_members: 仮想小説の [{id, aliases, dynamic_aliases?, sitename?,
+    file_title?, use_subdirectory?, illustration_index?}]。メンバー順の schema 3
+    plan は dynamic_aliases=true とメンバー識別子・挿絵索引を返し、wasm が本文を
+    取得しながら `image_key` と同じ規則で初出順にエイリアスを割り当てる。
+    独自 EPUB 順など discovery が必要な経路では従来どおり aliases を返す。
 - illustration_sources: 仮想小説でエイリアス (例 挿絵/v1-0.png) -> メンバーの
-  元論理キーを引くためのマップ。wasm が画像入力の key 解決に使う。通常は空/省略。
+  元論理キーを引くためのマップ。wasm が画像入力の key 解決に使う。schema 3 の
+  dynamic_aliases 経路では plan では空で、wasm 内で割り当て時に構築される。
 - stored_illustrations/cover_image/illustration_index: Worker の既存判定と同じ。
   source レーンでは stored 一覧に加えて生本文/索引から参照画像を先回り入力し、
   wasm の probe が S3 に存在する参照画像を出力対象にする。
@@ -226,7 +231,7 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
   engine.wasm_url から fetch し sha256 を engine.wasm_sha256 と照合して
   wasm-bindgen init({module_or_path: wasmBytes}) に渡す。
 
-## 5. コールバック ABI (BROWSER_EPUB_ABI_VERSION = 1)
+## 5. コールバック ABI (BROWSER_EPUB_ABI_VERSION = 2)
 
 epub_wasm.js のエクスポート:
 
@@ -256,7 +261,7 @@ epub_wasm.js のエクスポート:
 
 JS 側 staged slot はメモリ上の key -> バイト列/Blob 部品でよい (変換終了時に
 wasm が全 staged key を staged_delete する)。入力 key は staged にせず、
-read_input で処理する。convert_epub は plan.schema_version == 2 を照合し、
+read_input で処理する。convert_epub は plan.schema_version == 3 を照合し、
 plan.source があれば全セクション入力を読んで本文レンダリング (独自順・仮想
 小説を含む) を wasm 内で行い、生成した converted_text を staged slot に書いて
 から従来の AozoraEpub3_Lite 変換へ渡す。plan.source が無ければ従来の role=text
@@ -286,7 +291,7 @@ plan.source があれば全セクション入力を読んで本文レンダリ�
   相対 blob キーに deployment prefix を前置して署名する。挿絵は
   presign_get_url_prefer_existing を使う。
 - 現行 artifact: build_id 218b4a43d864195884b2aa25d92ec4e5a7ec0124a3119de238540641bc3aa636
-  (schema 2 / abi 1、loader 19,994 bytes / wasm 7,267,844 bytes)。
+  (schema 3 / abi 2、loader / wasm はビルドごとに manifest.json が正)。
 - 検証: cargo test --lib (Native ルート/DTO/settings/virtual/source 純関数)、
   cargo clippy -p narou_epub_wasm --target wasm32-unknown-unknown -- -D warnings、
   node scripts/build-epub-wasm.mjs --verify、node epub_wasm/tests/smoke.mjs

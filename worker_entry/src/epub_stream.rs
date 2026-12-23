@@ -211,13 +211,6 @@ pub(crate) async fn build_epub_with_services(
             plan.provide_dimensions(dimensions).map_err(stream_error)?;
         }
         let (mut assets, mut cover) = plan.complete().map_err(stream_error)?;
-        // All source reads are finished: converted text and every referenced
-        // illustration are now private immutable stages. Release the source
-        // admissions before CPU-only image transforms and EPUB assembly so a
-        // long render cannot expire idle reader leases (or make the response
-        // stream renew member leases that it no longer reads).
-        access.release_read().await.map_err(stream_error)?;
-        scope.release_leases().await.map_err(stream_error)?;
         // 圧縮 (`ImageCompress`) が有効なとき、透過の無い静止画は出力が JPEG になる。
         // XHTML が参照する EPUB 内パスを `.jpg` に揃えるため、リネームは `finish` より
         // 前に行う (Lite `collect_assets` と同じ規則)。`prepare_image` のデコードは
