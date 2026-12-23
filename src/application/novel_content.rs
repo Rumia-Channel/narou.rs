@@ -106,9 +106,12 @@ impl NovelContentService {
     ) -> Result<Vec<Option<crate::db::NovelRecord>>, ApplicationError> {
         if ids.is_empty() { return Ok(Vec::new()); }
         for prefix in prefixes.iter().flatten() {
-            scope.lease_for(prefix).await.map_err(ApplicationError::platform)?
-                .validate().await.map_err(ApplicationError::platform)?;
+            scope.lease_for(prefix).await.map_err(ApplicationError::platform)?;
         }
+        // One bounded multi-prefix CAS barrier instead of a sequential control
+        // round trip per member. This matters for virtual novels with many
+        // members while preserving the before/after metadata barrier.
+        scope.validate_all().await.map_err(ApplicationError::platform)?;
         let current = novels.get_many_current(ids).await.map_err(ApplicationError::platform)?;
         if current.len() != ids.len() { return Err(ApplicationError::Platform("current metadata batch is not aligned".into())); }
         for (prefix, record) in prefixes.into_iter().zip(&current) {
@@ -116,8 +119,6 @@ impl NovelContentService {
                 if record.is_some() { return Err(ApplicationError::Conflict("novel appeared during reader admission".into())); }
                 continue;
             };
-            scope.lease_for(&prefix).await.map_err(ApplicationError::platform)?
-                .validate().await.map_err(ApplicationError::platform)?;
             if let Some(record) = record {
                 let keys = NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory).map_err(ApplicationError::platform)?;
                 if keys.prefix().as_ref() != prefix.as_ref().trim_end_matches('/') {
@@ -125,6 +126,7 @@ impl NovelContentService {
                 }
             }
         }
+        scope.validate_all().await.map_err(ApplicationError::platform)?;
         Ok(current)
     }
 
