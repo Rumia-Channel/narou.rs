@@ -46,6 +46,7 @@ use narou_rs::application::browser_epub::{
     BROWSER_EPUB_SCHEMA_VERSION,
 };
 use narou_rs::application::convert::{ConvertedText, render_epub_source_stream};
+use narou_rs::application::virtual_book::image_key;
 use narou_rs::converter::settings::{ImageRotation, NovelSettings};
 use narou_rs::db::NovelRecord;
 use narou_rs::downloader::persistence::section_matches_generation;
@@ -58,7 +59,7 @@ use narou_rs::error::NarouError;
 use narou_rs::illustration_store::IllustrationIndex;
 use narou_rs::platform::asset_codec;
 use narou_rs::platform::{
-    AssetStore, AssetStream, ObjectEncoding, ObjectKey, ObjectMetadata, PlatformFuture,
+    AssetStore, AssetStream, ObjectEncoding, ObjectKey, ObjectMetadata, NovelObjectKeys, PlatformFuture,
     StagedAsset, illustration_key,
 };
 use sha2::{Digest, Sha256};
@@ -411,7 +412,7 @@ fn epub_image_key(
     }
 }
 
-/// Render converted text from the plan's raw TOC/sections (schema 2 source
+/// Render converted text from the plan's raw TOC/sections (schema 2/3 source
 /// mode: uncached text, custom EPUB order, virtual novels). Sections are
 /// fully read (decoded size + optional SHA-256 verified against the plan
 /// input descriptor), generation-checked against the final TOC subtitle,
@@ -424,6 +425,7 @@ async fn render_source_text(
     inputs: &[BrowserEpubInput],
     source: &BrowserEpubRenderSource,
     cleanup: &mut Cleanup,
+    illustration_sources: &mut BTreeMap<String, String>,
 ) -> Result<ConvertedText, JsValue> {
     let record: NovelRecord = serde_json::from_value(source.record.clone())
         .map_err(|error| js_error(format!("invalid source record: {error}")))?;
@@ -438,6 +440,30 @@ async fn render_source_text(
             toc.subtitles.len()
         )));
     }
+    // Schema-3 virtual plans carry member identity/index instead of precomputed
+    // aliases. Resolve references in section order exactly like server-side
+    // discovery and allocate `挿絵/v<id>-<ordinal>.<ext>` on first appearance.
+    let mut dynamic_members: Vec<Option<(NovelObjectKeys, Option<IllustrationIndex>)>> =
+        Vec::with_capacity(source.virtual_members.len());
+    let mut member_aliases: Vec<BTreeMap<String, String>> = Vec::with_capacity(source.virtual_members.len());
+    for member in &source.virtual_members {
+        member_aliases.push(member.aliases.clone());
+        if member.dynamic_aliases {
+            let keys = NovelObjectKeys::new(&member.sitename, &member.file_title, member.use_subdirectory)
+                .map_err(js_error)?;
+            let index = match &member.illustration_index {
+                None => None,
+                Some(value) => Some(serde_json::from_value::<IllustrationIndex>(value.clone())
+                    .map_err(|error| js_error(format!("invalid member illustration_index: {error}")))?),
+            };
+            dynamic_members.push(Some((keys, index)));
+        } else {
+            dynamic_members.push(None);
+        }
+    }
+    let mut sources: BTreeMap<String, String> = illustration_sources.iter()
+        .map(|(alias, key)| (key.clone(), alias.clone()))
+        .collect();
     let mut sections = Vec::with_capacity(source.sections.len());
     for (position, section_input) in source.sections.iter().enumerate() {
         let descriptor = inputs
@@ -502,15 +528,58 @@ async fn render_source_text(
             section.href.clone_from(&transform.href);
             section.chapter.clone_from(&transform.chapter);
             section.subchapter.clear();
-            for text in [
-                &mut section.element.introduction,
-                &mut section.element.body,
-                &mut section.element.postscript,
-            ] {
-                let (rewritten, _) = narou_rs::illustration_refs::rewrite(std::mem::take(text), |reference| {
-                    member.aliases.get(reference).cloned()
-                });
-                *text = rewritten;
+            if member.dynamic_aliases {
+                let (keys, index) = dynamic_members
+                    .get(transform.member_index)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| js_error(format!(
+                        "dynamic virtual member missing: {}",
+                        transform.member_index
+                    )))?;
+                for text in [
+                    &section.element.introduction,
+                    &section.element.body,
+                    &section.element.postscript,
+                ] {
+                    for reference in narou_rs::illustration_refs::collect(text) {
+                        let Some(key) = image_key(keys, index.as_ref(), &reference) else { continue };
+                        let key_string = key.as_ref().to_string();
+                        let alias = if let Some(existing) = sources.get(&key_string) {
+                            existing.clone()
+                        } else {
+                            let Some((_, extension)) = key_string.rsplit_once('.') else { continue };
+                            if !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) { continue; }
+                            let ordinal = sources.len();
+                            let alias = format!("挿絵/v{}-{}.{}", member.id, ordinal, extension);
+                            sources.insert(key_string.clone(), alias.clone());
+                            illustration_sources.insert(alias.clone(), key_string);
+                            alias
+                        };
+                        member_aliases[transform.member_index].insert(reference, alias);
+                    }
+                }
+                for text in [
+                    &mut section.element.introduction,
+                    &mut section.element.body,
+                    &mut section.element.postscript,
+                ] {
+                    let aliases = &member_aliases[transform.member_index];
+                    let (rewritten, _) = narou_rs::illustration_refs::rewrite(std::mem::take(text), |reference| {
+                        aliases.get(reference).cloned()
+                    });
+                    *text = rewritten;
+                }
+            } else {
+                for text in [
+                    &mut section.element.introduction,
+                    &mut section.element.body,
+                    &mut section.element.postscript,
+                ] {
+                    let (rewritten, _) = narou_rs::illustration_refs::rewrite(std::mem::take(text), |reference| {
+                        member.aliases.get(reference).cloned()
+                    });
+                    *text = rewritten;
+                }
             }
         } else if section_input.override_headings {
             section.chapter.clone_from(&subtitle.chapter);
@@ -536,7 +605,6 @@ async fn render_source_text(
         stage.sha256.clone(),
     ))
 }
-
 struct Cleanup {
     store: Arc<dyn AssetStore>,
     keys: Vec<ObjectKey>,
@@ -830,10 +898,10 @@ async fn convert_inner(
     cleanup: &mut Cleanup,
 ) -> Result<String, JsValue> {
     let prefix = ObjectKey::try_new(plan.object_prefix.clone()).map_err(js_error)?;
-    let illustration_sources = plan.illustration_sources.clone();
+    let mut illustration_sources = plan.illustration_sources.clone();
     let source = match &plan.source {
         Some(render_source) => {
-            render_source_text(&store, &plan.inputs, render_source, cleanup).await?
+            render_source_text(&store, &plan.inputs, render_source, cleanup, &mut illustration_sources).await?
         }
         None => {
             let text_input = plan

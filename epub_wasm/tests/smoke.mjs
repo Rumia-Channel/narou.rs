@@ -487,4 +487,49 @@ function sourcePlan(o) {
   assert(epubHasBytes(outC.entries, pngBytes), "(c) aliased illustration missing from EPUB");
   console.log("source (c) virtual PASS");
 }
+// (d) schema-3 metadata-only virtual book: member identity/index drives
+// dynamic alias allocation in wasm (server never read section bodies).
+{
+  const sectionKeyD = "novels/member3/book/本文/9 仮想第一話.yaml";
+  const memberImageKeyD = "novels/member3/book/挿絵/a.png";
+  const sectionBytesD = sectionYaml({
+    index: "9", href: "orig.html", chapter: "元章", subchapter: "元話",
+    subtitle: "仮想第一話", file_subtitle: "仮想第一話",
+    body: "動的仮想本文です。\n［＃挿絵（挿絵/a.png）入る］\n",
+  });
+  const planD = sourcePlan({
+    stored: [],
+    inputs: [
+      planInput(sectionKeyD, "section", sectionBytesD, sha256Hex(sectionBytesD)),
+      planInput(memberImageKeyD, "illustration", pngBytes, sha256Hex(pngBytes)),
+    ],
+    illustration_sources: {},
+    source: {
+      record: recordJson({ title: "仮想小説", file_title: "仮想小説" }),
+      settings: defaultSettingsJson(),
+      toc: {
+        title: "仮想小説", author: "テスト著者", toc_url: "https://example.invalid/novel/",
+        subtitles: [subtitleJson({ index: "1", href: "v3-1", chapter: "仮想メンバー章", subtitle: "仮想第一話", file_subtitle: "仮想第一話" })],
+      },
+      sections: [{
+        input_key: sectionKeyD,
+        override_headings: false,
+        virtual_transform: { member_index: 0, index: "1", href: "v3-1", chapter: "仮想メンバー章" },
+      }],
+      virtual_members: [{
+        id: 3, aliases: {}, dynamic_aliases: true,
+        sitename: "member3", file_title: "book", use_subdirectory: false,
+        illustration_index: null,
+      }],
+    },
+  });
+  const blobsD = new Map([[sectionKeyD, sectionBytesD], [memberImageKeyD, pngBytes]]);
+  const outD = await runPlan2(planD, blobsD);
+  assert(epubTextHas(outD.entries, "動的仮想本文です"), "(d) dynamic virtual body text missing");
+  assert(epubTextHas(outD.entries, "仮想メンバー章"), "(d) dynamic virtual chapter heading missing");
+  assert(!epubTextHas(outD.entries, "元章"), "(d) pre-transform chapter leaked");
+  assert(!epubTextHas(outD.entries, "挿絵/a.png"), "(d) original image reference not rewritten dynamically");
+  assert(epubHasBytes(outD.entries, pngBytes), "(d) dynamically aliased illustration missing from EPUB");
+  console.log("source (d) dynamic virtual PASS");
+}
 console.log("smoke source-mode PASS");

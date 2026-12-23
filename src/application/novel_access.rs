@@ -456,15 +456,14 @@ impl NovelReadLease {
 
     /// 10 秒間隔を越えて進行しているなら renew する。admission と同じ
     /// CAS 条件なので、gate 閉鎖後はここで `novel_busy` 系のエラーになり、
-    /// 失効 reader が新しい generation を読み続けることを止める。
+    /// 失効 reader が新しい generation を読み続けることを止める。gate が
+    /// 開いたまま同じ epoch で lease 行だけが失効している場合は、同じ
+    /// reader の再 admission で継続する（epoch が変わっていれば fail-closed）。
     pub async fn refresh(&mut self) -> Result<()> {
         let mut current = self.shared.renewal.lock().await;
         let now = self.clock.now_unix_secs();
         if now >= current.next_renewal {
-            current.lease = Arc::new(self.objects.access_fence()
-                .ok_or_else(|| unsupported_fence(&self.prefix))?
-                .renew_reader(&self.prefix, &current.lease, READER_LEASE_SECS).await?);
-            current.next_renewal = now + RENEW_INTERVAL_SECS;
+            self.renew_or_readmit_locked(&mut current, now).await?;
         }
         self.lease = current.lease.clone();
         Ok(())
@@ -475,10 +474,8 @@ impl NovelReadLease {
     /// within the first ten seconds cannot expose a mixed metadata response.
     pub async fn validate(&mut self) -> Result<()> {
         let mut current = self.shared.renewal.lock().await;
-        current.lease = Arc::new(self.objects.access_fence()
-            .ok_or_else(|| unsupported_fence(&self.prefix))?
-            .renew_reader(&self.prefix, &current.lease, READER_LEASE_SECS).await?);
-        current.next_renewal = self.clock.now_unix_secs() + RENEW_INTERVAL_SECS;
+        let now = self.clock.now_unix_secs();
+        self.renew_or_readmit_locked(&mut current, now).await?;
         self.lease = current.lease.clone();
         Ok(())
     }
@@ -632,25 +629,47 @@ impl NovelReadLease {
     /// 転送・削除をまたいだ新世代への暗黙昇格はしない。
     async fn readmit(&mut self, expected_epoch: u64) -> Result<()> {
         let mut current = self.shared.renewal.lock().await;
-        // `admit_reader` は admission CAS と同じ境界なので、閉鎖中はここで
-        // `novel_recovering` 系のエラーになり epoch 検証に到達しない。
-        let next = self.objects.access_fence()
-            .ok_or_else(|| unsupported_fence(&self.prefix))?
-            .admit_reader(&self.prefix, &unique_reader_id(&self.reader_hint)?, READER_LEASE_SECS)
-            .await?;
+        self.admit_replacement_locked(&mut current, expected_epoch).await?;
+        self.lease = current.lease.clone();
+        Ok(())
+    }
+
+    /// Renew the current token; if the durable row lapsed while the gate stayed
+    /// open at the same epoch, replace it with a fresh same-epoch admission.
+    /// A closed or advanced gate is never crossed: renewal/re-admission errors
+    /// propagate unchanged or fail closed on the epoch comparison.
+    async fn renew_or_readmit_locked(&self, current: &mut ReaderRenewal, now: i64) -> Result<()> {
+        let fence = self.objects.access_fence().ok_or_else(|| unsupported_fence(&self.prefix))?;
+        match fence.renew_reader(&self.prefix, &current.lease, READER_LEASE_SECS).await {
+            Ok(lease) => {
+                current.lease = Arc::new(lease);
+                current.next_renewal = now + RENEW_INTERVAL_SECS;
+                Ok(())
+            }
+            Err(error) if matches!(&error, NarouError::Platform(message) if message.contains("novel_lease_expired:")) => {
+                let expected = current.lease.epoch;
+                self.admit_replacement_locked(current, expected).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Replace a lapsed token with a fresh admission only at the same gate
+    /// epoch. `admit_reader` is the admission CAS, so a closed gate fails with
+    /// `novel_recovering`; a close/reopen advances the epoch and fails closed.
+    async fn admit_replacement_locked(&self, current: &mut ReaderRenewal, expected_epoch: u64) -> Result<()> {
+        let fence = self.objects.access_fence().ok_or_else(|| unsupported_fence(&self.prefix))?;
+        let next_id = unique_reader_id(&self.reader_hint)?;
+        let next = fence.admit_reader(&self.prefix, &next_id, READER_LEASE_SECS).await?;
         if next.epoch != expected_epoch {
-            let _ = self.objects.access_fence().ok_or_else(|| unsupported_fence(&self.prefix))?
-                .release_reader(&self.prefix, &next).await;
+            let _ = fence.release_reader(&self.prefix, &next).await;
             return Err(NarouError::Platform("novel_busy: writer origin changed before reader re-admission".into()));
         }
         let previous = std::mem::replace(&mut current.lease, Arc::new(next));
         current.next_renewal = self.clock.now_unix_secs() + RENEW_INTERVAL_SECS;
-        self.lease = current.lease.clone();
-        drop(current);
         // 失効行は GC が拾うが、開いている epoch の行は drain 対象として残さない
         // よう best-effort で削除する (idempotent なので失敗してもよい)。
-        let _ = self.objects.access_fence().ok_or_else(|| unsupported_fence(&self.prefix))?
-            .release_reader(&self.prefix, &previous).await;
+        let _ = fence.release_reader(&self.prefix, &previous).await;
         Ok(())
     }
 }
@@ -928,11 +947,58 @@ impl NovelReadScope {
         self.lease_for(prefix).await?.read_small(key).await
     }
 
+    /// Batched leased control/section read under one member admission. The
+    /// store may return a shorter prefix when its byte or time budget is hit;
+    /// callers must advance only by the returned count.
+    pub async fn read_small_many(&mut self, prefix: &ObjectPrefix, keys: &[ObjectKey], max_bytes: u64) -> Result<Vec<Option<Vec<u8>>>> {
+        self.lease_for(prefix).await?.read_small_many(keys, max_bytes).await
+    }
+
+    /// Preferred key count for a bounded leased batch (32 when the store has
+    /// no optimized batch path, matching the conversion snapshot window).
+    pub async fn read_batch_hint(&mut self, prefix: &ObjectPrefix) -> Result<usize> {
+        Ok(self.lease_for(prefix).await?.leased_read_batch_hint().unwrap_or(32).max(1))
+    }
+
     /// Renew every retained prefix while a composite/deferred response makes
-    /// progress. Never re-admit an expired prefix at a newer epoch.
+    /// progress. Never re-admit an expired prefix at a newer epoch. Expired
+    /// rows at the same epoch are replaced via the normal refresh path; calls
+    /// are bounded to four concurrent control operations.
     pub async fn refresh_all(&mut self) -> Result<()> {
-        let mut leases = self.leases.lock().await;
-        for lease in leases.values_mut() { lease.refresh().await?; }
+        async fn refresh_one(mut lease: NovelReadLease) -> Result<()> {
+            lease.refresh().await
+        }
+        let leases: Vec<NovelReadLease> = {
+            let leases = self.leases.lock().await;
+            leases.values().cloned().collect()
+        };
+        let mut leases = leases.into_iter();
+        loop {
+            let batch: Vec<NovelReadLease> = leases.by_ref().take(4).collect();
+            if batch.is_empty() { break; }
+            for result in futures::future::join_all(batch.into_iter().map(refresh_one)).await { result?; }
+        }
+        Ok(())
+    }
+
+    /// Authoritative CAS validation for every retained prefix (always renews,
+    /// even within the ten-second cadence). Used for multi-member metadata
+    /// barriers where validating each member sequentially would multiply the
+    /// control round trips.
+    pub async fn validate_all(&mut self) -> Result<()> {
+        async fn validate_one(mut lease: NovelReadLease) -> Result<()> {
+            lease.validate().await
+        }
+        let leases: Vec<NovelReadLease> = {
+            let leases = self.leases.lock().await;
+            leases.values().cloned().collect()
+        };
+        let mut leases = leases.into_iter();
+        loop {
+            let batch: Vec<NovelReadLease> = leases.by_ref().take(4).collect();
+            if batch.is_empty() { break; }
+            for result in futures::future::join_all(batch.into_iter().map(validate_one)).await { result?; }
+        }
         Ok(())
     }
 
@@ -941,6 +1007,23 @@ impl NovelReadScope {
         let Ok(leases) = SharedState::try_unwrap(self.leases) else { return Ok(()); };
         let mut failure = None;
         for (_, lease) in leases.into_inner() {
+            if let Err(error) = lease.release().await && failure.is_none() { failure = Some(error); }
+        }
+        match failure { Some(error) => Err(error), None => Ok(()) }
+    }
+
+    /// Release every admission in the shared map while keeping the scope
+    /// object usable. Call only after the operation no longer needs source
+    /// reads (for example once all EPUB inputs are staged). Unlike
+    /// `release_all`, this also retires admissions when a stream clone still
+    /// shares the map.
+    pub async fn release_leases(&mut self) -> Result<()> {
+        let leases: Vec<NovelReadLease> = {
+            let mut leases = self.leases.lock().await;
+            std::mem::take(&mut *leases).into_values().collect()
+        };
+        let mut failure = None;
+        for lease in leases {
             if let Err(error) = lease.release().await && failure.is_none() { failure = Some(error); }
         }
         match failure { Some(error) => Err(error), None => Ok(()) }
@@ -1899,11 +1982,11 @@ mod tests {
         });
     }
 
-    /// A pure reader (`read_only`, no writer) must never re-admit: the shared
-    /// lease stays dead and reads keep failing at the gate boundary, exactly
-    /// as before the `ensure_read` machinery existed.
+    /// A pure reader whose durable row lapsed while the gate stayed open at the
+    /// same epoch may re-admit under a fresh reader id and keep its pinned
+    /// epoch. Crossing a close/reopen boundary must still fail closed.
     #[test]
-    fn read_only_never_readmits_and_stays_fail_closed() {
+    fn read_only_readmits_same_epoch_and_stays_fail_closed_across_gate_boundary() {
         futures::executor::block_on(async {
             let memory = Arc::new(MemoryObjectStore::new());
             let objects: Arc<dyn ObjectStore> = memory.clone();
@@ -1914,20 +1997,74 @@ mod tests {
 
             let read = NovelReadLease::admit_with_clock(&objects, clock.clone(), &prefix, "epub").await.unwrap();
             let original_reader = read.lease.reader_id.clone();
-            let mut access = NovelAccess::read_only(read);
+            let original_epoch = read.epoch();
+            // Simulate the durable row lapsing/being reaped while the gate is
+            // still open at the same epoch, and a cadence boundary passing.
+            memory.release_reader(&prefix, read.lease()).await.unwrap();
             clock.advance(std::time::Duration::from_secs(READER_LEASE_SECS as u64 + 1));
+            let mut access = NovelAccess::read_only(read);
 
-            // `ensure_read` must NOT re-admit a read-only access.
+            // `ensure_read` itself is only a writer helper; the gated read's
+            // refresh performs the same-epoch replacement.
             assert_eq!(access.ensure_read().await.unwrap().lease.reader_id, original_reader);
-            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 1, "no new admission may appear");
+            assert_eq!(access.read().unwrap().read_small(&key).await.unwrap().unwrap(), b"body");
+            let refreshed = access.read().unwrap();
+            assert_ne!(refreshed.lease.reader_id, original_reader, "the lapsed token must be replaced, not resurrected");
+            assert_eq!(refreshed.epoch(), original_epoch, "re-admission must keep the pinned gate epoch");
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 1);
 
-            // The dead lease still fails at the first gated read (fail-closed).
+            // Close the gate before the next renewal: admission is closed, so
+            // no replacement lease may be issued.
+            let live = refreshed.lease().clone();
+            memory.release_reader(&prefix, &live).await.unwrap();
+            clock.advance(std::time::Duration::from_secs(READER_LEASE_SECS as u64 + 1));
             let epoch = memory.close_gate(&prefix, "transfer").await.unwrap();
-            assert!(access.ensure_read().await.unwrap().read_small(&key).await.is_err());
+            let closed_error = access.read().unwrap().validate().await.unwrap_err();
+            assert!(closed_error.to_string().contains("novel_recovering"), "unexpected: {closed_error}");
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 0, "a closed gate must not admit a reader");
+
+            // After close/reopen the epoch advanced; the old token must fail
+            // closed instead of silently upgrading to the new generation.
             memory.open_gate(&prefix, "transfer", epoch).await.unwrap();
-            let error = access.ensure_read().await.unwrap().read_small(&key).await.unwrap_err();
+            let error = access.read().unwrap().validate().await.unwrap_err();
             assert!(error.to_string().contains("novel_recovering"), "unexpected: {error}");
-            assert_eq!(access.read().unwrap().lease.reader_id, original_reader);
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 0, "an advanced epoch must not admit a stale reader");
+        });
+    }
+
+    #[test]
+    fn release_leases_retires_shared_map_even_when_a_stream_clone_exists() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(MemoryObjectStore::new());
+            let objects: Arc<dyn ObjectStore> = memory.clone();
+            let prefix = ObjectPrefix::new("novels/fixture/book").unwrap();
+            let mut scope = NovelReadScope::new(&objects, "epub");
+            let clone = scope.clone();
+            drop(scope.lease_for(&prefix).await.unwrap());
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 1);
+            scope.release_leases().await.unwrap();
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 0);
+            drop(clone);
+        });
+    }
+
+    #[test]
+    fn expired_read_only_validate_readmits_at_the_same_epoch() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(MemoryObjectStore::new());
+            let objects: Arc<dyn ObjectStore> = memory.clone();
+            let prefix = ObjectPrefix::new("novels/fixture/book").unwrap();
+            let read = NovelReadLease::admit(&objects, &prefix, "metadata").await.unwrap();
+            let original_reader = read.lease.reader_id.clone();
+            let epoch = read.epoch();
+            memory.release_reader(&prefix, read.lease()).await.unwrap();
+            let mut read = read;
+            read.validate().await.unwrap();
+            assert_ne!(read.lease.reader_id, original_reader);
+            assert_eq!(read.epoch(), epoch);
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 1);
+            read.release().await.unwrap();
+            assert_eq!(memory.gate_info(&prefix).await.unwrap().pending_readers, 0);
         });
     }
 

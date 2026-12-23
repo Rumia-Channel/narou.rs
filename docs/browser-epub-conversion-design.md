@@ -1,6 +1,6 @@
 # ブラウザ側 AozoraEpub3_Lite 変換 設計案 (opt-in S3 直接取得)
 
-日付: 2026-12-22 / 状態: **narou.rs 側実装済み (全ソースレーン・schema 2)** (現行契約は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) が正。以下の設計記述は経緯で、現行実装は cached converted_text だけでなく未変換/keep-txt off・独自 EPUB 順・仮想小説もブラウザ wasm で本文レンダリングする。単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Dantalian 側 UI 組み込みは同指示書に従い別途)
+日付: 2026-12-22 / 状態: **narou.rs 側実装済み (全ソースレーン・schema 3)** (現行契約は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) が正。以下の設計記述は経緯で、現行実装は cached converted_text だけでなく未変換/keep-txt off・独自 EPUB 順・仮想小説もブラウザ wasm で本文レンダリングする。単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Dantalian 側 UI 組み込みは同指示書に従い別途)
 
 ## 1. 結論
 
@@ -93,7 +93,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   - plan 例 (schema_version 付き。実際の全フィールドは実装時に定義):
     ```json
     {
-      "schema_version": 2,
+      "schema_version": 3,
       "job_id": "...",
       "filename": "...epub",
       "novel_id": 123,
@@ -315,7 +315,7 @@ Phase 2 は「Dantalian の presigned multipart 方式」を保存に取り込�
   独自 EPUB 順・仮想小説 (メンバー順/エイリアス画像) の生ソースレンダリングを
   wasm に実装済み。plan が生 TOC/本文/設定/仮想メンバーを渡し、shared
   `narou_rs::converter` pipeline と AozoraEpub3_Lite を同じ wasm で実行する。
-- schema_version=2 / abi_version=1。出力はブラウザ内で完結し、S3 への
+- schema_version=3 / abi_version=2。出力はブラウザ内で完結し、S3 への
   書き戻し (presigned PUT) や Worker への本文保存は行わない。生成 EPUB の
   ライブラリ保存や変換結果の S3 書き戻しは今後の独立した要求 (本 API の範囲外)。
 

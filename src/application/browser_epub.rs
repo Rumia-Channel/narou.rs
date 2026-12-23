@@ -14,9 +14,11 @@ use serde::{Deserialize, Serialize};
 /// Version of the JSON plan below. Mirrored by the wasm artifact.
 /// v2 adds `source` (render from raw TOC/sections instead of a cached
 /// converted_text) and `illustration_sources` (virtual-book aliases).
-pub const BROWSER_EPUB_SCHEMA_VERSION: u32 = 2;
+/// v3 adds metadata-only virtual plans: `virtual_members` carry per-member
+/// identity/illustration indexes and wasm allocates aliases dynamically.
+pub const BROWSER_EPUB_SCHEMA_VERSION: u32 = 3;
 /// Version of the wasm call ABI (`convert_epub` callbacks).
-pub const BROWSER_EPUB_ABI_VERSION: u32 = 1;
+pub const BROWSER_EPUB_ABI_VERSION: u32 = 2;
 /// Lifetime of presigned input GET URLs returned in a plan. Short enough that
 /// a leaked URL is not a durable read grant; clients can re-request the plan
 /// (immutable input blobs make repeated resolution safe when the novel and
@@ -140,6 +142,21 @@ pub struct BrowserEpubVirtualMember {
     /// mitemin id, etc.) -> book-local alias (e.g. `挿絵/v3-0.png`).
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
+    /// Schema 3 metadata-only plan: wasm resolves each member's references
+    /// through `image_key` and assigns first-appearance aliases itself, so the
+    /// server never has to read every section body to build the plan.
+    #[serde(default)]
+    pub dynamic_aliases: bool,
+    #[serde(default)]
+    pub sitename: String,
+    #[serde(default)]
+    pub file_title: String,
+    #[serde(default)]
+    pub use_subdirectory: bool,
+    /// Member illustration index in transparent JSON form, used only when
+    /// `dynamic_aliases` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub illustration_index: Option<serde_json::Value>,
 }
 
 /// Artifact and protocol identity served by narou.rs.

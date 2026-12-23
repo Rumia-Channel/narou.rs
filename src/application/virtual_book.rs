@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::application::convert::SectionStream;
 use crate::application::novel_access::NovelReadScope;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::NovelRecord;
@@ -16,14 +17,38 @@ use crate::platform::{NovelFilter, NovelId, NovelObjectKeys, NovelQuery, NovelRe
 use crate::virtual_novel::{AttributeComposition, VirtualNovelMembers};
 
 
+const VIRTUAL_READ_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+
 pub struct VirtualBook {
     pub toc: TocFile,
-    /// Pull-driven, hash-pinned member references; no member body is retained.
+    /// Pull-driven member references; no member body is retained.
     pub sections: SectionStream,
-    /// A book-local image name -> the original member's stored object.
-    pub illustrations: BTreeMap<String, ObjectKey>,
+    /// A book-local image name -> the original member's stored object. The map
+    /// is shared with the section stream so single-pass loading can register
+    /// aliases as sections are rendered.
+    pub illustrations: VirtualIllustrations,
 }
 
+/// Shared alias -> member illustration object map. `snapshot` is taken after
+/// the section stream has been consumed.
+#[derive(Clone, Default)]
+pub struct VirtualIllustrations(std::sync::Arc<std::sync::Mutex<BTreeMap<String, ObjectKey>>>);
+
+impl VirtualIllustrations {
+    fn from_map(map: BTreeMap<String, ObjectKey>) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(map)))
+    }
+
+    fn insert(&self, alias: String, key: ObjectKey) {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(alias, key);
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<String, ObjectKey> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+#[derive(Clone)]
 struct SectionReference {
     prefix: ObjectPrefix,
     key: ObjectKey,
@@ -206,6 +231,131 @@ pub struct VirtualPlanMember {
     pub aliases: BTreeMap<String, String>,
 }
 
+/// Metadata-only plan for the schema-3 browser EPUB source lane. No section
+/// body is read on the server; the wasm engine fetches each body through the
+/// presigned inputs and allocates first-appearance aliases itself.
+pub struct BrowserVirtualPlan {
+    pub toc: TocFile,
+    pub sections: Vec<BrowserVirtualSection>,
+    pub members: Vec<BrowserVirtualMember>,
+}
+
+pub struct BrowserVirtualSection {
+    pub key: ObjectKey,
+    pub index: String,
+    pub href: String,
+    pub chapter: String,
+    pub member_index: usize,
+}
+
+pub struct BrowserVirtualMember {
+    pub id: i64,
+    pub sitename: String,
+    pub file_title: String,
+    pub use_subdirectory: bool,
+    pub illustration_index: Option<IllustrationIndex>,
+    /// Superset of member illustrations the wasm engine may reference. Only
+    /// candidates that resolve to presignable S3 inputs are included in the
+    /// plan; an unknown reference fails conversion and the client falls back
+    /// to the server-side EPUB path.
+    pub candidates: Vec<ObjectKey>,
+}
+
+/// Version of the immutable virtual manifest stored in S3. Bump whenever the
+/// serialized manifest shape or its semantics change; old manifests then miss
+/// the schema check and are replaced by a fresh build.
+pub const VIRTUAL_MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+/// Serializable metadata-only manifest for a virtual browser EPUB plan.
+/// It contains no section bodies; it only caches member TOCs, synthetic order,
+/// per-member illustration indexes/candidate keys and creation time for GC.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualManifest {
+    pub schema_version: u32,
+    pub fingerprint: String,
+    pub virtual_id: i64,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    pub toc: TocFile,
+    pub sections: Vec<VirtualManifestSection>,
+    pub members: Vec<VirtualManifestMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualManifestSection {
+    pub key: String,
+    pub index: String,
+    pub href: String,
+    pub chapter: String,
+    pub member_index: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualManifestMember {
+    pub id: i64,
+    pub sitename: String,
+    pub file_title: String,
+    pub use_subdirectory: bool,
+    pub illustration_index: Option<IllustrationIndex>,
+    pub candidates: Vec<String>,
+}
+
+impl VirtualManifest {
+    pub fn from_plan(virtual_id: i64, fingerprint: String, plan: &BrowserVirtualPlan) -> Self {
+        Self {
+            schema_version: VIRTUAL_MANIFEST_SCHEMA_VERSION,
+            fingerprint,
+            virtual_id,
+            created_at_ms: 0,
+            toc: plan.toc.clone(),
+            sections: plan.sections.iter().map(|section| VirtualManifestSection {
+                key: section.key.as_ref().to_owned(),
+                index: section.index.clone(),
+                href: section.href.clone(),
+                chapter: section.chapter.clone(),
+                member_index: section.member_index,
+            }).collect(),
+            members: plan.members.iter().map(|member| VirtualManifestMember {
+                id: member.id,
+                sitename: member.sitename.clone(),
+                file_title: member.file_title.clone(),
+                use_subdirectory: member.use_subdirectory,
+                illustration_index: member.illustration_index.clone(),
+                candidates: member.candidates.iter().map(|key| key.as_ref().to_owned()).collect(),
+            }).collect(),
+        }
+    }
+
+    pub fn into_plan(self) -> Result<BrowserVirtualPlan> {
+        let mut sections = Vec::with_capacity(self.sections.len());
+        for section in self.sections {
+            sections.push(BrowserVirtualSection {
+                key: ObjectKey::try_new(section.key)?,
+                index: section.index,
+                href: section.href,
+                chapter: section.chapter,
+                member_index: section.member_index,
+            });
+        }
+        let mut members = Vec::with_capacity(self.members.len());
+        for member in self.members {
+            let mut candidates = Vec::with_capacity(member.candidates.len());
+            for candidate in member.candidates {
+                candidates.push(ObjectKey::try_new(candidate)?);
+            }
+            members.push(BrowserVirtualMember {
+                id: member.id,
+                sitename: member.sitename,
+                file_title: member.file_title,
+                use_subdirectory: member.use_subdirectory,
+                illustration_index: member.illustration_index,
+                candidates,
+            });
+        }
+        Ok(BrowserVirtualPlan { toc: self.toc, sections, members })
+    }
+}
+
 struct Discovered {
     subtitles: Vec<crate::downloader::SubtitleInfo>,
     references: Vec<SectionReference>,
@@ -236,16 +386,46 @@ pub async fn load(
     if members.is_empty() {
         return Err(NarouError::InvalidTarget("バーチャル小説にメンバーがありません".into()));
     }
+    // Member-order output can be rendered in a single pass when every section
+    // has an immutable digest in storage metadata: pin those digests, build
+    // the synthetic TOC from member TOCs/indexes, and read each body once.
+    // Stores without immutable digests (mutable legacy rows, native FS) keep
+    // the discovery pass that hashes the actual bodies before load returns.
+    if order.is_none_or(|saved| !saved.is_custom()) {
+        match load_single_pass(&mut scope, record, members, repository, persistence).await {
+            Ok(Some(book)) => return Ok(book),
+            Ok(None) => {}
+            Err(error) => { let _ = scope.release_all().await; return Err(error); }
+        }
+    }
     let discovered = match discover(&mut scope, record, members, repository, persistence, order).await {
         Ok(discovered) => discovered,
         Err(error) => { let _ = scope.release_all().await; return Err(error); }
     };
     let Discovered { subtitles, references, tocs, sources, .. } = discovered;
     let sections = Box::pin(futures::stream::try_unfold(
-        (references.into_iter(), tocs, scope),
-        |(mut references, tocs, mut scope)| async move {
+        (references, 0usize, std::collections::VecDeque::new(), tocs, scope),
+        |(references, mut position, mut pending, tocs, mut scope)| async move {
             let read: Result<_> = async {
-                let Some(reference) = references.next() else {
+                if pending.is_empty() && position < references.len() {
+                    let prefix = references[position].prefix.clone();
+                    let batch = scope.read_batch_hint(&prefix).await?.max(1);
+                    let mut end = position + 1;
+                    while end < references.len() && end - position < batch && references[end].prefix == prefix {
+                        end += 1;
+                    }
+                    let keys: Vec<ObjectKey> = references[position..end].iter().map(|reference| reference.key.clone()).collect();
+                    let read = scope.read_small_many(&prefix, &keys, VIRTUAL_READ_BUFFER_BYTES).await?;
+                    let fetched = read.len();
+                    if fetched == 0 || fetched > end - position {
+                        return Err(NarouError::Platform("virtual output batch read returned an invalid prefix".into()));
+                    }
+                    for (offset, bytes) in read.into_iter().enumerate() {
+                        pending.push_back((references[position + offset].clone(), bytes));
+                    }
+                    position += fetched;
+                }
+                let Some((reference, bytes)) = pending.pop_front() else {
                     for toc in &tocs {
                         let bytes = scope.read_small(&toc.prefix, &toc.key).await?
                             .ok_or_else(|| NarouError::NotFound(toc.key.to_string()))?;
@@ -253,8 +433,7 @@ pub async fn load(
                     }
                     return Ok(None);
                 };
-                let bytes = scope.read_small(&reference.prefix, &reference.key).await?
-                    .ok_or_else(|| NarouError::NotFound(reference.key.to_string()))?;
+                let bytes = bytes.ok_or_else(|| NarouError::NotFound(reference.key.to_string()))?;
                 verify_revision(&reference.key, &bytes, &reference.sha256)?;
                 let mut section = deserialize_section(&bytes)?;
                 section.index = reference.index;
@@ -270,7 +449,7 @@ pub async fn load(
                 Ok(Some(section))
             }.await;
             match read {
-                Ok(Some(section)) => Ok(Some((section, (references, tocs, scope)))),
+                Ok(Some(section)) => Ok(Some((section, (references, position, pending, tocs, scope)))),
                 Ok(None) => { let _ = scope.release_all().await; Ok(None) }
                 Err(error) => { let _ = scope.release_all().await; Err(error) }
             }
@@ -279,8 +458,195 @@ pub async fn load(
     Ok(VirtualBook {
         toc: plan_toc(record, subtitles),
         sections,
-        illustrations: sources.into_iter().map(|(key, name)| (name, key)).collect(),
+        illustrations: VirtualIllustrations::from_map(sources.into_iter().map(|(key, name)| (name, key)).collect()),
     })
+}
+
+struct SinglePassSection {
+    key: ObjectKey,
+    subtitle: crate::downloader::SubtitleInfo,
+    sha256: [u8; 32],
+}
+
+struct SinglePassMember {
+    id: i64,
+    prefix: ObjectPrefix,
+    keys: NovelObjectKeys,
+    image_index: Option<IllustrationIndex>,
+    sections: std::collections::VecDeque<SinglePassSection>,
+}
+
+struct SinglePassCurrent {
+    member: SinglePassMember,
+    pending: std::collections::VecDeque<(SinglePassSection, Option<Vec<u8>>)>,
+    aliases: BTreeMap<String, String>,
+}
+
+struct SinglePassState {
+    members: std::vec::IntoIter<SinglePassMember>,
+    current: Option<SinglePassCurrent>,
+    sources: BTreeMap<ObjectKey, String>,
+    illustrations: VirtualIllustrations,
+    scope: NovelReadScope,
+    tocs: Vec<TocReference>,
+}
+
+/// Try the metadata-pinned single-pass loader. Returns `Ok(None)` when any
+/// section lacks an immutable digest (legacy mutable rows or a store that
+/// cannot provide metadata digests), so the caller runs the discovery pass.
+/// Pinned digests are verified against the bytes read in the output pass; a
+/// non-cooperative replacement after load therefore fails closed instead of
+/// producing mixed content.
+async fn load_single_pass(
+    scope: &mut NovelReadScope,
+    record: &NovelRecord,
+    members: &[i64],
+    repository: &dyn NovelRepository,
+    persistence: &PersistenceService,
+) -> Result<Option<VirtualBook>> {
+    let records = load_admitted_member_records(scope, repository, members).await?;
+    let mut toc = plan_toc(record, Vec::new());
+    let mut tocs = Vec::with_capacity(members.len());
+    let mut member_states = Vec::with_capacity(members.len());
+    for id in members {
+        let member = &records[id];
+        let keys = NovelObjectKeys::new(&member.sitename, &member.file_title, member.use_subdirectory)?;
+        let prefix = ObjectPrefix::from(keys.prefix().clone());
+        let toc_key = keys.toc();
+        let toc_bytes = scope.read_small(&prefix, &toc_key).await?
+            .ok_or_else(|| NarouError::NotFound(toc_key.to_string()))?;
+        let member_toc = deserialize_toc(&toc_bytes)?;
+        let toc_sha256: [u8; 32] = Sha256::digest(&toc_bytes).into();
+        tocs.push(TocReference { prefix: prefix.clone(), key: toc_key, sha256: toc_sha256 });
+        let image_index = persistence.load_cache(&mut scope.lease_for(&prefix).await?, &keys).await?;
+        let mut sections = std::collections::VecDeque::with_capacity(member_toc.subtitles.len());
+        for (position, mut subtitle) in member_toc.subtitles.into_iter().enumerate() {
+            let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
+            let sequence = (toc.subtitles.len() + 1).to_string();
+            subtitle.index.clone_from(&sequence);
+            subtitle.chapter = if position == 0 { member.title.clone() } else { String::new() };
+            subtitle.subchapter.clear();
+            toc.subtitles.push(subtitle.clone());
+            sections.push_back(SinglePassSection { key, subtitle, sha256: [0u8; 32] });
+        }
+        member_states.push(SinglePassMember { id: *id, prefix, keys, image_index, sections });
+    }
+    let all_keys: Vec<ObjectKey> = member_states.iter()
+        .flat_map(|member| member.sections.iter().map(|section| section.key.clone()))
+        .collect();
+    let digests = persistence.objects().pinned_digests(&all_keys).await?;
+    if digests.len() != all_keys.len() || digests.iter().any(Option::is_none) {
+        return Ok(None);
+    }
+    let mut digests = digests.into_iter();
+    for member in &mut member_states {
+        for section in &mut member.sections {
+            section.sha256 = digests.next().expect("aligned digest").expect("present digest");
+        }
+    }
+    let illustrations = VirtualIllustrations::default();
+    let stream_illustrations = illustrations.clone();
+    let stream_scope = scope.clone();
+    let sections = Box::pin(futures::stream::try_unfold(
+        SinglePassState {
+            members: member_states.into_iter(),
+            current: None,
+            sources: BTreeMap::new(),
+            illustrations: stream_illustrations,
+            scope: stream_scope,
+            tocs,
+        },
+        |mut state| async move {
+            let read: Result<_> = async {
+                loop {
+                    if state.current.is_none() {
+                        match state.members.next() {
+                            Some(member) => {
+                                state.current = Some(SinglePassCurrent {
+                                    member,
+                                    pending: std::collections::VecDeque::new(),
+                                    aliases: BTreeMap::new(),
+                                });
+                            }
+                            None => {
+                                for toc in &state.tocs {
+                                    let bytes = state.scope.read_small(&toc.prefix, &toc.key).await?
+                                        .ok_or_else(|| NarouError::NotFound(toc.key.to_string()))?;
+                                    verify_revision(&toc.key, &bytes, &toc.sha256)?;
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    let current = state.current.as_mut().expect("single-pass member");
+                    if current.pending.is_empty() && !current.member.sections.is_empty() {
+                        let prefix = current.member.prefix.clone();
+                        let batch = state.scope.read_batch_hint(&prefix).await?.max(1);
+                        let count = current.member.sections.len().min(batch);
+                        let window: Vec<ObjectKey> = current.member.sections.iter().take(count).map(|section| section.key.clone()).collect();
+                        let read = state.scope.read_small_many(&prefix, &window, VIRTUAL_READ_BUFFER_BYTES).await?;
+                        let fetched = read.len();
+                        if fetched == 0 || fetched > count {
+                            return Err(NarouError::Platform("virtual single-pass batch read returned an invalid prefix".into()));
+                        }
+                        for bytes in read {
+                            let section = current.member.sections.pop_front().expect("batched section");
+                            current.pending.push_back((section, bytes));
+                        }
+                    }
+                    let Some((section_meta, bytes)) = current.pending.pop_front() else {
+                        state.current = None;
+                        continue;
+                    };
+                    let bytes = bytes.ok_or_else(|| NarouError::NotFound(section_meta.key.to_string()))?;
+                    let actual: [u8; 32] = Sha256::digest(&bytes).into();
+                    if actual != section_meta.sha256 {
+                        return Err(NarouError::Conversion(format!("変換中に入力が更新されました: {}", section_meta.key)));
+                    }
+                    let mut section = deserialize_section(&bytes)?;
+                    if !section_matches_generation(&section, &section_meta.subtitle) {
+                        return Err(NarouError::Conversion(format!("変換中に入力が更新されました: {}", section_meta.key)));
+                    }
+                    for text in [&section.element.introduction, &section.element.body, &section.element.postscript] {
+                        for reference in crate::illustration_refs::collect(text) {
+                            let Some(key) = image_key(&current.member.keys, current.member.image_index.as_ref(), &reference) else { continue };
+                            let next_ordinal = state.sources.len();
+                            let alias = match state.sources.entry(key) {
+                                std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    let Some((_, extension)) = entry.key().as_ref().rsplit_once('.') else { continue };
+                                    if !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) { continue; }
+                                    let source_key = entry.key().clone();
+                                    let alias = format!("挿絵/v{}-{}.{}", current.member.id, next_ordinal, extension);
+                                    entry.insert(alias.clone());
+                                    state.illustrations.insert(alias.clone(), source_key);
+                                    alias
+                                }
+                            };
+                            current.aliases.insert(reference, alias);
+                        }
+                    }
+                    section.index.clone_from(&section_meta.subtitle.index);
+                    section.href.clone_from(&section_meta.subtitle.href);
+                    section.chapter.clone_from(&section_meta.subtitle.chapter);
+                    section.subchapter.clear();
+                    for text in [&mut section.element.introduction, &mut section.element.body, &mut section.element.postscript] {
+                        let (rewritten, _) = crate::illustration_refs::rewrite(std::mem::take(text), |value| {
+                            current.aliases.get(value).cloned()
+                        });
+                        *text = rewritten;
+                    }
+                    return Ok(Some(section));
+                }
+            }.await;
+            match read {
+                Ok(Some(section)) => Ok(Some((section, state))),
+                Ok(None) => { let _ = state.scope.release_all().await; Ok(None) }
+                Err(error) => { let _ = state.scope.release_all().await; Err(error) }
+            }
+        },
+    ));
+    Ok(Some(VirtualBook { toc, sections, illustrations }))
 }
 
 /// Shared discovery pass behind [`load`] and [`load_plan`]: admits member
@@ -322,52 +688,64 @@ async fn discover(
             episode_keys.extend(super::epub_order::member_keys(*id, &toc.subtitles));
             owners.resize(owners.len() + toc.subtitles.len(), *id);
         }
-        for (position, mut subtitle) in toc.subtitles.into_iter().enumerate() {
-            let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
-            let bytes = scope.read_small(&prefix, &key).await?
-                .ok_or_else(|| NarouError::NotFound(key.to_string()))?;
-            let sha256 = Sha256::digest(&bytes).into();
-            let section = deserialize_section(&bytes)?;
-            if !section_matches_generation(&section, &subtitle) {
-                return Err(NarouError::Conversion(format!("変換中に入力が更新されました: {key}")));
+        let mut pending_subtitles: std::collections::VecDeque<_> = toc.subtitles.into_iter().collect();
+        let batch_limit = scope.read_batch_hint(&prefix).await?;
+        let mut position = 0usize;
+        while !pending_subtitles.is_empty() {
+            let count = pending_subtitles.len().min(batch_limit);
+            let window: Vec<ObjectKey> = pending_subtitles.iter().take(count)
+                .map(|subtitle| keys.section(&subtitle.index, &subtitle.file_subtitle)).collect();
+            let read = scope.read_small_many(&prefix, &window, VIRTUAL_READ_BUFFER_BYTES).await?;
+            let fetched = read.len();
+            if fetched == 0 || fetched > count {
+                return Err(NarouError::Platform("virtual section batch read returned an invalid prefix".into()));
             }
-            drop(bytes);
-            // This discovery pass retains only references. The output pass must
-            // read exactly these revisions, not whatever is current by then.
-            for text in [&section.element.introduction, &section.element.body, &section.element.postscript] {
-                for reference in crate::illustration_refs::collect(text) {
-                    let Some(key) = image_key(&keys, image_index.as_ref(), &reference) else { continue };
-                    let ordinal = sources.len();
-                    let alias = match sources.entry(key) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let Some((_, extension)) = entry.key().as_ref().rsplit_once('.') else { continue };
-                            if !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-                                continue;
-                            }
-                            let alias = format!("挿絵/v{id}-{ordinal}.{extension}");
-                            entry.insert(alias.clone());
-                            alias
-                        }
-                    };
-                    aliases.insert(reference, alias);
+            for bytes in read {
+                let mut subtitle = pending_subtitles.pop_front().expect("batched subtitle");
+                let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
+                let bytes = bytes.ok_or_else(|| NarouError::NotFound(key.to_string()))?;
+                let sha256 = Sha256::digest(&bytes).into();
+                let section = deserialize_section(&bytes)?;
+                if !section_matches_generation(&section, &subtitle) {
+                    return Err(NarouError::Conversion(format!("変換中に入力が更新されました: {key}")));
                 }
+                drop(bytes);
+                // This discovery pass retains only references. The output pass must
+                // read exactly these revisions, not whatever is current by then.
+                for text in [&section.element.introduction, &section.element.body, &section.element.postscript] {
+                    for reference in crate::illustration_refs::collect(text) {
+                        let Some(key) = image_key(&keys, image_index.as_ref(), &reference) else { continue };
+                        let ordinal = sources.len();
+                        let alias = match sources.entry(key) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let Some((_, extension)) = entry.key().as_ref().rsplit_once('.') else { continue };
+                                if !extension.bytes().all(|byte| byte.is_ascii_alphanumeric()) { continue; }
+                                let alias = format!("挿絵/v{id}-{ordinal}.{extension}");
+                                entry.insert(alias.clone());
+                                alias
+                            }
+                        };
+                        aliases.insert(reference, alias);
+                    }
+                }
+                let sequence = (references.len() + 1).to_string();
+                subtitle.index.clone_from(&sequence);
+                subtitle.chapter = if position == 0 { member.title.clone() } else { String::new() };
+                subtitle.subchapter.clear();
+                references.push(SectionReference {
+                    prefix: prefix.clone(),
+                    key,
+                    sha256,
+                    index: sequence,
+                    href: subtitle.href.clone(),
+                    chapter: subtitle.chapter.clone(),
+                    member_index,
+                    aliases: Arc::default(),
+                });
+                subtitles.push(subtitle);
+                position += 1;
             }
-            let sequence = (references.len() + 1).to_string();
-            subtitle.index.clone_from(&sequence);
-            subtitle.chapter = if position == 0 { member.title.clone() } else { String::new() };
-            subtitle.subchapter.clear();
-            references.push(SectionReference {
-                prefix: prefix.clone(),
-                key,
-                sha256,
-                index: sequence,
-                href: subtitle.href.clone(),
-                chapter: subtitle.chapter.clone(),
-                member_index,
-                aliases: Arc::default(),
-            });
-            subtitles.push(subtitle);
         }
         member_aliases.push(VirtualPlanMember { id: *id, aliases: aliases.clone() });
         let aliases = Arc::new(aliases);
@@ -431,6 +809,71 @@ pub async fn load_plan(
         illustrations: discovered.sources.into_iter().map(|(key, name)| (name, key)).collect(),
         members: discovered.members,
     })
+}
+
+/// Metadata-only counterpart of [`load_plan`] for the browser EPUB source
+/// lane. Reads member records, TOCs and illustration indexes only; section
+/// bodies are never opened. Returns `Ok(None)` when a custom interleaving
+/// order needs the existing discovery pass to preserve alias ordering.
+pub async fn load_browser_plan_metadata(
+    scope: &mut NovelReadScope,
+    record: &NovelRecord,
+    members: &[i64],
+    repository: &dyn NovelRepository,
+    persistence: &PersistenceService,
+    order: Option<&super::epub_order::SavedOrder>,
+) -> Result<Option<BrowserVirtualPlan>> {
+    if members.is_empty() {
+        return Err(NarouError::InvalidTarget("バーチャル小説にメンバーがありません".into()));
+    }
+    if order.is_some_and(|saved| saved.is_custom()) {
+        return Ok(None);
+    }
+    let records = load_admitted_member_records(scope, repository, members).await?;
+    let mut toc = plan_toc(record, Vec::new());
+    let mut sections = Vec::new();
+    let mut browser_members = Vec::with_capacity(members.len());
+    for (member_index, id) in members.iter().enumerate() {
+        let member = &records[id];
+        let keys = NovelObjectKeys::new(&member.sitename, &member.file_title, member.use_subdirectory)?;
+        let prefix = ObjectPrefix::from(keys.prefix().clone());
+        let toc_key = keys.toc();
+        let toc_bytes = scope.read_small(&prefix, &toc_key).await?
+            .ok_or_else(|| NarouError::NotFound(toc_key.to_string()))?;
+        let member_toc = deserialize_toc(&toc_bytes)?;
+        let illustration_index = persistence.load_cache(&mut scope.lease_for(&prefix).await?, &keys).await?;
+        let mut candidates = std::collections::BTreeSet::new();
+        if let Some(index) = &illustration_index {
+            for filename in index.filenames() {
+                if let Ok(key) = keys.illustration(&filename) { candidates.insert(key); }
+            }
+        }
+        if let Some(names) = persistence.list_illustration_names(&keys, 16).await {
+            for name in names {
+                if let Ok(key) = keys.illustration(&name) { candidates.insert(key); }
+            }
+        }
+        for (position, mut subtitle) in member_toc.subtitles.into_iter().enumerate() {
+            let key = keys.section(&subtitle.index, &subtitle.file_subtitle);
+            let sequence = (toc.subtitles.len() + 1).to_string();
+            let chapter = if position == 0 { member.title.clone() } else { String::new() };
+            let href = subtitle.href.clone();
+            subtitle.index.clone_from(&sequence);
+            subtitle.chapter = chapter.clone();
+            subtitle.subchapter.clear();
+            toc.subtitles.push(subtitle);
+            sections.push(BrowserVirtualSection { key, index: sequence, href, chapter, member_index });
+        }
+        browser_members.push(BrowserVirtualMember {
+            id: *id,
+            sitename: member.sitename.clone(),
+            file_title: member.file_title.clone(),
+            use_subdirectory: member.use_subdirectory,
+            illustration_index,
+            candidates: candidates.into_iter().collect(),
+        });
+    }
+    Ok(Some(BrowserVirtualPlan { toc, sections, members: browser_members }))
 }
 
 fn verify_revision(key: &ObjectKey, bytes: &[u8], expected: &[u8; 32]) -> Result<()> {
@@ -716,6 +1159,110 @@ mod tests {
             assert_eq!(section.chapter, "Current member title");
             assert_eq!(section.element.body, "member body");
             assert!(book.sections.next().await.is_none());
+        });
+    }
+
+    #[test]
+    fn single_pass_load_assigns_aliases_and_shared_map_in_member_order() {
+        use crate::platform::ObjectStore;
+        use futures::StreamExt;
+        futures::executor::block_on(async {
+            let store = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+            let one = record(1, "小説");
+            let two = record(2, "小説");
+            let (keys_one, _) = save_member(&store, &one, "first ［＃挿絵（挿絵/a.png）入る］").await;
+            let (keys_two, _) = save_member(&store, &two, "second ［＃挿絵（挿絵/a.png）入る］").await;
+            let image_one = keys_one.illustration("a.png").unwrap();
+            let image_two = keys_two.illustration("a.png").unwrap();
+            store.write_small(&image_one, b"one".to_vec()).await.unwrap();
+            store.write_small(&image_two, b"two".to_vec()).await.unwrap();
+            let repository = MemoryNovelRepository::from_records(vec![one, two]);
+            let persistence = PersistenceService::new(store);
+            let mut book = load(NovelReadScope::new(persistence.objects(), "single-pass"), &record(9, "小説"), &[1, 2], &repository, &persistence, None).await.unwrap();
+            let first = book.sections.next().await.unwrap().unwrap();
+            let second = book.sections.next().await.unwrap().unwrap();
+            assert!(book.sections.next().await.is_none());
+            assert!(first.element.body.contains("挿絵/v1-0.png"), "{}", first.element.body);
+            assert!(second.element.body.contains("挿絵/v2-1.png"), "{}", second.element.body);
+            let illustrations = book.illustrations.snapshot();
+            assert_eq!(illustrations.get("挿絵/v1-0.png"), Some(&image_one));
+            assert_eq!(illustrations.get("挿絵/v2-1.png"), Some(&image_two));
+        });
+    }
+
+    #[test]
+    fn browser_metadata_plan_builds_synthetic_toc_without_section_reads() {
+        use crate::platform::ObjectStore;
+        futures::executor::block_on(async {
+            let store = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+            let one = record(1, "小説");
+            let two = record(2, "小説");
+            let (keys_one, _) = save_member(&store, &one, "first body").await;
+            save_member(&store, &two, "second body").await;
+            let image = keys_one.illustration("a.png").unwrap();
+            store.write_small(&image, b"image".to_vec()).await.unwrap();
+            let repository = MemoryNovelRepository::from_records(vec![one, two]);
+            let persistence = PersistenceService::new(store);
+            let mut scope = NovelReadScope::new(persistence.objects(), "metadata-plan");
+            let plan = load_browser_plan_metadata(&mut scope, &record(9, "小説"), &[1, 2], &repository, &persistence, None).await.unwrap().unwrap();
+            assert_eq!(plan.sections.len(), 2);
+            assert_eq!(plan.sections.iter().map(|section| section.member_index).collect::<Vec<_>>(), vec![0, 1]);
+            assert_eq!(plan.toc.subtitles[0].index, "1");
+            assert_eq!(plan.toc.subtitles[0].chapter, "Book 1");
+            assert_eq!(plan.toc.subtitles[1].chapter, "Book 2");
+            assert_eq!(plan.members[0].id, 1);
+            assert!(plan.members[0].candidates.contains(&image), "stored illustration candidate missing");
+            assert_eq!(plan.sections[0].key, keys_one.section("1", "episode"));
+            let manifest = VirtualManifest::from_plan(9, "a".repeat(64), &plan);
+            let encoded = serde_json::to_vec(&manifest).unwrap();
+            let decoded: VirtualManifest = serde_json::from_slice(&encoded).unwrap();
+            let restored = decoded.into_plan().unwrap();
+            assert_eq!(restored.sections.len(), plan.sections.len());
+            assert_eq!(restored.sections[0].key, plan.sections[0].key);
+            assert_eq!(restored.members[0].candidates, plan.members[0].candidates);
+            scope.release_all().await.unwrap();
+        });
+    }
+
+    struct LeaseClock(std::sync::atomic::AtomicI64);
+
+    impl crate::platform::Clock for LeaseClock {
+        fn now_utc(&self) -> chrono::DateTime<chrono::Utc> {
+            chrono::DateTime::from_timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst), 0).unwrap()
+        }
+        fn advance(&self, duration: std::time::Duration) {
+            self.0.fetch_add(duration.as_secs() as i64, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn virtual_output_readmits_a_lapsed_member_lease_after_batched_discovery() {
+        use crate::platform::{Clock, NovelAccessFence, ObjectStore, ObjectPrefix};
+        use futures::StreamExt;
+        futures::executor::block_on(async {
+            let store = Arc::new(crate::platform::mocks::MemoryObjectStore::new());
+            let one = record(1, "小説");
+            let two = record(2, "小説");
+            let (keys_one, _) = save_member(&store, &one, "first body").await;
+            save_member(&store, &two, "second body").await;
+            let repository = MemoryNovelRepository::from_records(vec![one, two]);
+            let persistence = PersistenceService::new(store.clone());
+            let clock = Arc::new(LeaseClock(std::sync::atomic::AtomicI64::new(chrono::Utc::now().timestamp())));
+            let mut scope = NovelReadScope::with_clock(&(store.clone() as Arc<dyn ObjectStore>), clock.clone(), "virtual-expiry");
+            let prefix_one = ObjectPrefix::from(keys_one.prefix().clone());
+            let member_one_lease = scope.lease_for(&prefix_one).await.unwrap().lease().clone();
+            let mut book = load(scope.clone(), &record(9, "小説"), &[1, 2], &repository, &persistence, None).await.unwrap();
+            // Discovery has admitted both members. Simulate the first member's
+            // durable row lapsing while the second member was processed, then
+            // cross the renewal cadence before the output pass re-reads it.
+            store.release_reader(&prefix_one, &member_one_lease).await.unwrap();
+            clock.advance(std::time::Duration::from_secs(crate::platform::READER_LEASE_SECS as u64 + 1));
+            let first = book.sections.next().await.unwrap().unwrap();
+            assert_eq!(first.element.body, "first body");
+            let second = book.sections.next().await.unwrap().unwrap();
+            assert_eq!(second.element.body, "second body");
+            assert!(book.sections.next().await.is_none());
+            scope.release_all().await.unwrap();
         });
     }
 }

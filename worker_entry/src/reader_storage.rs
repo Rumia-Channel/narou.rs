@@ -179,6 +179,10 @@ impl ObjectStore for ReaderObjectStore {
         self.fence.as_ref().map(|fence| fence.controls.as_ref())
     }
 
+    fn pinned_digests<'a>(&'a self, keys: &'a [ObjectKey]) -> PlatformFuture<'a, Result<Vec<Option<[u8; 32]>>>> {
+        Box::pin(async move { self.inner.pinned_digests(keys).await })
+    }
+
     fn leased_read_batch_hint(&self) -> Option<usize> {
         // One D1 IN clause. The byte limit and GET concurrency are independent.
         self.batch.as_ref().map(|_| 100)

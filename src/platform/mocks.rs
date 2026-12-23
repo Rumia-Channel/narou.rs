@@ -195,6 +195,13 @@ impl ObjectStore for MemoryObjectStore {
         let mut objects=self.objects.lock();if let Some(next)=mutate(objects.get(key.as_ref()).map(|bytes|bytes.as_slice()))?{objects.insert(key.to_string(),std::sync::Arc::new(next.into_owned()));gate.content_revision+=1;}Ok(ObjectUpdateResult::Committed)
     })}
     fn access_fence(&self)->Option<&dyn super::NovelAccessFence>{Some(self)}
+    fn pinned_digests<'a>(&'a self, keys: &'a [ObjectKey]) -> PlatformFuture<'a, Result<Vec<Option<[u8; 32]>>>> {
+        Box::pin(async move {
+            use sha2::Digest;
+            let objects = self.objects.lock();
+            Ok(keys.iter().map(|key| objects.get(key.as_ref()).map(|data| sha2::Sha256::digest(data.as_ref()).into())).collect())
+        })
+    }
     fn read_stream_leased<'a>(&'a self,prefix:&'a super::ObjectPrefix,lease:&'a super::GateLease,key:&'a ObjectKey,range:std::ops::Range<u64>)->PlatformFuture<'a,Result<Option<AssetStream>>>{Box::pin(async move{
         use super::NovelAccessFence;if !prefix.matches(key){return Err(NarouError::Platform("reader outside novel".into()));}self.renew_reader(prefix,lease,super::READER_LEASE_SECS).await?;self.read_stream_range(key,range).await
     })}

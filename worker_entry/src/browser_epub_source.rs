@@ -433,6 +433,16 @@ async fn virtual_source_plan(
     };
     let member_ids: Vec<i64> = member_ids.to_vec();
     let persistence = PersistenceService::new(services.objects.clone());
+    // Schema-3 fast lane: member order can be planned from TOCs/metadata and
+    // presigned inputs without reading every section body on the Worker. A
+    // custom interleaving order or any legacy/non-S3 input falls back to the
+    // discovery lane below.
+    if let Some(response) = virtual_metadata_plan(
+        env, services, d1, scope, record, keys, settings, converter_yaml.clone(), &member_ids,
+        order, local_map, global_map, engine.clone(), expires_at,
+    ).await? {
+        return Ok(response);
+    }
     let plan = match narou_rs::application::virtual_book::load_plan(
         scope.clone(), record, &member_ids, services.novels.as_ref(), &persistence, order,
     ).await {
@@ -492,7 +502,15 @@ async fn virtual_source_plan(
         StoredIllustrations::Collected { names, cover } => (names, cover),
     };
     let virtual_members = plan.members.iter()
-        .map(|member| BrowserEpubVirtualMember { id: member.id, aliases: member.aliases.clone() })
+        .map(|member| BrowserEpubVirtualMember {
+            id: member.id,
+            aliases: member.aliases.clone(),
+            dynamic_aliases: false,
+            sitename: String::new(),
+            file_title: String::new(),
+            use_subdirectory: false,
+            illustration_index: None,
+        })
         .collect();
     finish_source_plan(record, keys, settings, converter_yaml, SourceParts {
         inputs,
@@ -506,6 +524,161 @@ async fn virtual_source_plan(
     }, local_map, global_map, engine)
 }
 
+/// Schema-3 metadata-only virtual plan with an immutable S3 manifest cache.
+/// Returns `Ok(None)` when the caller must use the discovery lane (custom
+/// order, legacy/non-S3 section rows, missing metadata digest, or too many
+/// illustration candidates).
+#[allow(clippy::too_many_arguments)]
+async fn virtual_metadata_plan(
+    env: &Env,
+    services: &crate::composition::ReadServices,
+    d1: &D1ObjectStore,
+    scope: &mut NovelReadScope,
+    record: &NovelRecord,
+    keys: &NovelObjectKeys,
+    settings: &NovelSettings,
+    converter_yaml: Option<String>,
+    member_ids: &[i64],
+    order: Option<&narou_rs::application::epub_order::SavedOrder>,
+    local_map: &LocalMap,
+    global_map: &LocalMap,
+    engine: BrowserEpubEngine,
+    expires_at: &str,
+) -> Result<Option<Response>> {
+    let persistence = PersistenceService::new(services.objects.clone());
+    let cache = match crate::virtual_manifest_cache::fingerprint(
+        &services.db, services.novels.as_ref(), record, member_ids, order,
+    ).await {
+        Ok(Some(fingerprint)) => crate::virtual_manifest_cache::cache_key(record.id, &fingerprint)
+            .ok().map(|key| (fingerprint, key)),
+        _ => None,
+    };
+    if let Some((fingerprint, key)) = &cache
+        && let Some(manifest) = crate::virtual_manifest_cache::read(services, key).await
+        && manifest.schema_version == narou_rs::application::virtual_book::VIRTUAL_MANIFEST_SCHEMA_VERSION
+        && manifest.virtual_id == record.id
+        && manifest.fingerprint == fingerprint.as_str()
+        && let Ok(metadata) = manifest.into_plan()
+        && let Some(response) = virtual_plan_response_from_metadata(
+            services, d1, &metadata, record, keys, settings, converter_yaml.clone(),
+            local_map, global_map, engine.clone(), expires_at,
+        ).await?
+    {
+        return Ok(Some(response));
+    }
+    let metadata = match narou_rs::application::virtual_book::load_browser_plan_metadata(
+        scope, record, member_ids, services.novels.as_ref(), &persistence, order,
+    ).await {
+        Ok(Some(metadata)) => metadata,
+        _ => return Ok(None),
+    };
+    let response = virtual_plan_response_from_metadata(
+        services, d1, &metadata, record, keys, settings, converter_yaml,
+        local_map, global_map, engine, expires_at,
+    ).await?;
+    if response.is_some() && let Some((fingerprint, key)) = cache {
+        let manifest = narou_rs::application::virtual_book::VirtualManifest::from_plan(
+            record.id, fingerprint, &metadata,
+        );
+        // Cache population is best-effort; a read never fails because the
+        // writer-side manifest store is unavailable.
+        let _ = crate::virtual_manifest_cache::store(env, services, &key, &manifest).await;
+    }
+    Ok(response)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn virtual_plan_response_from_metadata(
+    services: &crate::composition::ReadServices,
+    d1: &D1ObjectStore,
+    metadata: &narou_rs::application::virtual_book::BrowserVirtualPlan,
+    record: &NovelRecord,
+    keys: &NovelObjectKeys,
+    settings: &NovelSettings,
+    converter_yaml: Option<String>,
+    local_map: &LocalMap,
+    global_map: &LocalMap,
+    engine: BrowserEpubEngine,
+    expires_at: &str,
+) -> Result<Option<Response>> {
+    if metadata.sections.is_empty() {
+        return Ok(Some(browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(SECTION_MISSING))?));
+    }
+    let mut candidate_keys: Vec<ObjectKey> = Vec::new();
+    let mut seen_candidates: HashSet<String> = HashSet::new();
+    for member in &metadata.members {
+        for key in &member.candidates {
+            if seen_candidates.insert(key.as_ref().to_string()) { candidate_keys.push(key.clone()); }
+        }
+    }
+    if candidate_keys.len() > BROWSER_EPUB_MAX_ILLUSTRATIONS {
+        return Ok(None);
+    }
+    let section_keys: Vec<ObjectKey> = metadata.sections.iter().map(|section| section.key.clone()).collect();
+    let (transfers, contents) = section_references(services, d1, &section_keys).await?;
+    let mut inputs: Vec<BrowserEpubInput> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut sections: Vec<BrowserEpubSectionInput> = Vec::with_capacity(metadata.sections.len());
+    for section in &metadata.sections {
+        sections.push(BrowserEpubSectionInput {
+            input_key: section.key.as_ref().to_string(),
+            override_headings: false,
+            virtual_transform: Some(BrowserEpubVirtualTransform {
+                member_index: section.member_index,
+                index: section.index.clone(),
+                href: section.href.clone(),
+                chapter: section.chapter.clone(),
+            }),
+        });
+        if !seen_keys.insert(section.key.as_ref().to_string()) { continue; }
+        match section_input_from(services, &section.key, transfers.get(section.key.as_ref()), contents.get(section.key.as_ref()), expires_at) {
+            Ok(input) => {
+                // Metadata-only planning is allowed only when every section
+                // has a committed SHA-256 that wasm verifies after fetching.
+                if input.sha256.is_none() { return Ok(None); }
+                inputs.push(input);
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    for key in &candidate_keys {
+        if let Ok(input) = resolve_illustration_input(services, d1, key, expires_at).await? {
+            inputs.push(input);
+        }
+    }
+    let mut virtual_members: Vec<BrowserEpubVirtualMember> = Vec::with_capacity(metadata.members.len());
+    for member in &metadata.members {
+        let illustration_index = member.illustration_index.as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(stream_error)?;
+        virtual_members.push(BrowserEpubVirtualMember {
+            id: member.id,
+            aliases: BTreeMap::new(),
+            dynamic_aliases: true,
+            sitename: member.sitename.clone(),
+            file_title: member.file_title.clone(),
+            use_subdirectory: member.use_subdirectory,
+            illustration_index,
+        });
+    }
+    let illust_prefix = ObjectPrefix::new(format!("{}/挿絵", keys.prefix().as_ref())).map_err(stream_error)?;
+    let (names, cover) = match collect_stored_illustrations(services, keys, &illust_prefix, true, settings.enable_illust).await? {
+        StoredIllustrations::OverBudget => return Ok(Some(browser_epub_plan_json(BrowserEpubPlanResponse::unsupported(ILLUSTRATION_LIMIT))?)),
+        StoredIllustrations::Collected { names, cover } => (names, cover),
+    };
+    let response = finish_source_plan(record, keys, settings, converter_yaml, SourceParts {
+        inputs,
+        sections,
+        toc: serde_json::to_value(&metadata.toc).map_err(stream_error)?,
+        virtual_members,
+        illustration_sources: BTreeMap::new(),
+        illustration_index: None,
+        stored_illustrations: names,
+        cover_image: cover.map(str::to_owned),
+    }, local_map, global_map, engine)?;
+    Ok(Some(response))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

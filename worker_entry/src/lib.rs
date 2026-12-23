@@ -48,6 +48,7 @@ mod illustration_migration;
 mod rate_limiter;
 mod scheduler;
 mod s3_store;
+mod virtual_manifest_cache;
 mod storage_probe;
 mod site_rate_limiter;
 mod transfer;
@@ -178,6 +179,9 @@ async fn route(req: Request, env: Env, path: String) -> Result<Response> {
     // 実行する; reader 自身が受けた要求は owns_request 経由で writer へ流れる)。
     if path == reader_control::CONTROL_PATH {
         return reader_control::handle(req, env).await;
+    }
+    if path == virtual_manifest_cache::CONTROL_PATH {
+        return virtual_manifest_cache::handle_store(req, env).await;
     }
     if path == "/api/transfer/v2" || path.starts_with("/api/transfer/v2/") {
         return transfer::handle(req, env).await;
