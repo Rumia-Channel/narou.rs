@@ -62,7 +62,8 @@ pub fn deduplicate_assets_by_content(
     for asset in assets {
         // Cover assets are promoted out of the body by the renderer, so a
         // body illustration with identical bytes must stay a separate asset
-        // (an explicit cover must never replace the body image).
+        // (an explicit cover must never replace the body image). Explicit
+        // covers are marked before this call by `mark_explicit_cover`.
         if asset.is_cover {
             output.push(asset);
             continue;
@@ -83,7 +84,8 @@ pub fn deduplicate_assets_by_content(
     (output, cover_path)
 }
 
-/// 圧縮で JPEG になることが確定したアセットの EPUB 内パスを `.jpg` へ/// 揃える。Lite `collect_assets` のリネームと同じ規則: 拡張子だけを差し替え、
+/// 圧縮で JPEG になることが確定したアセットの EPUB 内パスを `.jpg` へ
+/// 揃える。Lite `collect_assets` のリネームと同じ規則: 拡張子だけを差し替え、
 /// media type を `image/jpeg` にする。表紙パス (`cover`) はリネーム前の位置を
 /// 覚えてから追従させる。`conversions` は `compress_probe` の結果
 /// (source → JPEG 出力になるか)。native / Worker 共通。
@@ -192,6 +194,24 @@ impl StreamingPreparation {
         ).map_err(conversion_error)
     }
 
+    /// Select the explicitly configured cover asset before content dedup.
+    /// The cover is promoted out of the body later, so it must carry its flag
+    /// before identical body bytes are considered for merging. Returns the
+    /// selected cover path (or the input unchanged when no explicit cover).
+    pub fn mark_explicit_cover(&self, assets: &mut [CollectedAsset], mut cover: Option<String>) -> Option<String> {
+        if !self.explicit_cover { return cover; }
+        // Select the named cover itself, even if it is smaller than the
+        // automatic-cover threshold. Never fall through to a body image.
+        cover = None;
+        if let Some(reference) = self.references.first()
+            && let Some(asset) = assets.iter_mut().find(|asset| asset.references.contains(reference))
+        {
+            asset.is_cover = true;
+            cover = Some(asset.asset.path.clone());
+        }
+        cover
+    }
+
     /// Render into an expiry-managed immutable asset, never a Vec of all XHTML.
     /// Reflow keeps the last section until its successor decides whether inline
     /// images join it; chapter remapping is the same as the synchronous pipeline.
@@ -203,17 +223,7 @@ impl StreamingPreparation {
         mut cover: Option<String>,
         options: &EpubBuildOptions,
     ) -> Result<StreamingBuild> {
-        if self.explicit_cover {
-            // Select the named cover itself, even if it is smaller than the
-            // automatic-cover threshold. Never fall through to a body image.
-            cover = None;
-            if let Some(reference) = self.references.first()
-                && let Some(asset) = assets.iter_mut().find(|asset| asset.references.contains(reference))
-            {
-                asset.is_cover = true;
-                cover = Some(asset.asset.path.clone());
-            }
-        }
+        cover = self.mark_explicit_cover(&mut assets, cover);
         for reference in &self.references {
             if !assets.iter().any(|asset| asset.references.contains(reference)) {
                 crate::application::messages::emit_default_async(
@@ -650,6 +660,52 @@ mod tests {
         assert_eq!(cover.as_deref(), Some("image/0003.png"));
         assert_eq!(assets[1].source, "c.png");
         assert!(assets[1].is_cover);
+    }
+
+    #[test]
+    fn explicit_cover_is_marked_before_dedup_and_body_image_survives() {
+        futures::executor::block_on(async {
+            let store = Arc::new(MemoryObjectStore::new());
+            let text = "題名\n著者\n\n［＃挿絵（cover.png）入る］\n本文。\n［＃挿絵（挿絵/a.png）入る］\n";
+            let source = source(store.clone(), text.into()).await;
+            let options = options();
+            let preparation = StreamingPreparation::scan(&source, &options, Vec::new(), None, Some("cover.png")).await.unwrap();
+            assert_eq!(preparation.references(), &["cover.png", "挿絵/a.png"]);
+            let asset = |path: &str, reference: &str, source: &str, resolved: &str| {
+                aozora_epub3_lite::pipeline::CollectedAsset {
+                    asset: aozora_epub3_lite::EpubAsset::lazy(path.to_string(), "image/png"),
+                    references: vec![reference.to_string()],
+                    available: vec![true],
+                    source: source.to_string(),
+                    resolved: resolved.to_string(),
+                    dimensions: None,
+                    is_cover: false,
+                    rotate: 0,
+                }
+            };
+            let mut assets = vec![
+                asset("image/0001.png", "cover.png", "cover.png", "0001.png"),
+                asset("image/0002.png", "挿絵/a.png", "a.png", "0002.png"),
+            ];
+            let mut snapshots = BTreeMap::new();
+            snapshots.insert("cover.png".to_string(), StagedAsset {
+                key: ObjectKey::try_new("fixture/stage").unwrap(), size: 1, sha256: "same".to_string(),
+            });
+            snapshots.insert("a.png".to_string(), StagedAsset {
+                key: ObjectKey::try_new("fixture/stage").unwrap(), size: 1, sha256: "same".to_string(),
+            });
+            let cover = preparation.mark_explicit_cover(&mut assets, Some("image/0001.png".into()));
+            assert_eq!(cover.as_deref(), Some("image/0001.png"));
+            assert!(assets[0].is_cover, "explicit cover must be marked before dedup");
+            let (assets, cover) = deduplicate_assets_by_content(assets, cover, &snapshots);
+            assert_eq!(assets.len(), 2, "cover and body image must stay separate");
+            assert!(assets[0].is_cover);
+            assert_eq!(assets[0].references, vec!["cover.png"]);
+            assert!(!assets[1].is_cover);
+            assert_eq!(assets[1].references, vec!["挿絵/a.png"]);
+            assert_eq!(cover.as_deref(), Some("image/0001.png"));
+            source.cleanup().await.unwrap();
+        });
     }
 
     #[test]
