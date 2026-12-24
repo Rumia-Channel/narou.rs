@@ -177,7 +177,7 @@ pub fn browser_token_retry() -> &'static str {
 ///  更新できたこと自体はサーバーへの受理を意味しないので、更新の失敗だけを
 /// 伝える。
 pub fn token_refresh_failed(error: impl Display) -> String {
-    format!("WARN: ブラウザのトークンを更新できませんでした: {error}")
+    format!("WARN: ブラウザ確認トークンを更新できませんでした: {error}")
 }
 
 /// 閲覧制限付きの部分目次で取得する範囲。
@@ -250,19 +250,19 @@ pub fn warn_fancy_input_large(key: impl Display) -> String {
 // --- auto_convert の子プロセスリレー由来のエラー文言 ---
 
 pub fn convert_stdout_unavailable() -> &'static str {
-    "convert stdout を取得できません"
+    "convert の標準出力を取得できませんでした"
 }
 
 pub fn convert_stderr_unavailable() -> &'static str {
-    "convert stderr を取得できません"
+    "convert の標準エラー出力を取得できませんでした"
 }
 
 pub fn convert_stdout_relay_panicked() -> &'static str {
-    "convert stdout relay thread が panic しました"
+    "convert の標準出力読み取り中に内部エラーが発生しました"
 }
 
 pub fn convert_stderr_relay_panicked() -> &'static str {
-    "convert stderr relay thread が panic しました"
+    "convert の標準エラー出力読み取り中に内部エラーが発生しました"
 }
 
 pub fn convert_exit_code_failed(code: impl Display) -> String {
@@ -384,15 +384,15 @@ mod tests {
 
     #[test]
     fn convert_relay_errors_match_native() {
-        assert_eq!(super::convert_stdout_unavailable(), "convert stdout を取得できません");
-        assert_eq!(super::convert_stderr_unavailable(), "convert stderr を取得できません");
+        assert_eq!(super::convert_stdout_unavailable(), "convert の標準出力を取得できませんでした");
+        assert_eq!(super::convert_stderr_unavailable(), "convert の標準エラー出力を取得できませんでした");
         assert_eq!(
             super::convert_stdout_relay_panicked(),
-            "convert stdout relay thread が panic しました"
+            "convert の標準出力読み取り中に内部エラーが発生しました"
         );
         assert_eq!(
             super::convert_stderr_relay_panicked(),
-            "convert stderr relay thread が panic しました"
+            "convert の標準エラー出力読み取り中に内部エラーが発生しました"
         );
         assert_eq!(
             super::convert_exit_code_failed(3),

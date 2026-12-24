@@ -43,7 +43,7 @@ pub fn budget_expired_partial(
     next_section_index: impl Display,
     subrequests_used: impl Display,
 ) -> String {
-    format!("実行枠の制限に達したため取得を一時中断し、保存済みの続きから自動再開します（{limit}、再開位置 {next_section_index}、subrequests {subrequests_used}）")
+    format!("実行枠の上限に達したため取得を一時中断し、保存済みの続きから自動再開します（{limit}、再開位置: {next_section_index}、subrequests: {subrequests_used}）")
 }
 
 /// リトライ回数を使い切ったときの永久失敗理由。
@@ -112,7 +112,7 @@ pub fn auto_update_scheduled(at: impl Display) -> String {
 /// 今のところ native (`src/web/scheduler.rs`) だけが発するが、文言は
 /// Worker 側と同じ出所に置く。
 pub fn auto_update_catch_up(at: impl Display) -> String {
-    format!("自動アップデートを catch-up 実行します: {at}")
+    format!("予定時刻を過ぎていた自動アップデートを実行します: {at}")
 }
 
 /// 自動アップデートのジョブがキューへ入った通知。
@@ -137,7 +137,7 @@ pub fn auto_update_schedule_invalid(schedule: impl Display) -> String {
 
 /// `update.auto-schedule.timezone` が IANA 名でない (native `load_schedule_timezone`)。
 pub fn auto_update_timezone_invalid(name: impl Display) -> String {
-    format!("update.auto-schedule.timezone の値が不正です (IANA 名で指定): {name}")
+    format!("update.auto-schedule.timezone の値が不正です（IANA タイムゾーン名を指定してください）: {name}")
 }
 
 /// キューイング済みの自動アップデートが既にある通知。
@@ -193,12 +193,12 @@ pub fn auto_update_completed() -> &'static str {
 
 /// WebUI のソート設定を適用したときの通知 (ソートキー名つき)。
 pub fn auto_update_sort_applied(sort_key: impl Display) -> String {
-    format!("自動アップデート: WebUIソート設定を適用 ({sort_key})")
+    format!("自動アップデート: Web UI のソート設定を適用します ({sort_key})")
 }
 
 /// ソート設定が無いときの既定実行通知。
 pub fn auto_update_default_sort() -> &'static str {
-    "自動アップデート: デフォルトソート順序で実行"
+    "自動アップデート: 既定のソート順で実行します"
 }
 
 /// フェーズ実行が致命傷で止まった行 (起動・終了待ち・exit code など)。
@@ -209,22 +209,22 @@ pub fn auto_update_fatal(label: impl Display, detail: impl Display) -> String {
 
 /// 実行ファイル自体を取得できなかった。
 pub fn auto_update_fatal_no_exe() -> &'static str {
-    "実行ファイルを取得できません"
+    "実行ファイルのパスを取得できませんでした"
 }
 
 /// update 子プロセスを起動できなかった。
 pub fn auto_update_fatal_spawn(error: impl Display) -> String {
-    format!("update を起動できません: {error}")
+    format!("update プロセスの起動に失敗しました: {error}")
 }
 
 /// update 子プロセスの終了待ちに失敗した。
 pub fn auto_update_fatal_wait() -> &'static str {
-    "update の終了待機に失敗しました"
+    "update プロセスの終了待機に失敗しました"
 }
 
 /// 終了コードが読めなかった (シグナル終了など)。
 pub fn auto_update_fatal_no_exit_code() -> &'static str {
-    "終了コード不明"
+    "終了コードを取得できませんでした"
 }
 
 /// 異常な終了コード (128 以降) で止まった。
@@ -244,7 +244,7 @@ pub fn auto_update_phase_done_with_errors(label: impl Display, count: impl Displ
 
 /// フェーズ後の DB 再読み込み失敗。
 pub fn auto_update_db_refresh_failed(label: impl Display, error: impl Display) -> String {
-    format!("{label} 後のDB再読み込みに失敗しました: {error}")
+    format!("{label} 後の DB 再読み込みに失敗しました: {error}")
 }
 
 /// 再配信が途絶えてリトライ枠を枯渇させた永久失敗理由 (cron reaper)。

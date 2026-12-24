@@ -312,7 +312,7 @@ pub fn import_archive_reader<R: Read + Send + 'static>(
                     outcome.errors.push(format!("{}: ライブラリにありません", describe(novel)));
                     continue;
                 };
-                let Some(write)=write_guards.get(&novel.toc_url)else{outcome.errors.push(format!("{}: import開始後に保存先が変わりました",describe(novel)));continue;};
+                let Some(write)=write_guards.get(&novel.toc_url)else{outcome.errors.push(format!("{}: 取り込み開始後に保存先が変更されました",describe(novel)));continue;};
                 let member_ids = match member_destinations(metadata, &destinations) {
                     Ok(ids) => ids,
                     Err(message) => {
@@ -332,7 +332,7 @@ pub fn import_archive_reader<R: Read + Send + 'static>(
                     outcome.errors.push(format!("{}: ライブラリにありません", describe(novel)));
                     continue;
                 };
-                let Some(write)=write_guards.get(&novel.toc_url)else{outcome.errors.push(format!("{}: import開始後に保存先が変わりました",describe(novel)));continue;};
+                let Some(write)=write_guards.get(&novel.toc_url)else{outcome.errors.push(format!("{}: 取り込み開始後に保存先が変更されました",describe(novel)));continue;};
                 let id = record.id;
                 overwrite_novel(write,&repository, &archive_root, record, metadata, novel, assets.as_ref())
                     .map(|_| {

@@ -80,7 +80,7 @@ pub fn start_body_repair_scheduler(
                     .collect();
                 if !jobs.is_empty() {
                     queue.push_batch(&jobs).map_err(|error| error.to_string())?;
-                    push_server.broadcast_echo(&format!("既存作品の本文・表示リンク修復を {} 件登録しました。", jobs.len()), "stdout");
+                    push_server.broadcast_echo(&format!("既存作品の本文・挿絵の修復ジョブを {} 件登録しました。", jobs.len()), "stdout");
                     push_server.broadcast_event("notification.queue", "");
                 }
                 scan.cursor = ids.last().map(|id| id.0);

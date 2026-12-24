@@ -192,7 +192,7 @@ fn run_backup(
         run_backup_subprocess(push_server, &exe, root, &output, target_console)
     } else {
         push_server.broadcast_echo(
-            "narou_rs_backup が見つからないためプロセス内でバックアップします",
+            "補助実行ファイル (narou_rs_backup) が見つからないため、サーバープロセス内でバックアップを作成します",
             target_console,
         );
         startup_backup::create_library_backup(root, &output).map_err(|e| e.to_string())

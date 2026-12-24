@@ -56,22 +56,19 @@ pub fn cmd_db(action: DbAction) -> narou_rs::error::Result<()> {
 
 fn cmd_verify() -> narou_rs::error::Result<()> {
     match narou_rs::db::with_database(|db| db.sqlite_integrity())? {
-        Some(report) => println!("SQLite 整合性チェック: {report}"),
+        Some(report) => println!("integrity: {report}"),
         None => println!("レガシー YAML モードのため整合性チェックをスキップしました"),
     }
     // Payload-level check: every objects/section_bodies row's stored CRC-32
     // must match its decompressed payload. PRAGMA integrity_check covers
     // B-tree structure, not application-level corruption.
     match narou_rs::db::with_database(|db| db.sqlite_payload_check())? {
-        Some(issues) if issues.is_empty() => println!("本文・データチェック (CRC-32): 問題なし"),
+        Some(issues) if issues.is_empty() => println!("payloads: ok"),
         Some(issues) => {
             for issue in &issues {
-                println!("本文・データチェック (CRC-32): {issue}");
+                println!("payloads: {issue}");
             }
-            println!(
-                "本文・データチェック (CRC-32): {} 件の不整合を検出しました",
-                issues.len()
-            );
+            println!("payloads: {} corrupted", issues.len());
         }
         None => {}
     }
@@ -83,7 +80,7 @@ fn cmd_verify() -> narou_rs::error::Result<()> {
             narou_rs::native::sqlite::freeze_repair::imported_freeze_files(&narou_dir).len();
         if fragments > 0 {
             println!(
-                "凍結状態: 取り込み済み freeze.yaml が {fragments} 件あります（`narou db repair-freeze` で復旧できます）"
+                "freeze: 取り込み済み freeze.yaml が {fragments} 件あります（`narou db repair-freeze` で復旧できます）"
             );
         }
     }

@@ -44,7 +44,7 @@ pub const STORAGE_RESTART_SETTING_NAMES: &[&str] = &[
 
 /// 保存先の構成が変わったときの再起動要求メッセージ (コンソール/UI 共通)。
 pub const STORAGE_RESTART_REQUIRED_NOTE: &str =
-    "保存先の構成 (sqlite.mirror-files / s3.*) が変更されました。反映にはサーバの再起動が必要です";
+    "保存先の構成 (sqlite.mirror-files / s3.*) が変更されました。反映にはサーバーの再起動が必要です";
 
 #[derive(Clone)]
 pub struct NativeTagColorStore {
