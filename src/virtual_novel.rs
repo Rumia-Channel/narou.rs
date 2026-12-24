@@ -76,8 +76,9 @@ impl VirtualNovelMembers {
     }
 
     /// Virtual id -> folded member ncodes, using the caller's current record
-    /// lookup. Missing members and empty ncodes are skipped. Used by search so
-    /// an Any term can match a virtual parent through its members' ncodes.
+    /// lookup. Missing members and empty ncodes are skipped. Used by the
+    /// typed ncode filter and Any search so a virtual parent also matches
+    /// through its members' ncodes.
     pub fn member_ncodes<'a>(
         &self,
         lookup: impl Fn(i64) -> Option<&'a str>,

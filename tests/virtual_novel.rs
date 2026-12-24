@@ -12,6 +12,7 @@ fn write_fixture(root: &Path) {
   file_title: "[Author] A その1"
   toc_url: "https://mock.test/novel/a1/"
   sitename: "mock.test"
+  ncode: "n1aaaaa"
   novel_type: 1
   end: false
   last_update: "2026-01-02T00:00:00Z"
@@ -26,6 +27,7 @@ fn write_fixture(root: &Path) {
   file_title: "[Author] A その2"
   toc_url: "https://mock.test/novel/a2/"
   sitename: "mock.test"
+  ncode: "n2aaaaa"
   novel_type: 1
   end: false
   last_update: "2026-01-02T00:00:00Z"
@@ -216,6 +218,103 @@ fn virtual_conversion_uses_ncode_filename_when_enabled() {
         "convert.filename-to-ncode のファイル名になっていない: {}",
         output.display()
     );
+}
+
+#[test]
+fn external_api_list_finds_virtual_novel_by_member_ncode_in_both_storage_modes() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for sqlite in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_fixture(root);
+        std::fs::create_dir_all(root.join("home/.narousetting")).unwrap();
+        std::fs::write(
+            root.join("home/.narousetting/global_setting.yaml"),
+            "server-ws-port: 0\nserver-bind: 127.0.0.1\n",
+        ).unwrap();
+        if sqlite {
+            std::fs::write(root.join(".narou/storage-backend"), "sqlite").unwrap();
+        }
+        let run_mode = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_narou_rs"));
+            command.current_dir(root)
+                .env("HOME", root.join("home"))
+                .env("USERPROFILE", root.join("home"))
+                .env("NAROU_RS_ASSET_BACKEND", "local")
+                .env_remove("NAROU_RS_EPUB_ENGINE")
+                .env_remove("NAROU_RS_LEGACY_YAML");
+            if !sqlite { command.env("NAROU_RS_LEGACY_YAML", "1"); }
+            command.args(args).output().expect("run narou_rs")
+        };
+        let added = run_mode(&["virtual", "add", "--title", "XXX", "--author", "Author", "--site", "mock.test", "1", "2"]);
+        assert!(added.status.success(), "sqlite={sqlite}: {}{}", String::from_utf8_lossy(&added.stdout), String::from_utf8_lossy(&added.stderr));
+        let configured = run_mode(&["setting", "external-api.require-token=false", "server-ws-port=0"]);
+        assert!(configured.status.success(), "sqlite={sqlite}: {}", String::from_utf8_lossy(&configured.stderr));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let log_path = root.join("server.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_narou_rs"));
+        command.args(["web", "--port", &port.to_string(), "--no-browser"])
+            .current_dir(root)
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("NAROU_RS_ASSET_BACKEND", "local")
+            .env_remove("NAROU_RS_EPUB_ENGINE")
+            .env_remove("NAROU_RS_LEGACY_YAML")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stderr(Stdio::from(log));
+        if !sqlite { command.env("NAROU_RS_LEGACY_YAML", "1"); }
+        let _server = Server(command.spawn().unwrap());
+        let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(30)).build().unwrap();
+        let base = format!("http://127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !client.get(&base).send().is_ok_and(|response| response.status().is_success()) {
+            assert!(Instant::now() < deadline, "sqlite={sqlite}: {}", std::fs::read_to_string(&log_path).unwrap_or_default());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let list = |query: &str| -> serde_json::Value {
+            let response = client.get(format!("{base}/api/v1/novels?{query}")).send().unwrap();
+            assert!(response.status().is_success(), "sqlite={sqlite} {query}: {}", response.status());
+            serde_json::from_str(&response.text().unwrap()).unwrap()
+        };
+        let grouped_all = list("limit=100");
+        let ids: Vec<i64> = grouped_all["data"].as_array().unwrap().iter().map(|row| row["id"].as_i64().unwrap()).collect();
+        assert!(ids.contains(&3), "sqlite={sqlite}: {grouped_all}");
+        assert!(!ids.contains(&1) && !ids.contains(&2), "sqlite={sqlite}: {grouped_all}");
+        for ncode in ["n1aaaaa", "N2AAAAA"] {
+            let grouped = list(&format!("ncode={ncode}"));
+            assert_eq!(grouped["records_filtered"], 1, "sqlite={sqlite} {ncode}: {grouped}");
+            let rows = grouped["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "sqlite={sqlite} {ncode}: {grouped}");
+            assert_eq!(rows[0]["id"], 3, "sqlite={sqlite} {ncode}: {grouped}");
+            assert_eq!(rows[0]["title"], "XXX", "sqlite={sqlite} {ncode}: {grouped}");
+            assert_eq!(rows[0]["ncode"], "vs_3", "sqlite={sqlite} {ncode}: {grouped}");
+            assert_eq!(rows[0]["virtual_novel"]["members"].as_array().unwrap().len(), 2, "sqlite={sqlite} {ncode}: {grouped}");
+        }
+        let own = list("ncode=vs_3");
+        assert_eq!(own["records_filtered"], 1, "sqlite={sqlite}: {own}");
+        assert_eq!(own["data"][0]["id"], 3, "sqlite={sqlite}: {own}");
+        let expanded = list("ncode=n1aaaaa&virtual=expand");
+        assert_eq!(expanded["records_filtered"], 1, "sqlite={sqlite}: {expanded}");
+        assert_eq!(expanded["data"][0]["id"], 1, "sqlite={sqlite}: {expanded}");
+        assert_eq!(expanded["data"][0]["title"], "A その1", "sqlite={sqlite}: {expanded}");
+        let excluded = list("ncode=n1aaaaa&virtual=exclude");
+        assert_eq!(excluded["records_filtered"], 0, "sqlite={sqlite}: {excluded}");
+        assert!(excluded["data"].as_array().unwrap().is_empty(), "sqlite={sqlite}: {excluded}");
+        let missing = list("ncode=n9999zz");
+        assert_eq!(missing["records_filtered"], 0, "sqlite={sqlite}: {missing}");
+    }
 }
 
 #[cfg(feature = "lite")]

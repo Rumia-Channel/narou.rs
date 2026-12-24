@@ -93,8 +93,9 @@ pub struct LibraryListRequest {
     pub include_hidden: bool,
     /// 常に一覧から除外する作品 ID（バーチャル小説のメンバーなど）。
     pub exclude_ids: Vec<i64>,
-    /// Virtual id -> folded member ncodes, used so an Any search term finds
-    /// virtual novels through their members' ncodes as well as their own row.
+    /// Virtual id -> folded member ncodes, used so the typed ncode filter and
+    /// Any search terms find virtual novels through their members' ncodes as
+    /// well as their own row.
     pub virtual_member_ncodes: Option<BTreeMap<i64, Vec<String>>>,
     /// Whether classifications participate in tag search and listing.
     pub attribute_tags_enabled: bool,

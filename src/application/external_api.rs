@@ -153,7 +153,7 @@ pub struct ExternalListRequest {
     /// 除外するタグ (完全一致)。いずれかを持つ作品は返さない。
     /// `not_tag` の繰り返しと `|` 区切りはすべて除外対象へ平たく足される。
     pub not_tags: Vec<String>,
-    /// ncode (完全一致)。
+    /// ncode (完全一致。バーチャル小説は所属メンバーの ncode にも一致する)。
     pub ncode: Option<String>,
     /// 属性タグ (`小説` / `漫画`)。
     pub attribute: Option<String>,
@@ -496,11 +496,11 @@ impl ExternalApiService {
         let attribute_tags_enabled = attribute_tags::enabled(&self.settings).await;
 
         let mut query = request.query(hidden.as_ref(), &frozen_ids, &members, attribute_tags_enabled);
-        if !members.is_empty()
-            && query.filter.terms.iter().any(|term| {
+        let needs_virtual_member_ncodes = query.filter.ncode.is_some()
+            || query.filter.terms.iter().any(|term| {
                 term.field == crate::platform::SearchField::Any && !term.values.is_empty()
-            })
-        {
+            });
+        if !members.is_empty() && needs_virtual_member_ncodes {
             query.filter.virtual_member_ncodes = Some(
                 self.library.virtual_member_ncodes(&members).await?,
             );

@@ -1194,6 +1194,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ncode_filter_finds_the_virtual_novel_containing_that_member() {
+        let mut members = VirtualNovelMembers::default();
+        members.insert(9, vec![1, 2]).unwrap();
+        let mut virtual_record = record(9, "まとめ", "まとめ");
+        virtual_record.ncode = Some("vs_9".to_string());
+        let records = vec![record(1, "通常", "通常"), record(2, "メンバー", "メンバー"), virtual_record];
+        let state = build_state(records, members);
+        let (base, server) = serve(state).await;
+        let client = client();
+        let list = |query: &str| {
+            let client = client.clone();
+            let url = format!("{base}/api/v1/novels?{query}");
+            async move {
+                client.get(url).header("x-narou-api-token", TOKEN)
+                    .send().await.unwrap().json_value().await
+            }
+        };
+
+        for ncode in ["n1aaaaa", "N1AAAAA", "n2aaaaa"] {
+            let grouped = list(&format!("ncode={ncode}")).await;
+            assert_eq!(grouped["records_filtered"], 1, "{ncode}: {grouped}");
+            let rows = grouped["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{ncode}: {grouped}");
+            assert_eq!(rows[0]["id"], 9, "{ncode}: {grouped}");
+            assert_eq!(rows[0]["title"], "まとめ", "{ncode}: {grouped}");
+            assert_eq!(rows[0]["ncode"], "vs_9", "{ncode}: {grouped}");
+            assert_eq!(rows[0]["virtual_novel"]["id"], 9, "{ncode}: {grouped}");
+            assert_eq!(rows[0]["virtual_novel"]["members"].as_array().unwrap().len(), 2, "{ncode}: {grouped}");
+            assert_eq!(rows[0]["virtual_novel"]["members"][0]["id"], 1, "{ncode}: {grouped}");
+            assert_eq!(rows[0]["virtual_novel"]["members"][0]["title"], "通常", "{ncode}: {grouped}");
+        }
+
+        let own_ncode = list("ncode=vs_9").await;
+        assert_eq!(own_ncode["records_filtered"], 1, "{own_ncode}");
+        assert_eq!(own_ncode["data"][0]["id"], 9, "{own_ncode}");
+        let old_ncode = list("ncode=n9aaaaa").await;
+        assert_eq!(old_ncode["records_filtered"], 0, "{old_ncode}");
+        let missing = list("ncode=n000000").await;
+        assert_eq!(missing["records_filtered"], 0, "{missing}");
+
+        let expanded = list("ncode=n1aaaaa&virtual=expand").await;
+        assert_eq!(expanded["records_filtered"], 1, "{expanded}");
+        assert_eq!(expanded["data"][0]["id"], 1, "{expanded}");
+        assert_eq!(expanded["data"][0]["title"], "通常", "{expanded}");
+        assert_eq!(expanded["data"][0]["virtual_parent_id"], 9, "{expanded}");
+        assert_eq!(expanded["data"][0]["virtual_parent_title"], "まとめ", "{expanded}");
+        assert!(expanded["data"][0].get("virtual_novel").is_none(), "{expanded}");
+        let excluded = list("ncode=n1aaaaa&virtual=exclude").await;
+        assert_eq!(excluded["records_filtered"], 0, "{excluded}");
+        assert!(excluded["data"].as_array().unwrap().is_empty(), "{excluded}");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn the_toc_and_the_section_body_are_served() {
         let state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
         let (base, server) = serve(state).await;

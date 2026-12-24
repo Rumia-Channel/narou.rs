@@ -727,10 +727,20 @@ pub(crate) fn record_matches_filter(record: &NovelRecord, filter: &NovelFilter) 
             return false;
         }
     }
-    if let Some(ncode) = &filter.ncode
-        && record.ncode.as_deref() != Some(ncode.as_str())
-    {
-        return false;
+    if let Some(ncode) = &filter.ncode {
+        let wanted = crate::db::novel_codec::fold(ncode);
+        let direct = record
+            .ncode
+            .as_deref()
+            .is_some_and(|value| crate::db::novel_codec::fold(value) == wanted);
+        let virtual_member = filter
+            .virtual_member_ncodes
+            .as_ref()
+            .and_then(|groups| groups.get(&record.id))
+            .is_some_and(|ncodes| ncodes.iter().any(|value| value == &wanted));
+        if !direct && !virtual_member {
+            return false;
+        }
     }
     if let Some(is_narou) = filter.is_narou
         && record.is_narou != is_narou
@@ -1035,6 +1045,35 @@ mod tests {
             &record,
             &NovelFilter {
                 ncode: Some("n9999zz".into()),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn ncode_filter_matches_virtual_parent_through_member_ncode() {
+        let mut member = sample_record(5);
+        member.ncode = Some("N9669BK".into());
+        let mut parent = sample_record(10);
+        parent.ncode = Some("vs_10".into());
+        let mut groups = crate::virtual_novel::VirtualNovelMembers::default();
+        groups.insert(10, vec![5]).unwrap();
+        let ncodes = groups.member_ncodes(|id| (id == 5).then_some("N9669BK"));
+        let filter = |ncode: &str| NovelFilter {
+            ncode: Some(ncode.into()),
+            virtual_member_ncodes: Some(ncodes.clone()),
+            ..Default::default()
+        };
+
+        assert!(record_matches_filter(&parent, &filter("N9669BK")));
+        assert!(record_matches_filter(&parent, &filter("n9669bk")));
+        assert!(record_matches_filter(&parent, &filter("vs_10")));
+        assert!(record_matches_filter(&member, &filter("N9669BK")));
+        assert!(!record_matches_filter(&parent, &filter("n000000")));
+        assert!(!record_matches_filter(
+            &parent,
+            &NovelFilter {
+                ncode: Some("N9669BK".into()),
                 ..Default::default()
             }
         ));

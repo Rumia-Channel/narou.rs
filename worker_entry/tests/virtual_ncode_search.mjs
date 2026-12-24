@@ -1,5 +1,6 @@
-// Real workerd/D1 regression: Any search by ncode also finds virtual novels
-// whose members carry that ncode (and the UI payload exposes the member ncodes).
+// Real workerd/D1 regression: Any search and the typed ncode filter also find
+// virtual novels whose members carry that ncode (and the UI payload exposes
+// the member ncodes).
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -90,19 +91,44 @@ try {
     externalHeaders['CF-Access-Client-Id'] = process.env.CF_ACCESS_CLIENT_ID;
     externalHeaders['CF-Access-Client-Secret'] = process.env.CF_ACCESS_CLIENT_SECRET;
   }
-  async function externalSearch(query) {
-    const result = await fetch(`${base}/api/v1/novels?limit=100&q=${encodeURIComponent(query)}`, {
+  async function externalList(params) {
+    const result = await fetch(`${base}/api/v1/novels?${params}`, {
       headers: { ...externalHeaders, Authorization: `Bearer ${token.token}` },
     });
-    assert.equal(result.status, 200, `external search ${query}: ${result.status}`);
+    assert.equal(result.status, 200, `external list ${params}: ${result.status}`);
     const payload = await result.json();
-    assert(Array.isArray(payload.data));
-    return payload.data;
+    assert(Array.isArray(payload.data), params);
+    return payload;
+  }
+  async function externalSearch(query) {
+    return (await externalList(`limit=100&q=${encodeURIComponent(query)}`)).data;
   }
   assert((await externalSearch('n9669bk')).some(row => row.id === parentId),
     'external API q search must include the virtual parent through member ncodes');
   assert((await externalSearch('n1980en')).some(row => row.id === parentId));
   assert(!(await externalSearch('-n9669bk')).some(row => row.id === parentId));
+  for (const ncode of ['N9669BK', 'n9669bk', 'n1980en']) {
+    const grouped = await externalList(`limit=100&ncode=${encodeURIComponent(ncode)}`);
+    assert.equal(grouped.records_filtered, 1, `external ncode ${ncode}: ${JSON.stringify(grouped).slice(0, 500)}`);
+    assert.equal(grouped.data.length, 1);
+    assert.equal(grouped.data[0].id, parentId);
+    assert.equal(grouped.data[0].title, 'Ncode search fixture');
+    assert.equal(grouped.data[0].ncode, `vs_${parentId}`);
+    assert.equal(grouped.data[0].virtual_novel.members.length, 2);
+  }
+  const ownNcode = await externalList(`limit=100&ncode=vs_${parentId}`);
+  assert.equal(ownNcode.records_filtered, 1);
+  assert.equal(ownNcode.data[0].id, parentId);
+  const missingNcode = await externalList('limit=100&ncode=n000000');
+  assert.equal(missingNcode.records_filtered, 0);
+  assert.equal(missingNcode.data.length, 0);
+  const expandedNcode = await externalList('limit=100&virtual=expand&ncode=N9669BK');
+  assert.equal(expandedNcode.records_filtered, 1);
+  assert.equal(expandedNcode.data[0].id, members[0]);
+  assert.equal(expandedNcode.data[0].ncode, 'N9669BK');
+  const excludedNcode = await externalList('limit=100&virtual=exclude&ncode=N9669BK');
+  assert.equal(excludedNcode.records_filtered, 0);
+  assert.equal(excludedNcode.data.length, 0);
   console.log('Virtual ncode search workerd contracts passed');
 } finally {
   if (token?.id) await api(`/api/external_api/token/${encodeURIComponent(token.id)}`, { method: 'DELETE' });
