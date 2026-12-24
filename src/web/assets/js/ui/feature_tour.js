@@ -51,7 +51,7 @@ function renderFeatureTour(entries, data = {}, options = {}) {
   lead.className = 'feature-tour-lead';
   lead.textContent = options.manual
     ? 'Narou.rs の主な追加・改善点です。'
-    : '今回の Narou.rs で目立つ追加・改善点です。';
+    : '今回の主な追加・改善点です。';
   fragment.appendChild(lead);
 
   if (entries.length) {
@@ -97,7 +97,7 @@ function renderStorageMigrationPrompt() {
   const sqliteButton = document.createElement('button');
   sqliteButton.type = 'button';
   sqliteButton.className = 'button primary';
-  sqliteButton.textContent = 'Lite版（SQLite管理）へ移行';
+  sqliteButton.textContent = 'SQLite 管理へ移行';
   sqliteButton.addEventListener('click', () => chooseStorageMode('sqlite', sqliteButton));
 
   const yamlButton = document.createElement('button');
@@ -118,7 +118,7 @@ async function chooseStorageMode(mode, button) {
   try {
     const result = await postJson('/api/storage/mode', { mode });
     if (result.reboot) {
-      // サーバが再起動するので、WS の reboot イベントで /_rebooting へ遷移する。
+      // サーバーが再起動するので、WS の reboot イベントで /_rebooting へ遷移する。
       // イベントが届かない場合の保険としてタイマーでも遷移する。
       window.setTimeout(() => { window.location.href = '/_rebooting'; }, 1500);
       return;

@@ -223,7 +223,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
     // disabled 属性に加えて行自体にも理由を title で出す (コントロールの
     // ツールチップはブラウザによって disabled で出ないため)。
     const reason = ineffective
-      ? (setting.worker_note || 'この設定はこの環境では効きません')
+      ? (setting.worker_note || 'この設定はこの環境では無効です')
       : '';
     let html = '<div class="list-group-item' + (ineffective ? ' setting-worker-ineffective' : '') +
                '" data-setting="' + escapeAttr(setting.name) + '"' +
@@ -337,7 +337,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
            '<div class="panel-heading">全小説対象の置換設定</div>' +
            '<div class="list-group"><div class="list-group-item">' +
            '<ul class="replace-info">' +
-           '<li>・全ての小説に対する置換設定を行うことが出来ます</li>' +
+           '<li>・全ての小説に対する置換設定を行うことができます</li>' +
            '<li>・変更を反映させるには再度変換を実行する必要があります</li>' +
            '</ul>' +
            '<textarea class="replace-textarea" id="replace-content" aria-label="全小説対象の置換設定">' + escapeHtml(content) + '</textarea>' +
@@ -362,7 +362,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       '<div class="setting-help">外部のツールから <code>Authorization: Bearer &lt;トークン&gt;</code> で送ります。値は平文で保存されます。</div>' +
       '<div id="external-api-tokens" class="login-hosts"><em>読み込み中…</em></div>' +
       '<div style="margin-top:0.5rem">' +
-      '<button type="button" class="btn btn-primary" id="external-api-token-create">新しいトークンを作る</button> ' +
+      '<button type="button" class="btn btn-primary" id="external-api-token-create">新しいトークンを作成</button> ' +
       '<button type="button" class="btn btn-default" id="external-api-refresh">再読み込み</button>' +
       '</div>' +
       '</div>' +
@@ -460,7 +460,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
     } catch (e) {
       await alertDialog({
         title: 'エラー',
-        message: 'トークンを作れませんでした: ' + e.message,
+        message: 'トークンを作成できませんでした: ' + e.message,
       });
     }
   }
@@ -468,7 +468,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
   async function deleteExternalApiToken(pane, id) {
     const ok = await confirmDialog({
       title: '確認',
-      message: 'このトークンを削除しますか? 使っている外部ツールは認証に失敗します。',
+      message: 'このトークンを削除しますか？ 使用中の外部ツールは認証できなくなります。',
       danger: true,
     });
     if (!ok) return;
@@ -507,7 +507,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       '<div class="login-form">' +
       '<input type="text" class="setting-input" id="login-cookie-site" list="login-cookie-site-list" placeholder="サイト (例: www.alphapolis.co.jp / アルファポリス / 作品URL)">' +
       '<datalist id="login-cookie-site-list"></datalist>' +
-      '<input type="text" class="setting-input" id="login-cookie-name" placeholder="名前 (任意。例: Firefox / 本垢)">' +
+      '<input type="text" class="setting-input" id="login-cookie-name" placeholder="名前 (任意。例: Firefox / メイン)">' +
       '</div>' +
       '<textarea class="replace-textarea login-cookie-value" id="login-cookie-value" autocomplete="off" spellcheck="false" placeholder="Cookie: name=value; name2=value2 (先頭の Cookie: は自動で取り除きます)"></textarea>' +
       '<div style="margin-top:0.5rem">' +
@@ -522,7 +522,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
       '<span class="login-file-name" id="login-file-name"></span>' +
       '</div>' +
       '<div class="login-form">' +
-      '<input type="text" class="setting-input" id="login-import-name" placeholder="名前 (例: 本垢 / サブ垢。空ならファイルの名前を使います)">' +
+      '<input type="text" class="setting-input" id="login-import-name" placeholder="名前 (例: メイン / サブ。空ならファイルの名前を使います)">' +
       '</div>' +
       '<textarea class="replace-textarea login-envelope" id="login-envelope" placeholder="version: 1&#10;encrypted: true&#10;…"></textarea>' +
       '<div class="login-form">' +
@@ -541,7 +541,7 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
 
   function renderLoginSite(entry) {
     const logins = entry.logins || [];
-    const state = entry.encrypted ? '暗号化済み' : '未暗号';
+    const state = entry.encrypted ? '暗号化済み' : '未暗号化';
     let html = '<div class="login-site">' +
       '<div class="login-site-head">' +
       '<span class="login-site-name">' + escapeHtml(entry.site) + '</span>' +

@@ -212,7 +212,7 @@ function connectWebSocket() {
 // _STATUS 欄が空のまま原因に気づけないため)。
 function notifyConsoleHistoryFallback() {
   showNotification(
-    'WebSocket に接続できないため、履歴の取得でコンソールを更新します (server-ws-add-accepted-domains に現在のホストを追加するか、前段 proxy が WebSocket を中継する設定を確認してください)',
+    'WebSocket に接続できないため、履歴の取得でコンソールを更新します (server-ws-add-accepted-domains に現在のホストを追加するか、前段プロキシが WebSocket を中継する設定を確認してください)',
     'warning',
   );
 }
@@ -585,11 +585,7 @@ function notifyQueueCancelled(data) {
   showNotification(`${jobLabel}を中断しました`, 'warning');
 }
 
-function formatQueueJobLabel(data) {
-  const jobId = data && typeof data === 'object' ? data.job_id : null;
-  if (typeof jobId === 'string' && jobId) {
-    return `処理 (${jobId})`;
-  }
+function formatQueueJobLabel() {
   return '処理';
 }
 

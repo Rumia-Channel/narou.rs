@@ -15,7 +15,7 @@ pub fn spawn_web_tray(host: String, port: u16, control_token: String) {
         .name("narou-web-tray".to_string())
         .spawn(move || {
             if let Err(error) = run_web_tray(host, port, control_token) {
-                eprintln!("warning: failed to start web tray: {}", error);
+                eprintln!("警告: タスクトレイアイコンの起動に失敗しました: {}", error);
             }
         });
 }
@@ -49,7 +49,7 @@ fn run_web_tray(host: String, port: u16, control_token: String) -> Result<(), St
     })));
 
     let _tray_icon = TrayIconBuilder::new()
-        .with_tooltip("narou_rs web")
+        .with_tooltip("Narou.rs WEB UI")
         .with_icon(build_tray_icon()?)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)

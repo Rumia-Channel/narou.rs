@@ -474,7 +474,7 @@ pub fn original_setting_var_infos() -> Vec<(&'static str, VarInfo)> {
             "enable_strip_title_prefix",
             info(
                 VarType::Boolean,
-                "タイトル先頭の【…】《…》〈…〉［…］[...]を連続して削除し、一覧表示・作品内タイトル・出力ファイル名に反映する。設定後の新規取得ではフォルダ名にも反映し、既存フォルダ名は維持する。取得元タイトルは raw_title として内部保持する",
+                "タイトル先頭の【…】《…》〈…〉［…］[...] を連続して削除し、一覧表示・作品内タイトル・出力ファイル名に反映する。設定後の新規取得ではフォルダ名にも反映し、既存フォルダ名は維持する。取得元のタイトルは raw_title として内部に保持する",
             ),
         ),
         (
@@ -700,14 +700,14 @@ pub fn setting_variables() -> SettingVariables {
             "update.auto-schedule.timezone",
             vis(
                 VarType::String,
-                "自動アップデートのHHMMを評価するIANAタイムゾーン。未設定ならローカル時間(Worker の既定値は Asia/Tokyo)",
+                "自動アップデートの HHMM を評価する IANA タイムゾーン。未設定時はローカル時間 (Worker の既定は Asia/Tokyo)",
             ),
         ),
         (
             "update.max-parallel-domains",
             vis(
                 VarType::Integer,
-                "アップデート時にドメインごとにダウンロードワーカーを並列化する数。同一ドメイン内は常に直列で処理されるため対サイト礼儀は崩れない。1で従来の逐次動作。デフォルトは 4",
+                "アップデート時にドメインごとにダウンロードワーカーを並列化する数。同一ドメイン内は常に直列で処理されるためサイトへの負荷を抑えられる。1 で従来の逐次動作 (既定 4)",
             ),
         ),
         (
@@ -784,20 +784,20 @@ pub fn setting_variables() -> SettingVariables {
             "convert.add-dc-subject-to-epub",
             vis(
                 VarType::Boolean,
-                "EPUB変換時にstandard.opfファイルにdc:subject要素を追加する。小説のタグ情報がdc:subjectとして埋め込まれます",
+                "EPUB 変換時に standard.opf ファイルへ dc:subject 要素を追加する。小説のタグ情報が dc:subject として埋め込まれる",
             ),
         ),
         (
             "convert.dc-subject-exclude-tags",
             vis(
                 VarType::String,
-                "dc:subjectから除外するタグをカンマ区切りで指定する。初期値は「404,end」（初回実行時に自動設定される）。すべてのタグを埋め込みたい場合は空文字列を設定",
+                "dc:subject から除外するタグをカンマ区切りで指定する (既定 \"404,end\"、初回実行時に自動設定)。すべてのタグを埋め込む場合は空文字列を設定する",
             ),
         ),
         (
             "convert.rotate-image",
             sel(
-                "EPUB 変換時の挿絵自動回転 (AozoraEpub3 の RotateImage 相当)。auto: AozoraEpub3.ini の設定に従う / 0: 回転しない / 1: 横長を右へ90° / 2: 横長を左へ90°。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く (Java 版 AozoraEpub3.jar は INI 差し替えが出来ないため対象外)",
+                "EPUB 変換時の挿絵自動回転 (AozoraEpub3 の RotateImage 相当)。auto: AozoraEpub3.ini の設定に従う / 0: 回転しない / 1: 横長を右へ 90° / 2: 横長を左へ 90°。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に適用される (Java 版 AozoraEpub3.jar は INI 差し替えができないため対象外)",
                 vec!["auto", "0", "1", "2"],
             ),
         ),
@@ -805,49 +805,49 @@ pub fn setting_variables() -> SettingVariables {
             "convert.image-compress",
             vis(
                 VarType::Boolean,
-                "EPUB 変換時に挿絵を圧縮する (既定 false)。透過の無い PNG / BMP / WebP は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く。Java 版 AozoraEpub3.jar は JPEG 変換の機能を持たないが、インストール先の AozoraEpub3.ini で ResizeW/ResizeH=1 と ResizeNumW/ResizeNumH を設定すれば超過画像の縮小で容量を減らせる",
+                "EPUB 変換時に挿絵を圧縮する (既定 false)。透過の無い PNG / BMP / WebP は JPEG に変換し、JPEG は再圧縮して元より小さい場合だけ採用する (AozoraEpub3_Lite v0.1.7 の ImageCompress 相当)。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に適用される。Java 版 AozoraEpub3.jar は JPEG 変換機能を持たないが、インストール先の AozoraEpub3.ini で ResizeW/ResizeH=1 と ResizeNumW/ResizeNumH を設定すれば超過画像の縮小で容量を減らせる",
             ),
         ),
         (
             "convert.image-jpeg-quality",
             vis(
                 VarType::Integer,
-                "挿絵の JPEG 品質 (1〜100、既定 80)。AozoraEpub3 の JpegQuality 相当。convert.image-compress の JPEG 変換・再圧縮と、変換系画像処理 (回転・余白カット等) の再エンコードに使う。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+                "挿絵の JPEG 品質 (1〜100、既定 80)。AozoraEpub3 の JpegQuality 相当。convert.image-compress の JPEG 変換・再圧縮と、変換系画像処理 (回転・余白カット等) の再エンコードに使う。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に適用される",
             ),
         ),
         (
             "convert.image-max-width",
             vis(
                 VarType::Integer,
-                "挿絵の横幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeW/ResizeNumW 相当)。圧縮とは独立に効く。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+                "挿絵の横幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeW/ResizeNumW 相当)。圧縮とは独立して適用される。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に適用される",
             ),
         ),
         (
             "convert.image-max-height",
             vis(
                 VarType::Integer,
-                "挿絵の縦幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeH/ResizeNumH 相当)。圧縮とは独立に効く。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に効く",
+                "挿絵の縦幅上限ピクセル数 (0 で制限なし、既定 0)。超えた画像は縮小される (AozoraEpub3 の ResizeH/ResizeNumH 相当)。圧縮とは独立して適用される。組み込みエンジン・外部 AozoraEpub3_Lite.exe・Worker に適用される",
             ),
         ),
         (
             "sqlite.mirror-files",
             vis(
                 VarType::Boolean,
-                "SQLite 管理時に 小説データ/ へ実ファイルのミラーを書く (既定 true)。false では DB だけを保存先にし、変換の間だけ一時的に取り出す (容量の厳しい環境向け。環境変数 NAROU_RS_MIRROR_FILES=0 でも切れる)",
+                "SQLite 管理時に 小説データ/ へ実ファイルのミラーを書き出す (既定 true)。false の場合は DB だけを保存先にし、変換時のみ一時的に展開する (容量の少ない環境向け。環境変数 NAROU_RS_MIRROR_FILES=0 でも無効化できる)",
             ),
         ),
         (
             "convert.keep-txt",
             vis(
                 VarType::Boolean,
-                "変換した txt を残す (既定 true)。false では変換済みテキストをファイルにも SQLite にも残さず、Web UI の EPUB は保存済み本文からその都度変換して生成する (環境変数 NAROU_RS_KEEP_TXT=0 でも切れる)",
+                "変換済みの txt を保持する (既定 true)。false の場合はファイルにも SQLite にも残さず、Web UI の EPUB は保存済み本文からその都度変換して生成する (環境変数 NAROU_RS_KEEP_TXT=0 でも無効化できる)",
             ),
         ),
         (
             "convert.section-cache",
             vis(
                 VarType::Boolean,
-                "話ごとの変換結果をキャッシュする (既定 true)。容量の厳しい環境では false。環境変数 NAROU_RS_SECTION_CACHE=0 でも切れる",
+                "話ごとの変換結果をキャッシュする (既定 true)。容量の少ない環境では false にする (環境変数 NAROU_RS_SECTION_CACHE=0 でも無効化できる)",
             ),
         ),
         (
@@ -861,7 +861,7 @@ pub fn setting_variables() -> SettingVariables {
             "s3.endpoint",
             invis(
                 VarType::String,
-                "S3 互換ストレージの endpoint (例: https://s3.ap-northeast-1.wasabisys.com)。環境変数 S3_ENDPOINT でも指定可",
+                "S3 互換ストレージのエンドポイント URL (例: https://s3.ap-northeast-1.wasabisys.com)。環境変数 S3_ENDPOINT でも指定できる",
             ),
         ),
         (
@@ -921,14 +921,14 @@ pub fn setting_variables() -> SettingVariables {
             "download.narou-api.interval",
             vis(
                 VarType::Float,
-                "なろうAPI（小説情報の一括更新等）リクエスト時の最小ウェイト秒数。未設定時 1.0",
+                "なろうAPI（小説情報の一括更新等）リクエスト時の最小ウェイト秒数 (既定 1.0)",
             ),
         ),
         (
             "download.narou-api.user-agent",
             vis(
                 VarType::String,
-                "なろうAPI リクエスト時に使用する User-Agent。未設定時 Narou RS",
+                "なろうAPI リクエスト時に使用する User-Agent (既定 Narou RS)",
             ),
         ),
         (
@@ -958,8 +958,8 @@ pub fn setting_variables() -> SettingVariables {
                 concat!(
                     "サイトのブラウザ確認 (AWS WAF 等) でトークンを自動取得して再試行する (Native のみ)。\n",
                     "同梱の narou_rs_login と Chromium 系ブラウザが必要。Linux の画面なし環境では ",
-                    "xvfb-run があれば仮想ディスプレイ上で自動起動します (CAPTCHA は自動処理しません)。\n",
-                    "環境変数 NAROU_RS_BROWSER_TOKEN が設定されている場合は環境変数が優先されます。"
+                    "xvfb-run があれば仮想ディスプレイ上で自動起動する (CAPTCHA は自動処理しない)。\n",
+                    "環境変数 NAROU_RS_BROWSER_TOKEN が設定されている場合は環境変数が優先される"
                 ),
             ),
         ),
@@ -1072,7 +1072,7 @@ pub fn setting_variables() -> SettingVariables {
         (
             "webui.performance-mode",
             sel(
-                "パフォーマンスモードを設定。autoの場合は小説数2000件以上で自動的に有効になります",
+                "パフォーマンスモードを設定する。auto の場合は小説数 2000 件以上で自動的に有効になる",
                 vec!["auto", "on", "off"],
             ),
         ),
@@ -1094,7 +1094,7 @@ pub fn setting_variables() -> SettingVariables {
         (
             "webui.new-tag-color",
             sel(
-                "新規タグに自動割り当てする色。defaultの場合は従来どおりタグ追加順に巡回します",
+                "新規タグに自動割り当てする色。default の場合は従来どおりタグ追加順に巡回する",
                 vec![
                     "default", "green", "yellow", "blue", "magenta", "cyan", "red", "white",
                 ],
@@ -1123,7 +1123,7 @@ pub fn setting_variables() -> SettingVariables {
             "queue.max-retries",
             invis(
                 VarType::Integer,
-                "ジョブが失敗したときに自動リトライする最大回数。0 でリトライ無効。既定は 3。※Cloudflare Workers 版はキューの consumer max_retries (デプロイ時の値) を超えても効かず、その値に丸められる",
+                "ジョブが失敗したときに自動リトライする最大回数 (0 でリトライ無効、既定 3)。※Cloudflare Workers 版はキューの配備時上限を超えても効かず、その値に丸められる",
             ),
         ),
         (
@@ -1137,7 +1137,7 @@ pub fn setting_variables() -> SettingVariables {
             "narou-compat",
             invis(
                 VarType::Boolean,
-                "SQLite 管理時も .narou/*.yaml を維持し narou.rb との前方互換を保つ。OFF(既定) で完全 SQLite 移行",
+                "SQLite 管理時も .narou/*.yaml を維持し narou.rb との前方互換を保つ (既定 false)。無効時は完全な SQLite 移行となる",
             ),
         ),
     ];
@@ -1181,7 +1181,7 @@ pub fn setting_variables() -> SettingVariables {
             "convert.browser-epub",
             vis(
                 VarType::Boolean,
-                "ブラウザでの EPUB 作成 (Worker の browser-epub plan API) を有効にする (既定 true)。false にすると plan は browser_epub_disabled を返し、各クライアントは従来の Worker 側 EPUB 生成へフォールバックする",
+                "ブラウザでの EPUB 作成機能を有効にする (Worker 用、既定 true)。false の場合は従来のサーバー側 EPUB 生成へフォールバックする",
             ),
         ),
         (
@@ -1195,7 +1195,7 @@ pub fn setting_variables() -> SettingVariables {
             "server-ws-port",
             vis(
                 VarType::Integer,
-                "WebSocket の待受ポート。0 で併設リスナーを作らず、本体ポートの /ws だけで受ける\n※要サーバ再起動",
+                "WebSocket の待受ポート。0 で併設リスナーを作らず、本体ポートの /ws だけで受ける\n※要サーバー再起動",
             ),
         ),
         (
@@ -1229,28 +1229,28 @@ pub fn setting_variables() -> SettingVariables {
         ),
         (
             "server-basic-auth.enable",
-            invis(VarType::Boolean, "WEBサーバでBasic認証を使用するかどうか"),
+            invis(VarType::Boolean, "WEB サーバーで Basic 認証を使用するかどうか"),
         ),
         (
             "server-basic-auth.user",
-            invis(VarType::String, "WEBサーバでBasic認証をするユーザ名"),
+            invis(VarType::String, "WEB サーバーで Basic 認証をするユーザー名"),
         ),
         (
             "server-basic-auth.password",
-            invis(VarType::String, "WEBサーバのBasic認証のパスワード"),
+            invis(VarType::String, "WEB サーバーの Basic 認証のパスワード"),
         ),
         (
             "server-basic-auth.require-for-external-bind",
             invis(
                 VarType::Boolean,
-                "外部公開bind時にBasic認証未設定での起動を拒否するかどうか\n※サーバ起動時のみ評価",
+                "外部公開 bind 時に Basic 認証未設定での起動を拒否するかどうか\n※サーバー起動時のみ評価",
             ),
         ),
         (
             "server-reverse-proxy.enable",
             invis(
                 VarType::Boolean,
-                "reverse proxy 経由の Host / Origin を受け入れるモードを有効にするかどうか",
+                "リバースプロキシ経由の Host / Origin を受け入れるモードを有効にするかどうか",
             ),
         ),
         (
@@ -1292,7 +1292,7 @@ pub fn setting_variables() -> SettingVariables {
         (
             "self-update.variant",
             sel(
-                "セルフアップデートで取得するリリース variant。gpl: AozoraEpub3_Lite 組込み(GPL-3.0) / standard: 外部 AozoraEpub3 を利用(BSD)。未設定なら実行中のビルドと同じ variant を使う",
+                "セルフアップデートで取得する配布エディション（版）。gpl: AozoraEpub3_Lite 組込み (GPL-3.0) / standard: 外部 AozoraEpub3 を利用 (BSD)。未設定なら実行中のビルドと同じ版を使う",
                 vec!["gpl", "standard"],
             ),
         ),
@@ -1326,11 +1326,11 @@ pub fn webui_help_override(name: &str, base_help: &str) -> Option<String> {
             "一括送信時に凍結された小説は対象外にする。（個別送信時は凍結済みでも送信可能）"
         }
         "concurrency" => {
-            "%%ORIG%% ※キューワーカーのレーン構成のみサーバ再起動が必要（ログ分割は即時反映）"
+            "%%ORIG%% ※キューワーカーのレーン構成のみサーバー再起動が必要（ログ分割は即時反映）"
         }
         "auto-add-tags" => "小説サイトから取得したタグを自動的に小説データに追加する",
         "convert.add-dc-subject-to-epub" => {
-            "EPUB変換時にstandard.opfファイルにdc:subject要素を追加する。\n小説のタグ情報がdc:subjectとして埋め込まれ、\n電子書籍リーダーでの検索やカテゴリ分類に活用できます。\n除外するタグは下の設定で指定できます"
+            "EPUB 変換時に standard.opf ファイルへ dc:subject 要素を追加します。\n小説のタグ情報が dc:subject として埋め込まれ、\n電子書籍リーダーでの検索やカテゴリ分類に活用できます。\n除外するタグは下の設定で指定できます"
         }
         "convert.dc-subject-exclude-tags" => {
             "dc:subjectに埋め込まないタグをカンマ区切りで指定します。\n<b>初期値:</b> 404,end（初回実行時に自動設定）\n<b>404:</b> 削除された小説に付くタグ\n<b>end:</b> 完結を示すタグ\n※すべてのタグを埋め込みたい場合は空欄にしてください"

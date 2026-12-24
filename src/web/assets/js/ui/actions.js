@@ -793,34 +793,34 @@ export function bindActions() {
 
   on('action-option-shutdown', async (e) => {
     const ok = await confirmDialog({
-      title: 'サーバのシャットダウン',
-      message: 'サーバをシャットダウンしますか？',
+      title: 'サーバーのシャットダウン',
+      message: 'サーバーをシャットダウンしますか？',
       okLabel: 'シャットダウン',
       danger: true,
     });
     if (!ok) return;
     await runGuardedAction(e.currentTarget, async () => {
       const result = await postJson('/api/shutdown', {});
-      assertApiSuccess(result, 'サーバを停止できませんでした');
-    }, 'サーバを停止できませんでした');
+      assertApiSuccess(result, 'サーバーを停止できませんでした');
+    }, 'サーバーを停止できませんでした');
   });
 
   on('action-option-server-reboot', async () => {
     const ok = await confirmDialog({
-      title: 'サーバの再起動',
-      message: 'サーバを再起動しますか？',
+      title: 'サーバーの再起動',
+      message: 'サーバーを再起動しますか？',
       okLabel: '再起動',
     });
     if (!ok) return;
     rememberRebootReturnTo();
     try {
       const result = await postJson('/api/reboot', {});
-      assertApiSuccess(result, 'サーバの再起動に失敗しました');
-      showNotification(result.message || 'サーバを再起動しています', 'success');
+      assertApiSuccess(result, 'サーバーの再起動に失敗しました');
+      showNotification(result.message || 'サーバーを再起動しています', 'success');
       window.location.href = '/_rebooting';
     } catch (error) {
       clearRebootReturnTo();
-      showNotification(error.message || 'サーバの再起動に失敗しました', 'error');
+      showNotification(error.message || 'サーバーの再起動に失敗しました', 'error');
     }
   });
 
@@ -2273,7 +2273,7 @@ function clearFavoriteTagDropMarks() {
 
 // ─── タグ一覧の並び順 ───
 
-// 並び順の選択肢 (サーバ側の `webui.tag-sort-order` と同じ値)。
+// 並び順の選択肢 (サーバー側の `webui.tag-sort-order` と同じ値)。
 const TAG_SORT_ORDERS = [
   { value: 'favorites_first', labelKey: 'tagSortOrderFavoritesFirst' },
   { value: 'alphabetical', labelKey: 'tagSortOrderAlphabetical' },
@@ -3052,8 +3052,8 @@ async function updateLatestVersionInfo() {
         } else if (data.update_available && data.develop) {
           El.aboutUpdateStatus.classList.remove('hide');
           El.aboutUpdateStatus.textContent =
-            'develop ビルド扱いのためアップデートボタンは表示されません。' +
-            ' (実行ファイルと同じフォルダに commitversion ファイルが無い場合に発生します)';
+            '開発版ビルドと判定されたため、自動アップデートは利用できません。' +
+            ' (実行ファイルと同じフォルダに commitversion ファイルがない場合に表示されます)';
         } else {
           El.aboutUpdateStatus.classList.add('hide');
           El.aboutUpdateStatus.textContent = '';
@@ -3126,7 +3126,7 @@ async function openDiffList(ids) {
             <h5>${escHtml(d.title || d.id)}</h5>
             <button class="btn btn-sm btn-diff-clean" data-id="${escHtml(String(d.id))}" title="差分キャッシュを削除"><span class="material-symbols-outlined icon-leading" aria-hidden="true">delete</span>クリア</button>
           </div>
-          <pre class="diff-content">${escHtml(d.content || 'No diff')}</pre>
+          <pre class="diff-content">${escHtml(d.content || '差分はありません')}</pre>
         </div>`
       ).join('');
       container.querySelectorAll('.btn-diff-clean').forEach(btn => {
@@ -3138,7 +3138,7 @@ async function openDiffList(ids) {
             const entry = btn.closest('.diff-entry');
             if (entry) {
               const pre = entry.querySelector('.diff-content');
-              if (pre) pre.textContent = 'No diff';
+              if (pre) pre.textContent = '差分はありません';
             }
             showNotification(result.message || '差分キャッシュを削除しました', 'success');
           } catch (error) {

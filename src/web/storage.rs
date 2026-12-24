@@ -138,7 +138,7 @@ pub async fn storage_mode_set(
                         Json(serde_json::json!({
                             "success": true,
                             "reboot": true,
-                            "message": "管理バックエンドを切り替えました。サーバを再起動します",
+                            "message": "管理バックエンドを切り替えました。サーバーを再起動します",
                         }))
                     }
                     Err(error) => {
@@ -147,7 +147,7 @@ pub async fn storage_mode_set(
                         // 戻して「切り替えた」と報告しない。
                         let message = match state::write_mode(&narou_dir, previous) {
                             Ok(()) => format!(
-                                "自動再起動に失敗したため切り替えを元に戻しました: {error}。サーバを手動で再起動してからもう一度お試し下さい"
+                                "自動再起動に失敗したため切り替えを元に戻しました: {error}。サーバーを手動で再起動してからもう一度お試しください"
                             ),
                             Err(restore) => format!(
                                 "自動再起動に失敗し、切り替えも元に戻せませんでした: {error} / {restore}"
@@ -170,8 +170,8 @@ pub async fn storage_mode_set(
                     "success": true,
                     "reboot": false,
                     "message": match mode {
-                        state::StorageMode::Sqlite => "SQLite管理へ移行しました",
-                        state::StorageMode::Yaml => "YAML管理を継続します",
+                        state::StorageMode::Sqlite => "SQLite 管理へ移行しました",
+                        state::StorageMode::Yaml => "YAML 管理を継続します",
                     },
                 })),
                 Err(error) => Json(fail(error.to_string())),
