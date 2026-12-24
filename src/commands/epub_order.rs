@@ -89,7 +89,7 @@ fn parse_order(order: &str) -> Result<Vec<usize>> {
 fn display(view: &EpubOrderView) {
     println!("{}  全{}件", view.title, view.episodes.len());
     println!(
-        "EPUB話順: {}",
+        "EPUB 話順: {}",
         if view.custom {
             "カスタム"
         } else {

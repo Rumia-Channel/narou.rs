@@ -2,7 +2,7 @@
 
 Linux 環境において、`narou_rs` の systemd サービスから起動されたアップデータプロセスは、`setsid` を呼び出した場合でも元のサービスの cgroup に留まります。そのため、既定の `KillMode=control-group` が設定されていると、Web プロセスの終了時に systemd によってアップデータごと強制終了される問題がありました。また、`Restart=always` が設定されている場合、zip ファイルの展開完了前に古いバイナリが再起動してしまう可能性もありました。
 
-近年のビルドでは `/proc/self/cgroup` を参照して systemd サービスの配下にあるかを自動検出します。systemd 環境下であることが検出された場合、Web UI は `systemd-run` を利用して**インストール済みのアップデータ**を独立した一時サービス（transient service）として起動します。このアップデータは `--restart` なしで実行され（古いリリース zip に同梱されていたアップデータとも互換性があります）、アップデートが正常に完了した時点で、一時サービス側から `systemctl restart <元のユニット名>`（ユーザーユニットの場合は `systemctl --user restart`）を呼び出してサービスを再起動します。このため、元のユニット設定における `Restart=` や `KillMode=` を変更する必要はありません。
+v0.3.7 以降のビルドでは `/proc/self/cgroup` を参照して systemd サービスの配下にあるかを自動検出します。systemd 環境下であることが検出された場合、Web UI は `systemd-run` を利用して**インストール済みのアップデータ**を独立した一時サービス（transient service）として起動します。このアップデータは `--restart` なしで実行され（古いリリース zip に同梱されていたアップデータとも互換性があります）、アップデートが正常に完了した時点で、一時サービス側から `systemctl restart <元のユニット名>`（ユーザーユニットの場合は `systemctl --user restart`）を呼び出してサービスを再起動します。このため、元のユニット設定における `Restart=` や `KillMode=` を変更する必要はありません。
 
 ## 動作要件
 

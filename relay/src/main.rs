@@ -50,7 +50,7 @@ async fn run() -> Result<(), String> {
     }
     if config.wget_dropped {
         eprintln!(
-            "wget が見つからないため取得順から外します (NAROU_RELAY_WGET または PATH の wget)"
+            "narou relay: wget が見つからないため取得順から外します (NAROU_RELAY_WGET または PATH の wget を確認してください)"
         );
     }
     let host = config.host.clone();

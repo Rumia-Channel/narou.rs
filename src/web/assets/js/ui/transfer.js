@@ -52,7 +52,7 @@ const ROLE_LABELS = Object.freeze({
   settings: '変換設定',
   illustration: '挿絵',
   illustration_index: '挿絵索引',
-  raw: '取得時の raw データ',
+  raw: '取得時のページ',
   history: '旧本文・差分履歴',
   generated: '再生成可能な出力',
   unknown: '分類できないファイル',
@@ -118,28 +118,28 @@ async function probeTransfer() {
   const problems = environmentProblems();
   const artifact = problems.length ? null : await fetchJsonOk(MANIFEST_URL);
   if (!problems.length && !artifact) {
-    problems.push('転送 WASM の artifact manifest (/assets/transfer/manifest.json) がありません。配布物が転送対応ではありません');
+    problems.push('転送用の構成ファイル (/assets/transfer/manifest.json) が見つかりません。この配布物は転送機能に対応していません');
   }
   if (!problems.length && (artifact.protocol_version !== PROTOCOL_VERSION || artifact.abi_version !== ABI_VERSION)) {
-    problems.push(`転送 artifact の版 (protocol ${artifact.protocol_version}/abi ${artifact.abi_version}) がクライアントと一致しません。ページを再読み込みしてください`);
+    problems.push(`転送機能のバージョン (${artifact.protocol_version}/${artifact.abi_version}) がこの画面と一致しません。ページを再読み込みしてください`);
   }
   if (!problems.length && (!artifact.glue_url || !artifact.wasm_url || !artifact.worker_url || !artifact.build_id)) {
-    problems.push('転送 artifact manifest に glue/wasm/worker の URL または build_id がありません');
+    problems.push('転送用の構成ファイルに必須情報（モジュール URL またはビルド ID）が不足しています');
   }
   let capabilities = null;
   if (!problems.length) {
     capabilities = await fetchJsonOk(CAPABILITIES_URL);
     if (!capabilities) {
-      problems.push('サーバーが転送 API v2 (/api/transfer/v2) に対応していません');
+      problems.push('サーバーが転送機能に対応していません');
     }
   }
   if (!problems.length && capabilities.protocol_version !== PROTOCOL_VERSION) {
-    problems.push(`サーバーの転送 protocol_version ${capabilities.protocol_version} は ${PROTOCOL_VERSION} と一致しません`);
+    problems.push(`サーバーの転送バージョン (${capabilities.protocol_version}) がこの画面 (${PROTOCOL_VERSION}) と一致しません`);
   }
   if (!problems.length && (!capabilities.build?.wasm_build_id
     || capabilities.build.wasm_build_id !== artifact.build_id
     || String(capabilities.build.abi_version) !== String(ABI_VERSION))) {
-    problems.push('サーバーと配布 WASM の build/ABI が一致しません。ページを再読み込みしてください');
+    problems.push('サーバーと転送モジュールのバージョンが一致しません。ページを再読み込みしてください');
   }
   const storage = capabilities?.storage ?? {};
   const exportProblems = [...problems, ...sinkProblems()];
@@ -762,7 +762,7 @@ async function serviceWorkerDownloadSink(controller) {
       clearTimeout(handshakeTimeout); readyResolve();
       lastActivity = Date.now();
     } else if (data.type === 'pull') {
-      if (demand) { fail(new Error('ダウンロード中継から重複した pull が届きました。')); return; }
+      if (demand) { fail(new Error('ダウンロード中継から重複した読み込み要求が届きました。')); return; }
       lastActivity = Date.now();
       demand = true; writeResolve?.(); writeResolve = null; writeReject = null;
     } else if (data.type === 'closed') {
@@ -780,9 +780,9 @@ async function serviceWorkerDownloadSink(controller) {
     mode: 'sw',
     async write(bytes) {
       if (failure) throw failure;
-      if (closed || disposed || writeResolve) throw new Error('保存先への並行・終了後の書込みです。');
+      if (closed || disposed || writeResolve) throw new Error('保存先への書き込みが重複しているか、すでに終了しています。');
       const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-      if (!view.byteLength || view.byteLength > SW_CHUNK_BYTES) throw new Error('保存 chunk の長さが不正です。');
+      if (!view.byteLength || view.byteLength > SW_CHUNK_BYTES) throw new Error('保存データのサイズが不正です。');
       if (!demand) await new Promise((resolve, reject) => { writeResolve = resolve; writeReject = reject; });
       if (failure) throw failure;
       demand = false;

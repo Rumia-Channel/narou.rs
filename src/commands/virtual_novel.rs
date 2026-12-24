@@ -1,6 +1,6 @@
 //! `narou virtual` — 複数の実小説を 1 つのバーチャル小説として登録する。
 //!
-//! 仮想小説自体も `novels` の通常行で、`ncode = vs_<ID>`。本文は各メンバーの
+//! バーチャル小説自体も `novels` の通常行で、`ncode = vs_<ID>`。本文は各メンバーの
 //! まま保持し、変換時にだけ登録順へ結合する。タグ `vs_<ID>` が必ず付くので、
 //! 既存の hidden tag で非表示にできる。
 
@@ -131,7 +131,7 @@ fn list() -> Result<()> {
     for (virtual_id, member_ids) in &members.groups {
         let ncode = core::ncode(*virtual_id);
         let record = repository.get_current_sync(NovelId(*virtual_id))?.ok_or_else(|| {
-            NarouError::Database(format!("仮想小説 {ncode} のレコードがありません"))
+            NarouError::Database(format!("バーチャル小説 {ncode} のレコードがありません"))
         })?;
         let state = states.get(virtual_id);
         let attribute = state
@@ -149,7 +149,7 @@ fn list() -> Result<()> {
             let title = repository
                 .get_current_sync(NovelId(*member))?
                 .map(|record| record.title)
-                .unwrap_or_else(|| "<missing>".to_string());
+                .unwrap_or_else(|| "<不明>".to_string());
             println!("  {}. ID:{member} {title}", position + 1);
         }
     }
@@ -161,7 +161,7 @@ fn set_attribute(target: &str, attribute: &str) -> Result<()> {
     let virtual_id = resolve_virtual_id(target)?;
     let state = virtual_novel::set_attribute(virtual_id, attribute)?;
     println!(
-        "仮想小説 vs_{virtual_id} の属性タグを {} に変更しました",
+        "バーチャル小説 vs_{virtual_id} の属性タグを {} に変更しました",
         state.attribute_tag
     );
     Ok(())
@@ -179,7 +179,7 @@ fn reorder(target: &str, order: &str) -> Result<()> {
         })
         .collect::<Result<Vec<_>>>()?;
     virtual_novel::reorder_by_positions(virtual_id, &positions)?;
-    println!("仮想小説 vs_{virtual_id} の順序を変更しました");
+    println!("バーチャル小説 vs_{virtual_id} の順序を変更しました");
     Ok(())
 }
 
@@ -195,14 +195,14 @@ fn append(target: &str, members: &[String]) -> Result<()> {
     }
     let added = member_ids.len();
     virtual_novel::add_members(virtual_id, member_ids)?;
-    println!("仮想小説 vs_{virtual_id} に {added} 作品を追加しました");
+    println!("バーチャル小説 vs_{virtual_id} に {added} 作品を追加しました");
     Ok(())
 }
 
 fn remove(target: &str) -> Result<()> {
     let virtual_id = resolve_virtual_id(target)?;
     virtual_novel::remove(virtual_id)?;
-    println!("仮想小説 vs_{virtual_id} を削除しました（メンバーは残します）");
+    println!("バーチャル小説 vs_{virtual_id} を削除しました（メンバーは残します）");
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn resolve_virtual_id(target: &str) -> Result<i64> {
         return Ok(id);
     }
     Err(NarouError::Database(format!(
-        "仮想小説が見つかりません: {target}"
+        "バーチャル小説が見つかりません: {target}"
     )))
 }
 

@@ -764,7 +764,7 @@ fn run_version_ops(context: &NovelContext, opts: DiffOptions) -> std::result::Re
                     }
                 } else if let Some(version_id) = opts.show {
                     let diff = versions::version_diff(connection, novel_id, version_id)?
-                        .ok_or_else(|| narou_rs::error::NarouError::NotFound(format!("バージョン{version_id}の差分はありません")))?;
+                        .ok_or_else(|| narou_rs::error::NarouError::NotFound(format!("バージョン {version_id} の差分はありません")))?;
                     print!("{diff}");
                 }
                 Ok(())
@@ -787,12 +787,12 @@ fn run_version_ops(context: &NovelContext, opts: DiffOptions) -> std::result::Re
             versions::merge_from_version(&mut guard, novel_id, version_id, only.as_deref(), None)?;
         }
         narou_rs::native::sqlite::content::load_sections(&guard, novel_id)?
-            .ok_or_else(|| narou_rs::error::NarouError::NotFound("作業セットがミラーされていません".into()))
+            .ok_or_else(|| narou_rs::error::NarouError::NotFound("現在の本文データがデータベースに保存されていません".into()))
     }).map_err(|error| error.to_string())?;
     write_back_working_set(snapshot.path(), &working)?;
     snapshot.publish_changes().map_err(|error| error.to_string())?;
-    if let Some(version_id) = opts.restore { println!("バージョン{version_id}から復元しました (新しいヘッドとして記録)"); }
-    if let Some(version_id) = opts.merge_from { println!("バージョン{version_id}からマージしました"); }
+    if let Some(version_id) = opts.restore { println!("バージョン {version_id} の内容を最新の状態として復元しました"); }
+    if let Some(version_id) = opts.merge_from { println!("バージョン {version_id} の内容をマージしました"); }
     Ok(())
 }
 
@@ -810,7 +810,7 @@ fn write_back_working_set(
         let section: SectionFile = serde_yaml::from_str(yaml).map_err(|error| error.to_string())?;
         let name = format!("{} {}.yaml", section.index, section.file_subtitle);
         if Path::new(&name).components().count() != 1 || name.contains('\\') {
-            return Err("version section filename is invalid".into());
+            return Err("バージョン内の本文ファイル名が不正です".into());
         }
         expected.insert(name.clone());
         fs::write(section_dir.join(name), yaml).map_err(|error| error.to_string())?;
@@ -840,5 +840,5 @@ mod tests {
 
 #[cfg(not(feature = "native-runtime"))]
 fn run_version_ops(_context: &NovelContext, _opts: DiffOptions) -> std::result::Result<(), String> {
-    Err("SQLiteバージョン管理はネイティブビルドでのみ利用できます".to_string())
+    Err("SQLite バージョン管理はネイティブビルドでのみ利用できます".to_string())
 }

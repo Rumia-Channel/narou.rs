@@ -177,8 +177,8 @@ fn export(
     narou_rs::login::transfer::write_export_file(std::path::Path::new(file), &text)?;
     println!("ログイン情報を書き出しました: {file} ({logins} 件)");
     if passphrase.is_none() {
-        println!("  平文で書き出しました。移動先では速やかに取り込んでください。");
-        println!("  暗号化するには --passphrase を指定します。");
+        println!("  平文で書き出しました（Cookie がそのまま含まれています）。取り扱いには注意し、移動先では速やかに取り込んでください。");
+        println!("  暗号化して書き出すには --passphrase を指定してください。");
     }
     Ok(())
 }
@@ -207,7 +207,7 @@ fn rename(store: &InventoryCookieStore, site: &str, index: usize, label: &str) -
     if !store.compare_save_groups_for(site, &expected, &groups)? {
         return Err(NarouError::Login(CONCURRENT_EDIT_MESSAGE.to_string()));
     }
-    println!("{site} の {index} 番目を「{name}」にしました。");
+    println!("{site} の {index} 番目の名前を「{name}」に変更しました。");
     Ok(())
 }
 

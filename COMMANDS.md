@@ -1,6 +1,8 @@
 # narou.rs コマンド互換性ドキュメント
 
-narou.rb 全24コマンドのオプション・挙動と、Rust 側の実装状況・要件を整理する。Rust 拡張の `db` (SQLite 管理 DB 保守)・`illust` (挿絵メンテナンス)・`login` (ログイン情報管理)・`author` (作者追跡)・`hidden` (非表示設定)・`virtual` (バーチャル小説)・`epub-order` (EPUB 話順)・`export`/`import` (小説データ転送) を含む 33 コマンドを網羅する。
+narou.rb 全 24 コマンドのオプション・挙動と、Rust 側の実装状況・要件を整理する。Rust 拡張の `db`（SQLite 管理 DB 保守）・`illust`（挿絵メンテナンス）・`author`（作者追跡）・`hidden`（非表示設定）・`virtual`（バーチャル小説）・`export` / `import`（小説データ転送）・`login`（ログイン情報管理）・`api`（外部公開 API トークン管理）・`epub-order`（EPUB 話順変更）を含む全 34 コマンドを網羅する。
+
+> 配布バイナリ名は `narou_rs` である。本ドキュメントでは narou.rb 互換仕様の慣例に従い、コマンド例を `narou <command>` と表記する。
 
 ---
 
@@ -19,7 +21,7 @@ narou.rb 全24コマンドのオプション・挙動と、Rust 側の実装状�
 3. [コマンドショートカット](#コマンドショートカット)
 4. [実装状況サマリ](#実装状況サマリ)
 5. [各コマンドの詳細仕様](#各コマンドの詳細仕様)
-6. [実装優先度](#実装優先度)
+6. [設定型定義参照](#設定型定義参照)
 
 ---
 
@@ -76,7 +78,14 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | init | | | ショートカット無し（`i` / `in` は inspect） |
 | db（Rust 拡張） | | `db` | narou.rb コマンドのショートカットを奪わない |
 | illust（Rust 拡張） | | `il` | 同上 |
-| login（Rust 拡張） | | | ショートカット無し。`lo` は `log` に解決されるため、フル名でのみ呼べる |
+| author（Rust 拡張） | | | ショートカット無し（フル名指定。`a` / `al` は `alias`） |
+| hidden（Rust 拡張） | | | ショートカット無し（フル名指定。`h` / `he` は `help`） |
+| virtual（Rust 拡張） | | | ショートカット無し（フル名指定。`v` / `ve` は `version`） |
+| export（Rust 拡張） | | | ショートカット無し（フル名指定） |
+| import（Rust 拡張） | | | ショートカット無し（フル名指定。`i` / `in` は `inspect`） |
+| login（Rust 拡張） | | | ショートカット無し（フル名指定。`lo` は `log`） |
+| api（Rust 拡張） | | | ショートカット無し（フル名指定。`a` は `alias`） |
+| epub-order（Rust 拡張） | | | ショートカット無し（フル名指定） |
 
 **注意**: v0.4.0 では `COMMAND_NAMES` の先頭に Rust 拡張の `db` が入っていたため `narou d` が `db` に解決されていた。現在は upstream と同じ並び（Rust 拡張は末尾）で、`d` は `download`。`src/cli.rs` のテストで並び順と主要な解決結果を固定している。
 
@@ -94,23 +103,23 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 | `tag` | ✅ | ✅ 完了 | `--add`, `--delete`, `--color`, `--clear`、引数なしタグ一覧、タグ検索、`tag_colors.yaml` 自動色ローテーションと `webui.new-tag-color` 既定色まで実装 |
 | `freeze` | ✅ | ✅ 完了 | `--list` / `--on` / `--off`、凍結集合と `frozen` タグの同期、URL/Nコード/alias/tag 解決まで実装 |
 | `remove` | ✅ | ✅ 完了 | `--yes`, `--with-file`, `--all-ss`、確認、freeze/lock チェックを実装 |
-| `web` | ✅ | 🟡 部分 | API / queue worker (自動リトライ含む) / auto-scheduler に加え、pure JS / pure CSS の分割 frontend、JP/EN 切替、theme/performance/reload 設定反映、「ログイン」設定タブ、`self-update.variant` によるセルフアップデート variant 選択、バージョン別機能ツアー (`/api/feature_tour/*`)、SQLite 移行の opt-in (`/api/storage/mode`) までは実装済み。一覧件数と仮想小説一覧を Native／Worker 共通化し、全件取得時の重複 COUNT・仮想小説の個別メタデータ取得・タグ色の同値再保存を除去（キャッシュ期間は変更なし、実測は `docs/v0.5.0-architecture.md`）。frontend は全件取得+client-side 描画のため narou.rb 細部 parity は継続中 |
+| `web` | ✅ | 🟡 部分 | API / queue worker (自動リトライ含む) / auto-scheduler に加え、pure JS / pure CSS の分割 frontend、JP/EN 切替、theme/performance/reload 設定反映、「ログイン」設定タブ、`self-update.variant` によるセルフアップデート variant 選択、バージョン別機能ツアー (`/api/feature_tour/*`)、SQLite 移行の opt-in (`/api/storage/mode`) までは実装済み。一覧件数とバーチャル小説一覧を Native／Worker 共通化し、全件取得時の重複 COUNT・バーチャル小説の個別メタデータ取得・タグ色の同値再保存を除去（キャッシュ期間は変更なし、実測は `docs/v0.5.0-architecture.md`）。frontend は全件取得+client-side 描画のため narou.rb 細部 parity は継続中 |
 | `setting` | ✅ | ✅ 完了 | 基本読み書き、`--burn`、dynamic `default/force/default_args`、hidden select 値検証、`setting -a` の全変数一覧まで Ruby 互換に揃えた。`self-update.variant` / `narou-compat` など Rust 拡張変数も管理する |
 | `diff` | ✅ | ✅ 完了 | 外部 diff ツール、raw データ管理 |
 | `send` | ✅ | ✅ 完了 | Kindle/Kobo/Reader 送信、`--without-freeze`、栞 backup/restore、hotentry を実装 |
 | `mail` | ✅ | ✅ 完了 | `mail_setting.yaml` bootstrap / 不完全設定 path 表示 / spinner / hotentry / `last_mail_date` 差分送信、Pony寄りの SMTP/TLS オプション受理、添付ファイル名の正規表現置換まで実装。`smtp` 経路は `tests/mail_e2e.rs` の end-to-end テストで sender 側・受信側ヘッダまで自動確認済み |
 | `backup` | ✅ | ✅ 完了 | `narou backup`/複数 target、`backup/` 除外、180バイト切り詰めまで対応 |
 | `clean` | ✅ | ✅ 完了 | `latest_convert` 既定値、`--all`、`--force`/`--dry-run`、freeze スキップ、`raw/*.txt|*.html` と `本文/*.yaml` の orphan 判定を実装 |
-| `illust` | — (Rust 拡張) | ✅ 完了 | `.illustration_cache.yaml` 運用のための `narou illust <sub>`。`orphan`/`migrate`/`fix-ext`/`rebuild` に加え、挿絵を S3 互換ストレージへ写す `s3-push` / 突き合わせる `s3-verify` を実装。削除/改名/移行 (および `s3-push`) は既定 dry-run (`-f` で実行) |
+| `illust` | — (Rust 拡張) | ✅ 完了 | `.illustration_cache.yaml` 運用のための `narou illust <sub>`。`orphan`/`migrate`/`fix-ext`/`rebuild` に加え、挿絵を S3 互換ストレージへ写す `s3-push`、突き合わせる `s3-verify`、旧 `挿絵/` 配置を dedup プールへ移す `s3-dedup` を実装。削除/改名/移行 (および `s3-push`/`s3-dedup`) は既定 dry-run (`-f` で実行) |
 | `author` | — (Rust 拡張) | ✅ 完了 | 追跡する作者を登録すると (`narou author add <作者ページURL>`)、`narou update`（対象省略の一括更新）の後段で新しい作品を自動追加する（個別更新では追跡しない）。`add`/`list`/`remove`/`check`。作者ページの認識と作品一覧の取得はサイト定義 (`author_url` / `author_api_url` / `author_novel_pattern` / `author_work_url`) が担う。Pixiv は `preprocess:` の DSL が `author_novel::` / `author_series::` / `author_comic_series::` を emit し、シリーズに属する話/ページは `author_series_episodes_url` / `author_comic_series_pages_url` で除く (作品単位 = 単体小説 + 小説シリーズ + 漫画シリーズ + 単体イラスト・漫画)。`check --dry-run` は追加予定の URL だけを表示 |
 | `hidden` | — (Rust 拡張) | ✅ 完了 | 作品・タグ・作者・サイトを一覧から非表示にする。`add`/`remove`/`list`/`clear`。`add 123 --tag 秘密 --author 作者名 --site kakuyomu.jp` のように単位を指定でき、タグ非表示はそのタグを持つ作品も隠す。設定は在庫 `hidden`（Native は `.narou/hidden.yaml` / SQLite `app_state`、Worker は D1 `app_state`）に保存し、`narou list --show-hidden` と Web UI の「非表示も表示」で解除表示できる。更新・変換などの内部処理は非表示作品も対象 |
-| `virtual` | — (Rust 拡張) | 🟡 部分 | 複数の実小説を `vs_<ID>` の 1 作品として `novels` に登録する。`add`（タイトル・作者・サイト・タグ・メンバー・`--attribute`）/`append`（既存の仮想小説へメンバーを追加）/`list`/`order`/`attribute`/`remove`、Web API `/api/virtual_novels`（`POST /{id}/members` で追加）、Web UI の登録・追加・並べ替え・変換・削除を実装。仮想小説には `vs_<ID>` タグが付き、hidden tag で非表示にできる。メンバー行は一覧から自動除外。`convert vs_<ID>` はメンバーを登録順に結合した EPUB を出力する。本文・章見出し・画像参照の結合は Native／Worker 共通で、同名の挿絵を作品ごとに区別し、仮想小説自身の変換設定を適用する。Web の結合 EPUB はメンバー変更を反映するため毎回生成する。`append` は共通の集計処理でタグ・話数・最新話掲載日を再計算し、既に別の仮想小説に属する作品と仮想小説自身は拒否する。登録・追加・削除は作品と所属情報を同じ保存境界で更新し、競合で別の変更を消さず、保存失敗時も片方だけ変更しない（YAML のプロセス強制終了時の制約は設計資料を参照）。破損した所属情報はエラーにする。属性タグ (小説 / 漫画) はメンバーの属性から自動分類し、混在時だけ `add --attribute` / `attribute <vs_ID> <小説|漫画>` で利用者が選べる。Worker は登録・一覧・並べ替え・メンバー追加・削除 API と結合 EPUB ダウンロードに対応 |
+| `virtual` | — (Rust 拡張) | 🟡 部分 | 複数の実小説を `vs_<ID>` の 1 作品として `novels` に登録する。`add`（タイトル・作者・サイト・タグ・メンバー・`--attribute`）/`append`（既存のバーチャル小説へメンバーを追加）/`list`/`order`/`attribute`/`remove`、Web API `/api/virtual_novels`（`POST /{id}/members` で追加）、Web UI の登録・追加・並べ替え・変換・削除を実装。バーチャル小説には `vs_<ID>` タグが付き、hidden tag で非表示にできる。メンバー行は一覧から自動除外。`convert vs_<ID>` はメンバーを登録順に結合した EPUB を出力する。本文・章見出し・画像参照の結合は Native／Worker 共通で、同名の挿絵を作品ごとに区別し、バーチャル小説自身の変換設定を適用する。Web の結合 EPUB はメンバー変更を反映するため毎回生成する。`append` は共通の集計処理でタグ・話数・最新話掲載日を再計算し、既に別のバーチャル小説に属する作品とバーチャル小説自身は拒否する。登録・追加・削除は作品と所属情報を同じ保存境界で更新し、競合で別の変更を消さず、保存失敗時も片方だけ変更しない（YAML のプロセス強制終了時の制約は設計資料を参照）。破損した所属情報はエラーにする。属性タグ (小説 / 漫画) はメンバーの属性から自動分類し、混在時だけ `add --attribute` / `attribute <vs_ID> <小説|漫画>` で利用者が選べる。Worker は登録・一覧・並べ替え・メンバー追加・削除 API と結合 EPUB ダウンロードに対応 |
 | `export` | — (Rust 拡張) | ✅ 完了 | 選択した作品を ZIP に書き出す (`narou export <target>... -o file.zip`)。`toc.yaml`・本文・`setting.ini`・`replace.txt`・`converter.yaml`・挿絵・EPUB を含み、`manifest.json` にメタデータと SHA-256 を記録。挿絵は内容 SHA-256 ごとの共有ブロブ `blobs/<sha256>` に 1 回だけ格納し、複数作品の重複分を省く。DB-only の作品も一時的に実体化して書き出す |
-| `import` | — (Rust 拡張) | ✅ 完了 | `narou export` の ZIP を取り込む (`narou import file.zip [--overwrite|--skip]`)。`toc_url` が一致する既存作品は上書き/スキップ、無い作品は新しい ID で追加。書込みは YAML / SQLite / S3 挿絵の各バックエンドの ObjectStore 経由で行い、古いアーカイブで既存本文を削らない。Web は ZIP 全体の POST ではなく `/api/transfer/v2` へ移行・統合検証中（詳細は転送節） |
-| `login` | — (Rust 拡張) | ✅ 完了 | ブラウザ端末で `narou_rs_login` が取得したログイン Cookie の受け入れ側。`list`/`import`/`export`/`rename`/`order`/`clear` を実装。**サイトごとに複数の「名前つきログイン」を試行順つきで保持**し、1 ログインが複数ホストの Cookie を持つ (ブラウザのセッションがホストをまたぐため)。保存値は `.narou/login.key` (または `NAROU_RS_LOGIN_KEY`) の鍵で `enc:v1:` 暗号化され、書き出しファイルは `--passphrase` で Argon2id→XChaCha20-Poly1305 暗号化。Web UI 設定の「ログイン」タブと `GET /api/login`、`POST /api/login/import\|rename\|order`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}` も対応 |
+| `import` | — (Rust 拡張) | ✅ 完了 | `narou export` の ZIP を取り込む (`narou import file.zip [--overwrite|--skip]`)。`toc_url` が一致する既存作品は上書き/スキップ、無い作品は新しい ID で追加。書込みは YAML / SQLite / S3 挿絵の各バックエンドの ObjectStore 経由で行い、古いアーカイブで既存本文を削らない。Web UI は `/api/transfer/v2`（Dedicated Worker + WASM チャンク転送）を使用 |
+| `login` | — (Rust 拡張) | ✅ 完了 | ブラウザ端末で `narou_rs_login` が取得したログイン Cookie の受け入れ側。`list`/`import`/`export`/`rename`/`order`/`clear` を実装。**サイトごとに複数の「名前つきログイン」を試行順つきで保持**し、1 ログインが複数ホストの Cookie を持つ (ブラウザのセッションがホストをまたぐため)。保存値は `.narou/login.key` (または `NAROU_RS_LOGIN_KEY`) の鍵で `enc:v1:` 暗号化され、書き出しファイルは `--passphrase` で Argon2id→XChaCha20-Poly1305 暗号化。Web UI の「環境設定」→「ログイン」タブと `GET /api/login`、`POST /api/login/import\|cookie\|rename\|order`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}` も対応 |
 | `api` | — (Rust 拡張) | ✅ 完了 | 外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークン管理。`create`/`list`/`delete`/`info`。設定ページの「外部API」タブからも同じ操作ができる。v2 は v1 の読み取りを維持して取得・更新ジョブと状態確認を追加する。詳細は [`docs/external-api.md`](docs/external-api.md) |
 | `db` | — (Rust 拡張) | ✅ 完了 | SQLite 管理 DB と本文データの保守。`verify` / `export-yaml [--out\|--in-place]` / `vacuum` / `repair-freeze [--dry-run]` / `repair-sections [target...] [--dry-run]`。既定は YAML 管理で、SQLite は Web UI 初回ツアーまたは `.narou/storage-backend` マーカーによる opt-in。`repair-freeze` は旧ビルドが残した `freeze.yaml.imported-*` から失われた凍結状態を復旧し、`repair-sections` は本文と TOC の世代不整合を残存本文から修復する |
-| `help` | ✅ | ✅ 完了 | トップレベル help、初回未初期化 help、各コマンド `-h` の詳細文・Examples・convert Configuration・setting Variable List まで同期 |
+| `help` | ✅ | ✅ 完了 | トップレベル help（全 34 コマンド）、初回未初期化 help、全 34 コマンドの `-h` 詳細文・Examples・`convert` Configuration・`setting` Variable List まで同期 |
 | `version` | ✅ | ✅ 完了 | `-v`/`--version` と `--more` を実装。出力順序、help 文言、AozoraEpub3 探索、失敗時メッセージを Ruby 版に揃えた |
 | `log` | ✅ | ✅ 完了 | `--num`, `--tail`, `--source-convert`, `<path>` を実装。最新ログ選択、`.narou/local_setting.yaml` の `log.*` 既定値、`*_convert` フィルタも対応 |
 | `folder` | ✅ | ✅ 完了 | `--no-open`、引数省略時 help、alias/tag 解決を実装 |
@@ -337,201 +346,6 @@ update_rules:
 
 ---
 
-### 3.x `db` — 追加サブコマンド (narou.rs 独自, Ruby版対応外)
-
-SQLite 管理データベースの保守。**0.4.0 既定は YAML 管理のまま**で、Web UI 初回ツアー(または `.narou/storage-backend` マーカーファイル=`sqlite`)で選択したときのみ有効化される。Web API は `GET/POST /api/storage/mode`。
-
-| サブコマンド | 内容 |
-|---|---|
-| `verify` | `PRAGMA integrity_check` + 全 payload の CRC-32 検査。取込済み `freeze.yaml.imported-*` があれば `repair-freeze` を案内する |
-| `export-yaml [--out DIR]` | 管理状態に加え、本文・個別設定・ユーザーサイト定義・挿絵をレガシー配置で書き出す。元の管理方式は変更しない |
-| `export-yaml --in-place` | 同じ内容を実位置へ復元してから `storage-backend` を `yaml` に戻す。読み取り・CRC・保存・S3 取得が失敗した場合は SQLite のまま維持。共有 global_setting は通常のファイル管理を維持 |
-| `vacuum` | 滞留ステージ・孤立オブジェクト・残骸を回収し、`VACUUM` と WAL トランケートで容量回収 |
-| `repair-freeze [--dry-run]` | 旧ビルドが残した `freeze.yaml.imported-*` を全て合算し、保存済みの凍結状態に無い ID を凍結へ戻す（和集合のみで、解除はしない）。`--dry-run` は復旧予定の表示のみ。取り込んだファイルは削除しない |
-| `repair-sections [target...] [--dry-run]` | 変換を止める `section generation changed during conversion` の原因になる本文/TOC 世代不整合を検査し、残っている本文候補から安全なものを canonical な `本文/<話数> <題名>.yaml` へそろえる。target は ID / URL / タイトル / Nコード / alias。省略時はバーチャル小説を除く全作品を検査する。世代が一致・近接する候補を優先し、本文が同じなら挿絵参照を残す候補を選ぶ。内容の異なる候補が競合する場合は推測せず保留する。外した重複本文は `本文/cache/<日時>.repair/` へ退避し、TOC の取得世代は採用した本文へ合わせる。`--dry-run` は書き込みフェンスを取らない読み取り検査のみ。`export` も対象作品に不整合を見つけたときは書き出し前にこのコマンドを案内する（書き出し自体は損傷ライブラリの救出用に継続する） |
-
-**復帰失敗時のデータ保全**: インプレース書き出しの管理ファイルは、保存前に SQLite へ SHA-256 指紋を記録し、原子的に置換する。`narou-compat=false` では、失敗後に残った未編集の書き出しファイルを次回起動で再取り込みせず、その後に正常保存した SQLite の状態・作品レコードを維持する。ユーザーが編集して指紋が変わった旧形式ファイルの取り込みと、`narou-compat=true` のファイル優先は維持する。
-既存の書き出しファイルと次に公開する内容の指紋を最大 2 件保持し、再試行が保存直前で停止しても前の残骸を再取り込みしない。指紋更新と公開は同じファイルロック内で行う。`--out` が実管理ディレクトリ `.narou` を指す場合も同じ保護を適用する。
-
-**作品レコードの更新競合対策**: Native SQLite の `update_records` は書き込みトランザクションを開始してから最新レコードを読み、変更と保存を同じ境界で行う。YAML 管理でもファイルロック内で最新レコードを読み直す。どちらの `save()` もプロセス内の古い全件キャッシュを置換保存せず、読み込み以降に明示変更された行・項目だけを最新値へ反映する。別プロセスが追加した作品・別項目・未知項目を保持し、既に削除された行を古い編集で復活させない。同一項目への競合は後の保存が優先され、新規 ID が衝突した場合は保存を拒否する。新規 ID の共有予約は SQLite 管理時のみ有効。
-
-**SQLite の保存・検索効率**: スナップショット保存でも、変更のない作品・タグ索引・本文参照は書き直さない。明示的な削除・タグ順の変更・本文の変更は反映し、作品・タグ連番・予約の確定は従来のトランザクション境界を維持する。通常タグの完全一致検索と非表示タグ照合はタグ索引を使い、属性タグの ON / OFF と大文字小文字の意味を変更しない。オブジェクトの列挙は SQL 内でカーソルと件数を適用し、実ファイルとの統合では保存済み DB 値を優先する。
-
-**保存方式の往復**: YAML 復帰後に編集された `database.yaml` は、SQLite へ再移行する際も取り込む（タグ変更・追加・明示削除を含む）。過去の互換モード用指紋が残っていても、書き出し時の指紋との差を優先する。未編集の書き出しファイルは上記の保全規則どおり再取り込みしない。方式変更は取得・更新等を止めてから行い、変更前のライブラリをバックアップする。
-
-**凍結状態の保存先**: YAML 管理では `.narou/freeze.yaml`、SQLite 管理では `app_state('inv','freeze')` で、どちらも Inventory の共通入口 (`Inventory::update_yaml`) を通す。SQLite 側では同じ内容が `frozen_novels` へ投影され、状態の検索 (`status` 検索式) が `narou list` と一致する。`freeze.yaml` の取込は和集合で行うため、残っていた断片ファイルが他の凍結を解除することはない (issue #35)。
-
-**前方互換モード**: `narou setting narou-compat=true` で `.narou/*.yaml` (database.yaml, database_index.yaml, freeze.yaml, alias.yaml, author.yaml, tag_colors.yaml, login_cookie.yaml, latest_convert.yaml, local_setting.yaml, queue.yaml, notepad.txt) をファイルとして維持し、narou.rb がそのまま読める状態を保つ。ファイルが正で SQLite はミラー。OFF(既定) ではファイルを `*.imported-*` へ退避し SQLite のみで管理する。`~/.narousetting/global_setting.yaml` はライブラリ状態ではないため narou-compat/SQLite の有無にかかわらず常にファイルのまま維持され、SQLite への取込・退避は行わない (旧ビルドが `app_state` の global/global_setting に残した行は、ファイルが無いとき初回読み出しでファイルへ書き戻してその行を削除する)
-
----
-
-### 3.x `author` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
-
-作者ページを登録しておくと、**まだ管理していない作品**を通常のダウンロード経路で追加する。Native は対象省略の `narou update` の後段、Workers は一括更新 API (`/api/update` の update-all、対象なしの `/api/jobs` Update) と定期実行から継続して確認する（個別更新では確認しない）。小説がまだ 0 件のライブラリも対象になる。
-
-| Native CLI | 内容 |
-|---|---|
-| `add <URL>` | 作者ページを登録。`author_url` に一致するサイト定義が必要 |
-| `list` | 登録済みの作者（サイト / ページ URL） |
-| `remove <URL\|番号>` | `list` の 1 始まりの番号か URL で追跡解除。0 は拒否し、取得済み作品は削除しない |
-| `check [--dry-run]` | 全作者を確認して未管理の作品を取得する。`--dry-run` は追加予定の URL だけを表示し、取得しない。一覧取得に失敗した作者がいる場合は件数を表示して終了コード 1。暁の作者ページは `/users/<id>?page=N` のページ送りを `author_next_pattern` で辿る (相対「次へ」リンクはサイトのルートへ解決する) |
-
-**保存形式**: 小説とは別の inventory `author`（Native は SQLite `app_state` / `.narou/author.yaml`、Workers は D1 の `app_state(scope='inv', key='author')`）に、**作者ページ URL（ユニーク）→ サイト名** だけを持つ。名前や日時などの帳簿は持たない。登録・解除は Native の Inventory 原子更新、Workers の全スナップショット CAS で保存し、別の登録操作を上書きしない。
-
-**サイト定義**: `author_url`（作者ページを認識する正規表現）/ `author_api_url`（作品一覧の取得先の雛形。任意）/ `author_novel_pattern`（作品を抜く正規表現。`novel_url` か、`author_work_url` 用の capture）/ `author_work_url`（capture から作品 URL を作る雛形）/ `author_next_pattern`（ページ分けされた一覧の次ページ。ハーメルン・アルファポリス等で使用。終了は次ページが無いか訪問済みに戻ったとき）。匿名の一覧が「完全」に見えてもログイン限定作品が欠けるサイト（Pixiv の R-18）は `author_login_merge: yes` を指定し、匿名の一覧と保存済みログインごとの一覧を統合する。
-
-**共通取得**: `author add/check` も現在の実効サイト定義を使う。作品一覧の取得・認証・シリーズ所属作品の除外は CLI / Worker の単発 URL 展開と共通。offset 型 API は `author_page_url` / `author_page_size` / `author_page_total_pattern` / `author_page_max_start` でページ送りする。なろう API の公式開始位置上限を越える場合や総件数に届かない場合は、途中までの一覧を成功扱いしない。
-
-**HTML 一覧の DSL**: 作者一覧にも `preprocess:` を実行し、出力した中間行を `author_novel_pattern` / `author_next_pattern` で読む。`extract_all(/正規表現/flags)` は現在の本文から全マッチを出現順の配列にする。capture があれば最初の capture、なければマッチ全体を返し、任意 capture の未一致は null、マッチなしは空配列になる。通常の式なので `for` や `.compact` 等でも使え、既存の実行予算・配列／文字列サイズ上限を適用する。ノベルアップ＋ではユーザー側の DSL を編集するだけで作品カードの選別やページ送りを変更できる。
-
-シリーズ所属作品の除外は数値 ID の部分一致ではなく作品 URL の完全一致で行う。`author_series_episode_work_url` / `author_comic_series_page_work_url` で capture から所属作品の URL を組み立てるか、パターンで `novel_url` / `url` を直接取得する。Pixiv の同じ数値 ID を持つ小説・イラスト・シリーズを混同せず、所属一覧を取得できなかったシリーズは単体作品を除外しない。
-
-アルファポリスの作者一覧は作品タイトル欄からサイト内の小説だけを列挙する。漫画、外部登録、プロフィール内リンクは除外し、現在ページ直後のページリンクを辿る。単発取得と継続追跡で同じ定義を使う。
-
-**Workers の継続追跡**: `/api/update` と Update ジョブの投入、および定期更新の最終ページから、作者ごとの `author_check` ジョブを投入する。実効サイト定義・Cookie・待機ポリシーは単発取得と共通で、登録済み作品は TOC URL の索引で除外する。`update.disabled-author-tracking=true` で自動確認を止められるが、作者タブの「今すぐ確認」は実行できる。解除済み作者の古い確認ジョブはスキップし、一覧取得後も登録を再確認する。すでに通常の Download ジョブとして投入された作品は、作者の解除だけではキャンセルしない。
-
-作者確認の成功は作品列挙と子 Download ジョブの投入完了を表し、全作品の取得完了ではない。子ジョブは独立した失敗・チェックポイント・上限付き再試行を持つため、作者確認だけを見ず、取得ジョブの終端も確認する。次の定期確認では管理済み URL を除外し、新たに公開された作品を追加する。
-
-**CLI の対象**: `narou author` は Native のローカルライブラリ専用。Workers の作者管理は Web UI から行い、Native CLI から Workers へ接続する機能は提供しない。
-
-```sh
-narou author add https://mypage.syosetu.com/2842627/
-narou author list
-narou author check --dry-run
-narou author remove 1
-```
-
-**Web UI / API**: Native・Workers 共通で「環境設定 → 作者」から登録・一覧確認・追跡解除・今すぐ確認ができる。このタブは即時保存で、「設定を保存」は不要。`GET /api/authors` は `{success, authors:[{site,url}]}`、`POST /api/authors` と `DELETE /api/authors` は本文 `{url}`、`POST /api/authors/check` は `{dry_run}` を受け付ける。
-
-**単発取得との区別**: 通常のダウンロード欄や `download` に作者 URL を入れる操作は、その時点の作品一覧の取得だけであり、追跡登録は増やさない。継続追跡には `author add` または作者タブでの登録が必要。
-
----
-
-### 3.x-transfer `export` / `import` — CLI 実装済み / Web v2 は統合検証中 (narou.rs 独自, Ruby版対応外)
-
-選択した作品の小説データを ZIP で持ち出し、別のライブラリへ取り込む。
-
-| コマンド | 内容 |
-|---|---|
-| `export <target>... [-o FILE]` | 作品を ZIP へ書き出す。target は ID / URL / タイトル / Nコード / alias。省略時は `narou-export-<日時>.zip` |
-| `import <FILE> [--overwrite\|--skip]` | ZIP を取り込む。既定は既存作品をスキップ。`--overwrite` で置換 |
-
-- ZIP: `manifest.json` + 通常ファイルの `novels/<index>/...` + 挿絵の共有ブロブ `blobs/<sha256>`。作品メタデータ（`toc_url` / title / author / sitename / domain / tags / novel_type / ncode）と各ファイルのサイズ・SHA-256 を manifest に記録する。
-- ZIP 形式は `3`（旧形式 `1` / `2` も読み取り可）。`挿絵/*` は内容 SHA-256 ごとに `blobs/<sha256>` へ 1 回だけ書き、各作品のファイルは manifest の `blob` から参照する。複数の小説が同じ挿絵を使っていても ZIP 上の実体は 1 つで、取り込み時は作品ごとの `挿絵/<名前>` へ復元される。
-- バーチャル小説だけの指定でもメンバーを重複なく先に格納し、親の `virtual_members` に作品 URL を結合順で記録する。親には自身の変換設定・置換規則・明示的な表紙だけを同梱し、本文を複製しない。
-- 取り込みは通常作品を復元してから取り込み先 ID で親を登録する。既存メンバーのスキップ・親の再取り込み・構成順の上書きに対応し、メンバー失敗時は親を公開しない。親の永続識別 URL はライブラリ ID と分離し、取り込み先の `vs_<ID>` と内部タグを再生成する。Native で正規の作品 ID `0` が割り当てられたメンバーも扱う。
-- CLI の Native 書き出しは専用の一時ディレクトリへ完全な保存内容を取得する。SQLite のミラー無効時も raw・履歴・生成物・利用者ファイルを含め、S3 の挿絵も同梱する。実行中の変換先へ一時復元せず、その生成物を後片付けで削除しない。
-- Native は旧データのエスケープ済みフォルダ名も既存の保存先として解決する。全角の `：` / `＜` / `＞` や末尾の `．` などを含む既存データを、DB・フォルダ名の書き換えや作品の読み飛ばしなしで書き出せる。本文・設定の読み書きも同じ既存フォルダを参照し、別の正規名フォルダを作らない。両方が存在する場合は正規名を優先し、自動的に内容を統合しない。
-- SQLite 管理の旧形式バーチャル小説も永続識別 URL へ補正して書き出せる。FS→SQL 移行後の識別情報は SQL 側の所有権で更新し、退役済みのファイル側ゲートを再使用しない。
-- Worker は作品フォルダの一覧を挿絵索引で補完し、S3 の共有プールにだけ存在する画像も同梱する。画像の実体は共通の論理キーで確認し、旧配置への読み取り互換を維持する。
-- Web v2 の ZIP 生成・検証・展開は Dedicated Worker 上の WASM が担当し、ZIP 全体をサーバーへ送る方式へフォールバックしない。パス・重複・宣言サイズ・CRC・SHA-256 を検証し、非公開 stage の保存成功後だけ作品を公開する。
-- 通信要求はフレームを含め 8 MiB / 100 レコード以下に分割する。作品全体・全 ZIP の展開サイズに旧来の 512 MiB 一律上限は置かず、manifest・索引・メタデータの制御上限と有界バッファを別に管理する。
-- Web の既定 `runtime` は raw・履歴・確認済みの派生物を snapshot・本文通信の前に除外し、本文・目次・設定・挿絵・未知の利用者ファイルを保持する。catalog の除外件数・用途は開始前に表示する。`complete` は保存先が対応する保守データも対象にし、Worker は raw を新規保存しない。
-- Web は `/api/transfer/v2` の session / チャンク API へ切り替え中。session と操作の永続 ACK で再送・再開を扱い、公開済み作品をキャンセルで巻き戻さず、未公開分を回収する。既存の Web 認証ミドルウェア配下で動作する。
-- 一時停止・再開・破棄は同じ操作IDで永続receiptを再送できる。確定したrevision競合だけを再照合し、423や通信断では元のfingerprintを維持する。試行上限後も未確定操作を保持し、未完了を成功表示しない。DELETEの操作IDはqueryまたは専用ヘッダで渡す。
-- S3 への取り込みでは、ファイル一覧や各ファイルの受信後、保存先での確定を待ってから次へ進む。確定待ちで一時停止した場合も、同じ ZIP で再開すると受信済みの部分を再送せずに確定を続ける。
-- NativeでSQLiteを選択済みなのに管理DBを開けない場合、転送capabilitiesはSQLiteのまま利用不可と理由を返し、永続変更を拒否する。転送を黙ってYAML管理へ切り替えない。
-- Web v2 の終端回収は元の owner / epoch で stage を abort してから進め、24時間の lease 期限を待ち続けない。仮想小説のメンバーは、保存済みの投影内 URL 索引で解決し、消失・所属競合は公開前の plan 競合として扱う。
-- Web v2 の計画表示は題名の先頭200文字を使い、公開時は題名全体を保持する。閉鎖後の取消・回復では公開用メタデータを読み直さず、永続化済みの公開ID・owner・epochで巻き戻す。巻き戻し完了時に `rolled_back` の receipt と失敗理由（ある場合）を `/plan` に残し、計画上の新規・上書きを成功と数えない。元の所有権・確定印の検証は維持する。
-- 上書きはアーカイブに含まれるファイルだけを置換し、既存の余分なファイルや新しい話を削らない。CLI の既存取り込みでの `sqlite.mirror-files=false` の制限と、Web v2 の参照公開は別経路として確認する。詳細は `WEBUI.md` §6.1b。
-- ブラウザ保存は File System Access または Service Worker の pull 型ストリームを使い、全量 `Blob` 化へフォールバックしない。FSA の picker はクリック中、SW の開始は最初の ZIP byte まで遅らせる。保存先の書き込みを待って次のチャンクを受け取り、中継の状態消失・明示的な完了通知前の切断・キャンセルを成功扱いしない。
-- 共通コア `src/transfer` は wasm32 でもビルドでき、CLI / Native Web API / Worker / ブラウザ WASM が生成・検証・取り込み計画を共有する。
-- **Web の完了判定**: 元ブランチの実Firefox大容量往復・Chromium FSA・隔離provider・workerd/D1の観測範囲は [`docs/client-transfer-design.md`](docs/client-transfer-design.md) §16.1、統合ツリーの確認は §16.2 を参照。対象別の成功を全suite一括成功や全providerでの受入完了とは扱わない。サマリの `export` / `import` の完了はCLIを指し、Web全体やHTTP 413の解消・公開済みを意味しない。
-- **書式 (ZIP の中身) の詳細は [`docs/transfer-archive-format.md`](docs/transfer-archive-format.md)** を参照 (`manifest.json` のスキーマ・検証ルール・衝突規則・同梱するファイル・挿絵の扱い)。
-
-### 3.x-hidden `hidden` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
-
-作品・タグ・作者・サイトを一覧から非表示にする。表示だけを制御し、更新・変換・バックアップなどの内部処理は非表示作品も対象にする。
-
-| Native CLI | 内容 |
-|---|---|
-| `add <target>...` | 作品を非表示にする（ID / URL / タイトル / Nコード / alias） |
-| `add --tag <TAG>` / `--author <AUTHOR>` / `--site <DOMAIN or サイト名>` | タグ・作者・サイトを非表示にする（繰り返し指定可） |
-| `remove ...` | `add` と同じ指定で表示に戻す |
-| `list` | 非表示の作品・タグ・作者・サイトを表示する |
-| `clear` | すべて解除する |
-| `list --show-hidden` | 非表示も含めて作品一覧を表示する |
-
-- 保存は在庫 `hidden`（Native は `.narou/hidden.yaml` / SQLite `app_state('inv','hidden')`、Workers は D1 の `app_state`）。SQL 一覧は `NovelFilter` の除外条件（作品ID / タグ / 作者 fold / サイト fold）で絞り込む。
-- タグ非表示はそのタグを持つ作品も隠す。作者は作品レコードの `author`、サイトは `domain` または `sitename` で照合する。
-- Web UI / Workers API: `GET /api/hidden`、`POST /api/hidden`（`action: add|remove|clear` と `novels` / `tags` / `authors` / `sites`）。Web UI は一覧の「非表示も表示」、作品行の右クリック、オプション →「非表示設定...」から操作する。
-
-### 3.y `login` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
-ブラウザのある端末とダウンロード実行ホストが別であることを前提にしたログイン情報管理コマンド。取得側は別実行ファイル `narou_rs_login` が担当し、本コマンドは受け入れ・書き出し・一覧・登録・追加・並べ替え・削除を行う。
-
-| サブコマンド | 内容 |
-|---|---|
-| `list` | サイトごとにログインを番号・名前・短縮 ID・ホスト数つきで表示 (Cookie 値は `name=…` に伏せる) |
-| `import <file> [--passphrase P] [--replace] [--name N]` | `narou_rs_login --export` の書き出しファイル (YAML) を取り込む。`--name` でそのファイルが持ち込むログインに名前を付ける (`本垢` など)。`--replace` で取り込みに含まれないサイトを削除 |
-| `export <file> [--passphrase P] [--clear-text]` | 保存済み情報を書き出しファイルへ出力。`--passphrase` 指定時は Argon2id→XChaCha20-Poly1305 で暗号化 |
-| `rename <site> <番号> <名前>` | ログインに名前を付ける (`""` で名前を消す)。番号は `list` の 1 始まり |
-| `order <site> 2,1,3` | 現在の位置 (1 始まり) を新しい試行順に並べ替える。件数・重複は検証 |
-| `clear [site] [--index N]` | 1 サイト分 / `--index` でそのサイトの 1 件だけ / 引数なしですべて削除 |
-
-Cookie の直接登録 (`set`/`add`) は廃止した。登録経路は `narou_rs_login` のブラウザ取得と書き出しファイルの取り込みだけで、利用者は名前と順序を管理する。
-
-**取得用 bin**: `narou_rs_login` は小説・作者・トップページの URL、サイト名、親ドメインも受理し、通常は YAML の `login_url` を開く。`login_wall_error: login` のサイトに作品・作者 URL を渡した場合は、そのページを開いてブラウザ確認を行えるようにする。アルファポリスは `narou_rs_login alphapolis.co.jp --name 本垢` で取得できる。対象作品の保存後確認は共通の取得・YAML 前処理と設定済み `user-agent` を使い、HTTP エラーやログイン壁を成功表示しない。Cookie の保存だけで WAF 通過や閲覧権限を保証するものではない。
-
-`narou_rs_login <作品または作者URL> --browser-token` はサイト定義の `browser_token` に従う。`script_url` / `function` を指定したサイト（ノベルアップ＋）では隔離ブラウザ内で正規 SDK を使う。`wait_for_page: true` のサイト（アルファポリス）では SDK を注入せず、対象ページの通常のブラウザ確認を使う。両方式で `cookie_name` が必要で、SDK 設定と `wait_for_page` は併用できない。SDK 方式だけ、`--port` 未指定時は空き非 0 ポートを使う。確認・ログイン後に Enter で保存し、実際の取得で有効性を確認する。CAPTCHA は手動操作が必要。
-
-Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検出したブラウザ確認やログイン壁で同梱 `narou_rs_login` を呼ぶ（既定オフ、Chromium 系ブラウザが必要）。アルファポリスのページ方式は、ブラウザ接続後に発行を最大15秒待ち、対象 URL に適用される指定 Cookie が得られた場合だけ再試行する。常駐ブラウザにはせず、目次は1回、本文は各話、作者一覧はページ・ログイン ID の組み合わせにつき1回まで。保存済みアカウントの Cookie・ログイン ID・名前・順序を維持する。確認が完了しなければ従来の認証エラーで止まり、CAPTCHA の自動解読や通過保証は行わない。Worker ではブラウザを起動しない。
-一時ブラウザプロファイルは取得後に削除する。Windows などでブラウザ終了後もファイルがロックされて削除できない場合は警告し、有効なトークンの保存・再試行は続ける。取得自体に失敗した場合は元のエラーを返す。
-
-カクヨムは `narou_rs_login kakuyomu.jp --name NEXT`、または対象作品 URL の指定で `/auth/login` を開く。NEXT の有料部分にはアカウントの閲覧権も必要で、ログイン済みというだけで取得可能とは判定しない。未ログイン・権利なしでは警告付きで無料分を取得し、保存済みの話を欠く部分一覧では更新を見送って既存データを保持する。
-
-**保存形式**: `login_cookie` inventory (SQLite `app_state` / `.narou/login_cookie.yaml`) に、**1 サイト = 順序つきログイン配列** (`LoginGroup { id, site, label, cookies: [{ host, cookie }], added_at }` の JSON 配列) を `enc:v1:<nonce>:<payload>` として暗号化保存。並び順がそのまま試行順になる。鍵は `.narou/login.key` (初回作成、Unix では 0600) または `NAROU_RS_LOGIN_KEY` (base64)。在庫のキー (サイト名) を AEAD の associated data に束ねるため別サイトへの流用は不可。旧形式の平文値はそのまま読め (ホスト名で束ねた旧暗号文も可)、次回保存時にサイト単位の新形式へ移行する。
-
-**1 ログイン = 複数ホスト (取り込んだ 1 ファイル = 1 ログイン)**: ブラウザのセッションは `pixiv.net` と `www.pixiv.net` のように複数ホストにまたがるため、取得側はサイトのドメインファミリーを 1 つのログインにまとめて保存する。送信時は `merged_cookie()` が各ホストの Cookie を 1 本の `Cookie:` ヘッダに畳み、名前が衝突したときは具体的なホストを優先する。まとめ先のサイト名はサイト定義 (`webnovel/*.yaml`) のドメインで決め、定義が無ければホストを使う (親ドメインのキーは配下の定義があればそこへ寄せる)。
-
-ドメインファミリーの収集・サイト名への畳み・親ホストの検索は Public Suffix List を使い、`co.jp` のような複数ラベルの suffix を別サイトの共有範囲と誤認しない。アルファポリスの `alphapolis.co.jp` / `www.alphapolis.co.jp` は 1 サイトへまとめ、無関係な `*.co.jp` や suffix 自体は同じログインへ入れない。
-
-旧形式 (版 1 の host→cookie、版 2 のホストごとの一覧) は読み取り時に**ホストごとに並べ直してから 1 ログインへ畳み直す**ので、1 ファイル = 1 セッションのまま入る (版 2 の同じ位置は同じアカウント)。過去にホストごとに分解されたまま保存されたデータも、読み込み時に「ホストが重ならず Cookie 名も衝突しない」ログイン同士を 1 つに畳んで書き戻す。
-
-**セッション ID**: 各ログインに UUID を振り（保存値に含める）、小説レコードは `requires_login` に加えて `login_session`（成功したログインの ID）を持つ。フラグ付きの小説は次回以降その ID のログインを最初のリクエストから送るため、一覧の総当たりをしない。ID の無い旧データはストア読み込み時に採番・保存される。
-
-**試行順の使われ方**: ダウンロード時、ログイン壁 (404 / `login_pattern`) か部分一覧 (`login_partial_pattern`) のときに保存済みを**順に試す**。ログイン壁は成功した時点で、部分一覧は「欠けが消えた／取得話数が増えた」時点で打ち切る。採用したログインはその後の本文取得にも使う。`Set-Cookie` の書き戻しは、その応答で実際に送ったログインだけを更新する (別アカウントのセッションを壊さない)。
-
-ログイン画面を返す初回 GET の再利用も同じ再試行処理へ渡す。HTTP 200 のままログイン壁が残る資格情報は採用せず、資格情報が無い／全件失敗なら題名なし・0 話の小説を作らない。アルファポリスの未レンタル話は YAML が `login_partial_pattern` で示し、保存 Cookie を試した後も制限が残れば無料公開・レンタル済みの話だけを取得する。後からのレンタルは通常の更新で追加でき、保存済みの話が欠ける部分一覧では既存データを保持する。
-
-**データ管理方式 (YAML / SQLite)**: 設定ページの WEB UI タブに「データ管理方式」があり、現在のモード表示・SQLite 管理への移行・YAML 管理への復帰ができる。API は `GET/POST /api/storage/mode` (実装 `src/web/storage.rs`、`narou db export-yaml --in-place` と同じ書き出しを先に行う)。`NAROU_RS_LEGACY_YAML=1` のときは固定され、API は `locked_by_env: true` を返す。
-
-**書き出し形式**: `version`/`exported_at`/`library`/`encrypted`/`kdf`/`salt`/`payload`/`sites` を持つ YAML エンベロープ (version 3)。`narou_rs_login --export <file>` が生成し、ライブラリ外ではそれが既定の出力になる。version 2 (`credentials:` にホストごとの 1 本) と version 1 (`cookies:` のホスト→Cookie マップ) も読み取り可能。
-
-**書き出しの保護**: `--passphrase` は 8 文字以上を要求し、空文字・短すぎる値では書き出さない (取り込みは旧ファイル互換のため任意長のパスフレーズを受け付ける)。書き出しファイルは Unix では 0600 で作成し、既存のシンボリックリンクは追従しない。
-
-**ブラウザ取得**: 既定は `--remote-debugging-port=0` で起動し、`<profile>/DevToolsActivePort` と `/json/version` の WebSocket URL が起動したブラウザの port/host/path と一致することを確認してから Cookie を取得する。`--port` の明示指定や `--browser-token` の非 0 ポートでも、起動した子プロセス自身の stderr に通知された Browser エンドポイントの port/host/path と照合し、同じポートの別プロセスへ接続しない。起動通知の読み取り・接続・ハンドシェイク・送受信にはサイズと待機上限を置く。取得後は Cookie 配列を複製せずに処理し、ブラウザの終了を待ってからプロファイルを片付ける。
-
-**ヘルプ**: トップレベル一覧と `narou login -h` は実装と同期している。`-h` の `<sub>` 一覧は `list`/`import`/`export`/`rename`/`order`/`clear` を、Examples は `rename`・`order`・`clear --index` を含む主要形を、オプション一覧は `--passphrase`/`--replace`/`--clear-text`/`--name`/`--index` を表示する。
-**Web UI**: 設定ページ「ログイン」タブで一覧 (サイト → 名前つきログイン)・取り込み (名前欄つき。空欄ならファイル名を使用)・名前変更・並べ替え (上下ボタン)・1 件削除・サイト削除・全削除。取り込みはファイル選択 (FileReader) と貼り付けの両方に対応。API: `GET /api/login`、`POST /api/login/import`、`POST /api/login/rename`、`POST /api/login/order`、`DELETE /api/login`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}`。
-
----
-
-### 3.z `api` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
-外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークンを管理する。v1 の一覧・目次・本文・EPUB・MCP は v2 でも同じパス末尾・引数・出力形式で利用でき、v2 は `POST /api/v2/jobs`（取得・更新の投入）と `GET /api/v2/jobs/{id}`（状態・話数進捗・失敗理由・管理 ID と新着話の結果）を追加する。MCP は v2 と同じ面をツールとして公開し、読み取り系のツールに加えて `create_job`（投入）と `get_job_status`（状態・結果）を備える。HTTP の `/api/v2/jobs` と MCP のツールは同じアダプタを通るため、同じ要求には同じ結果が返る。stdIO 版 (`narou_rs_mcp`) でも投入でき、実行は `narou web` のキューワーカーが行う（未起動なら待機のまま残る）。同じトークンで利用し、取得結果は再試行後も保持する。仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
-
-| サブコマンド | 内容 |
-|---|---|
-| `create [名前]` | 新しいトークンを作る。作成したトークンを表示する (値はこの時だけ平文で出る) |
-| `list` | 保存済みトークンを名前・ID・指紋・作成日時つきで表示する |
-| `delete <ID>` | トークンを削除する。`-` や `--` から始まる ID も、そのまま指定できる |
-| `info` | 外部 API の URL・認証モード・エンドポイント一覧を表示する |
-
-保存先は在庫 `api_tokens` (Native は `.narou/api_tokens.yaml` / SQLite `app_state`、Worker は D1 `app_state`)。値は平文 (設定の `server-basic-auth.password` と同じ扱い) で、`external-api.require-token` (既定 true) が有効なあいだ Bearer トークンとして照合される。
-
-一覧のページ処理と目次・本文の識別子は HTTP / stdIO MCP の共通サービスで解釈する。通常作品の本文キーは話番号、仮想作品は `メンバーID:話番号`。HTTP の `limit=all&offset=N` は N 件目以降を返し、全話取得は本文を欠落・破損のまま成功させない。入力・欠落・競合・内部障害の応答は Native／Workers で共通化している。
-
-Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) を優先し、その資格情報が secret に入っていれば narou の Bearer トークンは求めない。Access を設定していない Worker では Bearer トークンを要求する。
-
----
-
-### `epub-order` — EPUB の話順（Rust 拡張）
-
-話順が実際に変わると、掲載順に戻した場合も含め、対象作品の更新日 (`last_update`) だけを保存日時に更新する。最新話掲載日 (`general_lastup`) は変更しない。バーチャル小説は親作品だけを更新する。同じ並びの再保存では日時を変更しない。
-
-`narou epub-order 12` で現在の並びと元の目次番号を確認し、`narou epub-order 12 3,1,2` のように元の番号を全話分、重複なく指定する。バーチャル小説も `narou epub-order vs_7 1,3,2,4` のようにメンバーをまたいで指定できる。
-
-変更は次回の EPUB 生成から反映する。既存のファイルは `narou convert 12` などで再生成する。元の目次や更新順は変更しない。新着は末尾に加わる。`narou epub-order 12 --reset` で現在の目次順（バーチャル小説は現在のメンバー順）に戻す。
-
 ### 4. `convert` — 🟡 部分
 
 > 小説を変換します。管理小説以外にテキストファイルも変換可能
@@ -559,11 +373,11 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - HTML の `&nbsp;` は narou.rb と同じ通常スペースへ復元する（本文・前書き・後書き・あらすじの合成入力で回帰確認）。
 - 作品レコードを Native／Worker 共通の変換入口へ渡し、完結タグ・掲載日・サイト名を使う題名展開をオンデマンド変換でも反映する。
 - `sqlite.mirror-files=false` の変換用取り出しは全ページを走査するが、目次・本文・設定・挿絵索引・表紙だけを対象にする。4,096 件を超えても取りこぼさず、生成物・履歴を一時ファイルとして所有しない。既存の実ファイルは変更しない。
-- Native CLI は、元の操作の読み書きガードを保持した専用 private snapshot で `setting.ini` / `replace.txt`・本文・挿絵を読み、生成物の公開だけを元のガードへ戻す。読み出しのために canonical のミラーを復元・削除せず、実効 ObjectStore の保存値を使う。同期 I/O は既存 Tokio 文脈でも二重 runtime にしない（別ブランチで統合検証中）。
+- Native CLI は、元の操作の読み書きガードを保持した専用 private snapshot で `setting.ini` / `replace.txt`・本文・挿絵を読み、生成物の公開だけを元のガードへ戻す。読み出しのために canonical のミラーを復元・削除せず、実効 ObjectStore の保存値を使う。同期 I/O は既存 Tokio 文脈でも二重 runtime にしない。
 - Native の変換入力は、ローカル保存先の一覧を1回の走査で取得する。リースと内容世代の照合は残し、リモート挿絵は従来どおりページ単位で取得する (issue #58)。
 - SQLite 変換履歴は、話番号・見出し・本文のハッシュが一致すれば、本文の整合性を照合して空の差分を保存する。変換ごとの履歴行と既存の復元機能は維持する。
 - 変換の private snapshot（`.narou-snapshot-*`）と private capability store は、ライブラリ本体の `.narou/db.sqlite` を gate authority として参照しない。共有 SQLite 接続が他スレッドでロック中でも変換は `conflicting live SQL authority` で失敗しない（issue #50）。
-- Native のファイル変換は、個別 INI・ローカル設定・ライブラリ探索の I/O エラーを既定値として握り潰さず、呼び出し元へ返す。純粋なテキスト描画と Native I/O の構築を分離する（別ブランチで統合検証中）。
+- Native のファイル変換は、個別 INI・ローカル設定・ライブラリ探索の I/O エラーを既定値として握り潰さず、呼び出し元へ返す。純粋なテキスト描画と Native I/O の構築を分離している。
 - 個別 `setting.ini` は Native CLI / Web の変換子プロセスでも実効 ObjectStore から読み、SQLite 移行前の実ファイルが残っていても正準保存値を優先する。`novel_title` / `novel_author` を含む再編集・設定解除を反映し、読み出しのために既存ファイルを上書き・削除しない。YAML 管理とライブラリ外の読み出しは従来どおり（issue #37）。
 - 挿絵の一時取り出しが途中で失敗した場合も、新規作成した完全／不完全ファイルを片付け、再試行時に不完全な画像を再利用しない。
 - 挿絵の公開は既存ファイルを上書きしない方法で行い、取得中に別処理が作った画像は削除対象にしない。Native Web の保存済みテキストも要求専用の一時ファイルへ読み、名前付きテキストの SQLite オブジェクトだけが残る構成に対応する。
@@ -572,17 +386,17 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - `-i/--inspect` を clap / `main.rs` / `commands::convert` に接続し、`local_setting.yaml` の `convert.inspect=true` も Ruby版同様に direct convert の既定値として注入する
 - `--no-open` と `convert.no-open=true` を direct convert に反映し、既定では最初に生成した出力ファイルの保存フォルダを開く
 - `device` 設定が `text` 以外なら direct convert でも `OutputManager` 経由で ebook を生成し、`--no-epub` と `convert.no-epub=true` があれば Ruby版同様 txt のみに戻す
-- `device=kindle` かつ `--no-mobi` / `convert.no-mobi=true` の場合は kindlegen を呼ばず EPUB 出力へ切り替える。`sample\\novel` で `device: kindle` を一時設定して `convert --no-mobi 3` の `.epub` 出力を確認済み
-- kindlegen の探索は AozoraEpub3 同梱 / PATH / Windows の Kindle Previewer 3 同梱版を順に見るようにし、Ruby版同様 exit code 2 のみをエラー扱いに寄せた。`sample\\novel` で `device: kindle` の通常変換から `.mobi` 出力まで確認済み
-- `--no-strip` を `OutputManager` まで通し、通常の Kindle 変換では kindlegen 後に SRCS セクションを除去するようにした。`sample\\novel` で stripped `.mobi` が 1,676,009 bytes、`--no-strip` 時は 4,176,001 bytes となりサイズ差を確認済み
-- `--make-zip` / `convert.make-zip=true` と `device=ibunko` を direct convert に接続し、i文庫 ZIP を生成できるようにした。ZIP には本文 `.txt`・`挿絵/*`・`cover.*` を同梱し、`sample\\novel` で ZIP/EPUB 併産を確認済み
-- `--no-zip` / `convert.no-zip=true` も direct convert に反映し、`sample\\novel` で `--make-zip --no-zip 3` 実行時は EPUB のみ残ることを確認済み
-- `--verbose` 未指定時は AozoraEpub3 / kindlegen の標準出力を抑止し、指定時のみ透過表示する。`sample\\novel` で `device: epub` の通常変換では AozoraEpub3 行が出ず、`--verbose` 付きでは `Detected encoding = UTF-8` / `変換開始` が表示されることを確認済み
-- `convert.add-dc-subject-to-epub=true` 時は DB タグから `convert.dc-subject-exclude-tags` を除いた値を EPUB 内 `standard.opf` の `<dc:subject>` へ埋め込む。DB lookup のみで判定するため小説 ID `0` でも Ruby版同様に tags を拾える。除外設定未作成時は Ruby版同様 `404,end` を自動保存し、`sample\\novel` で `alpha` タグだけが埋め込まれ `end` は除外されることを確認済み
-- direct `convert` 後の端末送信は従来の compat 経路と同じ `send_file_to_device` helper へ揃えた。`sample\\novel` の `device: epub` 経路では副作用なく通ることを確認したが、Kindle/Kobo/Reader 実機での最終検証までは未了
-- `convert.copy-to` / `convert.copy_to` と `convert.copy-to-grouping` の device/site グルーピングも direct convert へ接続し、`sample\\novel` で `device=epub` + `copy-to-grouping=device,site` のコピー先生成を確認済み
-- `convert.copy-zip-to` も direct convert へ接続し、`sample\\novel` で `--make-zip 3` 実行時に ZIP のコピー出力を確認済み
-- `convert.multi-device` があれば `device` より優先して複数端末へ順に変換する。Ruby版同様 `kindle` を先頭へ寄せ、無効な端末名は警告し、`sample\\novel` で `convert.multi-device: epub,ibunko` により EPUB + ZIP 出力を確認済み
+- `device=kindle` かつ `--no-mobi` / `convert.no-mobi=true` の場合は kindlegen を呼ばず EPUB 出力へ切り替える。`sample/novel` で `device: kindle` を一時設定して `convert --no-mobi 3` の `.epub` 出力を確認済み
+- kindlegen の探索は AozoraEpub3 同梱 / PATH / Windows の Kindle Previewer 3 同梱版を順に見るようにし、Ruby版同様 exit code 2 のみをエラー扱いに寄せた。`sample/novel` で `device: kindle` の通常変換から `.mobi` 出力まで確認済み
+- `--no-strip` を `OutputManager` まで通し、通常の Kindle 変換では kindlegen 後に SRCS セクションを除去するようにした。`sample/novel` で stripped `.mobi` が 1,676,009 bytes、`--no-strip` 時は 4,176,001 bytes となりサイズ差を確認済み
+- `--make-zip` / `convert.make-zip=true` と `device=ibunko` を direct convert に接続し、i文庫 ZIP を生成できるようにした。ZIP には本文 `.txt`・`挿絵/*`・`cover.*` を同梱し、`sample/novel` で ZIP/EPUB 併産を確認済み
+- `--no-zip` / `convert.no-zip=true` も direct convert に反映し、`sample/novel` で `--make-zip --no-zip 3` 実行時は EPUB のみ残ることを確認済み
+- `--verbose` 未指定時は AozoraEpub3 / kindlegen の標準出力を抑止し、指定時のみ透過表示する。`sample/novel` で `device: epub` の通常変換では AozoraEpub3 行が出ず、`--verbose` 付きでは `Detected encoding = UTF-8` / `変換開始` が表示されることを確認済み
+- `convert.add-dc-subject-to-epub=true` 時は DB タグから `convert.dc-subject-exclude-tags` を除いた値を EPUB 内 `standard.opf` の `<dc:subject>` へ埋め込む。DB lookup のみで判定するため小説 ID `0` でも Ruby版同様に tags を拾える。除外設定未作成時は Ruby版同様 `404,end` を自動保存し、`sample/novel` で `alpha` タグだけが埋め込まれ `end` は除外されることを確認済み
+- direct `convert` 後の端末送信は従来の compat 経路と同じ `send_file_to_device` helper へ揃えた。`sample/novel` の `device: epub` 経路では副作用なく通ることを確認したが、Kindle/Kobo/Reader 実機での最終検証までは未了
+- `convert.copy-to` / `convert.copy_to` と `convert.copy-to-grouping` の device/site グルーピングも direct convert へ接続し、`sample/novel` で `device=epub` + `copy-to-grouping=device,site` のコピー先生成を確認済み
+- `convert.copy-zip-to` も direct convert へ接続し、`sample/novel` で `--make-zip 3` 実行時に ZIP のコピー出力を確認済み
+- `convert.multi-device` があれば `device` より優先して複数端末へ順に変換する。Ruby版同様 `kindle` を先頭へ寄せ、無効な端末名は警告し、`sample/novel` で `convert.multi-device: epub,ibunko` により EPUB + ZIP 出力を確認済み
 - 端末由来の設定 (`default.enable_half_indent_bracket`) は `narou setting device=` の変更時に保存し、変換時は Ruby版同様 `force.*` > `setting.ini` > `default.*` > オリジナル設定の順で解決する。変換時に端末関連設定を強制するのは `convert.multi-device` / Web UI の端末指定 / `--make-zip` のように端末を明示した変換だけで、`device` 設定から読んだ通常の変換では利用者の設定を上書きしない (2026-10 修正、issue #42)
 - カスタム CSS (行高・二分アキ `.half_em_space`・前書き/後書きの装飾) は AozoraEpub3 のテンプレート配置に合わせて配置する。1.1.1 以降の改造版 (電書協レイアウト、`template/item/style/` がある) は `template/item/style_custom/font.css`、元祖レイアウト (`template/OPS/css/` がある) は `template/OPS/css_custom/vertical_font.css` に書く。古いバージョンで初期化済みのライブラリでも、カスタム CSS が無ければ初回変換時に補完する。`lite` feature の組み込みエンジンは同じ CSS を常に EPUB に同梱するため、`enable_half_indent_bracket` が実際に描画される (2026-10 修正、issue #42)
 - `--ignore-default` / `--ignore-force` を `NovelSettings::load_for_novel_with_options` に渡し、`default.*` / `force.*` の適用を個別に無効化できるようにした
@@ -597,7 +411,7 @@ Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Cl
 - HTML `<img>` の挿絵は `.illustration_cache.yaml` に `source URL` / `mitemin ID` / `SHA-256 hash` の対応表を保存して再利用する。mitemin は Ruby版互換のため `挿絵/i618380.<ext>` のような ID 名を本文に出し、ID と hash の対応を保持する。mitemin 以外は同一バイト列なら `挿絵/<sha256>.<ext>` の hash 名で重複排除する。作品の挿絵 store 起動時は cache と `raw/*.html` の `<img src>` を使い、既存の hash 名や `section-index-count` 名の mitemin 画像を `iNNNN.<ext>` へ移行する。`n3352gq` で発生した `section-index-count` 名による重複保存・EPUB肥大化を修正し、古い section 変換 cache は `illustration-localization:v4` で無効化する。downloader の `illust_grep_pattern` 先取り保存も同じ store を使う。挿絵の実体はダウンロード時に取得するため、サイト定義に `illust_grep_pattern` が無いサイトは既定の `<img>` パターンで取得する (2026-10-08 修正)
 - 前書き・後書き中の挿絵注記は Ruby版 `Helper.extract_illust_chuki` / `novel.txt.erb` と同様に作者コメント装飾の外へ分離する。AozoraEpub3 が単ページ画像として回転・再圧縮できるようになり、`n1980en`（592話・挿絵注記115件）の同一画像入力では Rust 版 EPUB 55,656,277 bytes、Ruby版 55,655,378 bytes までサイズ差が縮小した
 - HTML 由来の story / section では Ruby版同様に `()` の暗黙ルビ推測を行わず、HTML `<ruby>` は `to_aozora` 経由の明示ルビとして保持する。`text` / `text/plain` / textfile では従来どおり `()` 暗黙ルビを処理する
-- Windows の `\\?\\C:\\...\\AozoraEpub3.jar` 形式パスは Java classpath にそのまま渡すと失敗するため、Ruby版同様に jar の basename を current_dir 基準で渡すよう修正した。`sample\\novel` で `device=epub` 実変換と `--no-epub` 抑止を確認済み
+- Windows の `\\?\\C:\\...\\AozoraEpub3.jar` 形式パスは Java classpath にそのまま渡すと失敗するため、Ruby版同様に jar の basename を current_dir 基準で渡すよう修正した。`sample/novel` で `device=epub` 実変換と `--no-epub` 抑止を確認済み
 - Windows で `〜` / `～` / `−` / `‼` / `⁇` / `⁈` / `⁉` / variation selector や CP932/Windows-31J 未定義文字 (`♠` / `♡` / `♢` / `♣` / `𠮷` など) を含み、Java/AozoraEpub3 側で出力名がずれやすい小説パスは、AozoraEpub3 に本文・表紙・`挿絵/` を安全な一時ファイル名で渡し、生成後に本来の Unicode ファイル名へ戻す。検証用ライブラリの n5853lh で EPUB 生成を確認済み
 - AozoraEpub3-JDK21 (1.6.x) は出力ファイルが `-dst` の **実パス** 配下かを検査するため、`-dst` が junction / シンボリックリンク / 8.3 短縮名 を含む形だと、実際には同じ場所でも `java.io.IOException: 出力パスが許可されたディレクトリ外です` で失敗する (検査は出力ファイルが未生成の時点で字句的に正規化したパスと比較されるため)。narou は `-dst` と入力パスを実パスへ解決してから渡す (一時ワークスペース使用時・通常出力時とも)。一時ワークスペースが `%TEMP%` 配下にある場合も同じ理由で失敗していた
 - `lite` feature 有効時は、外部 AozoraEpub3 が見つからない場合に組み込み `epub_lite` エンジンへフォールバックする (設定 `convert.epub-engine` = `auto`/`lite`/`external` で選ぶ。設定ページの「一般」タブからも切替可。1 回だけなら環境変数 `NAROU_RS_EPUB_ENGINE=lite`/`=external` で上書き)（外部ツール (jar / `AozoraEpub3_Lite.exe`) が見つかればそちらを優先する。narou.rb と同じ挙動）。`device=epub` / `kobo` / `reader` / `ibooks` / `mobi` の中間 EPUB 生成を外部ツールなしで行える。**Java 版と同じ資産と組み立て**: `aozoraepub3dir` があれば `chuki_*.txt` (narou カスタム注記込み)・`gaiji/*.ttf`・`AozoraEpub3.ini` を読み、無ければ同梱の `preset/AozoraEpub3.ini.default` と `preset/custom_chuki_tag.txt.default` で同じフラグを再現する（利用者が `preset/AozoraEpub3.ini` / `preset/custom_chuki_tag.txt` を作っている場合はそちらが優先される。利用者設定は配布物に含まれないためセルフアップデートで消えない）（外字フォントだけは同梱できないので入らない）。Lite の公開パイプライン (`collect_assets` / `decorate_image_tags` / `reflow_image_sections` / `build_title_page_markup` / `append_gaiji_assets` / `build_metadata`) を CLI と同じ順で使う。挿絵は書き出し時に 1 枚ずつ読み、Java と同じ前処理 (余白除去・リサイズ・回転) をかける。実データ検証: 検証用ライブラリの n0421du (401セクション) で Java 版 `AozoraEpub3.jar` の出力と **422/423 ファイルがバイト完全一致**（`aozoraepub3dir` 未設定でも **419/423**）、挿絵入りでも **425/426 がバイト完全一致**。残差は `dcterms:modified` のみ (Java はローカル時刻に `Z`、Lite は UTC) 濁点フォント (`vertical_font_with_dakuten.css` + `DMincho.ttf`) は外部ツールと同じ内容を組み込みエンジンにも渡す。設定 `convert.epub-font` = `auto`(濁点注記のある小説だけ)/`always`(本文全体を DMincho、`U+3000` を描けない Reader 向け) で選ぶ。組み込みエンジンは narou カスタム CSS (`denshokyo_font.css` = 電書協レイアウトの `font.css` 相当) を **常に** EPUB へ同梱する。これが無いと `.half_em_space` (二分アキ)・行高・前書き/後書きの装飾が効かず、`enable_half_indent_bracket` を有効にしても見た目が変わらない (2026-10 修正、issue #42)。
@@ -679,7 +493,7 @@ narou setting name         # 読み取り
 | `logging` | boolean | ログ保存 (コンソール出力を `log/` にも追記) |
 | `update.interval` | float | 同一サイトドメインの小説間ウェイト (秒、最小2.5) |
 | `update.strong` | boolean | 同日更新時の内容チェック |
-| `update.disabled-author-tracking` | boolean | native の更新後の作者追跡を停止 (Worker では無効) |
+| `update.disabled-author-tracking` | boolean | 一括更新・定期更新後の追跡作者からの新作品追加を停止（Native / Worker 共通） |
 | `update.convert-only-new-arrival` | boolean | 新着時のみ変換 |
 | `update.sort-by` | select | 更新順ソートキー |
 | `update.max-parallel-domains` | integer | ドメイン別並列DLのワーカー数 (既定4、1で逐次) |
@@ -721,11 +535,11 @@ narou setting name         # 読み取り
 | `difftool` | string | 外部 diff ツールパス |
 | `difftool.arg` | string | diff ツール引数 (%OLD, %NEW) |
 | `no-color` | boolean | カラー表示無効 |
-| `server-port` | integer | Web サーバポート (+1 は WebSocket) |
-| `server-bind` | string | Web サーババインドアドレス |
+| `server-port` | integer | Web サーバーポート (+1 は WebSocket) |
+| `server-bind` | string | Web サーバーバインドアドレス |
 | `server-basic-auth.*` | bool/str | Basic 認証設定 |
 | `over18` | boolean | 18+ フラグ（未設定時は初回のみ確認、`false` 明示時はR18取得を中止） |
-| `self-update.variant` | select | セルフアップデートで取得するリリース variant（`gpl` = GPL版（AozoraEpub3_Lite 組込み・GPL-3.0） / `standard` = 通常版（外部 AozoraEpub3・BSD））。未設定なら実行中のビルドと同じ variant |
+| `self-update.variant` | select | セルフアップデートで取得するリリース variant（`gpl` = GPL版（AozoraEpub3_Lite 組み込み・GPL-3.0） / `standard` = 通常版（外部 AozoraEpub3・BSD））。未設定なら実行中のビルドと同じ variant |
 
 **実装済み (Rust)**:
 - `local_setting.yaml` / `global_setting.yaml` の読み書き (`Inventory`)
@@ -733,7 +547,7 @@ narou setting name         # 読み取り
 - `default.*` / `force.*` / `default_args.*` は既知の original setting / command 名だけ受理し、未知名を拒否
 - `default_args.trace` / `default_args.console` を含む Ruby 由来の command 名を受理
 - `webui.table.reload-timing` / `webui.theme` / `webui.new-tag-color` など hidden select 項目でも選択肢チェックを実施
-- Windows の WEB UI で directory 設定を保存する際、`fs::canonicalize` が返す `\\?\UNC\` を通常の `\\server\share` 形式へ戻し、`convert.copy-to` などの UNC パスを保持
+- Windows の Web UI で directory 設定を保存する際、`fs::canonicalize` が返す `\\?\UNC\` を通常の `\\server\share` 形式へ戻し、`convert.copy-to` などの UNC パスを保持
 - `--list` 現在値一覧表示
 - `--all` 全変数表示
 - `setting -a` では hidden 項目に加え、`default.*` / `force.*` / `default_args.*` を型・説明付きで Local Variable List に列挙
@@ -926,7 +740,7 @@ narou setting name         # 読み取り
 
 | オプション | 短縮 | 型 | デフォルト | 説明 | Rust |
 |-----------|------|-----|-----------|------|:----:|
-| `--port PORT` | `-p` | int | 未指定時は global `server-port` / 初回はランダム保存 | サーバポート | ✅ |
+| `--port PORT` | `-p` | int | 未指定時は global `server-port` / 初回はランダム保存 | サーバーポート | ✅ |
 | `--no-browser` | `-n` | flag | false | ブラウザ自動起動抑制 | ✅ |
 | `--hide-console` |  | flag | false | Windows でコンソールを出さずタスクトレイ常駐 | ✅ |
 
@@ -938,13 +752,13 @@ narou setting name         # 読み取り
 - Workers の EPUB 配信は元の要求の切断通知を準備処理・上流ヘッダ待ち・本文ストリームへ伝え、上流 fetch の中止後にメモリ枠を解放する。reader は通常終了時に解放し、中断で後片付けできない場合は元の30秒リースで自然失効する。ローカル契約は実service bindingの取消で検証し、dev TCP bridgeの切断を通知受信の証拠としない。
 - Workers の小説一覧・作品情報・タグ件数は D1 の読み取りだけで応答し、作品ごとにリースを作らない。転送・削除で閉鎖された対象は D1 の同じ読み取り単位で拒否する。本文と EPUB のリースは維持する。
 - global `server-bind` を読み、未設定時は `127.0.0.1` に bind する（`localhost` は `127.0.0.1` 扱い）
-- WebSocket サーバは HTTP と別に `server-port + 1` で起動する
+- WebSocket サーバーは HTTP と別に `server-port + 1` で起動する
 - 初回起動時は Ruby版同様にファイアウォール許可と停止方法の案内を表示し、`server_setting.yaml` に起動済みフラグを保存する
 - global `server-basic-auth.*` が有効な場合は HTTP/WS の両ルータで Basic 認証を要求する
 - hidden global `server-basic-auth.require-for-external-bind` は narou.rs 独自の外部公開ガード。既定値 `true` の間は `0.0.0.0` / 公開bindで Basic 認証未設定の起動を拒否し、`false` にするとこのガードだけ解除する（Web UI には表示しない）
 - hidden global `server-reverse-proxy.enable` は narou.rs 独自の reverse proxy モード。既定値 `false` で、`true` にすると nginx 等の前段 proxy が付ける外側の Host / Origin を受け入れ、same-origin の `/ws` 接続を使う（Web UI には表示しない）
 - global `server-add-accepted-hosts` は HTTP の `Host` ヘッダに追加で許可するホストのリスト（カンマ区切り）。`*.example.com` 形式の安全なワイルドカードに対応し、unsafe なパターン（`*` 単独、`*.com`、末尾ワイルドなど）は警告ログを出して無視。既定の許可集合（bind host + loopback + 自ホスト名）はそのまま残り、追加ホストだけを opt-in で広げる
-- hidden global `server-max-targets-per-request` は WEB UI が 1 リクエストで送れる小説 ID の最大数。既定値 `100000`、未設定または 0 以下は既定にフォールバック（Web UI には表示しない）。蔵書数が極端に多い環境で `narou setting server-max-targets-per-request=200000` のように上書きできる（`server-*` は変数名から自動で global スコープに振り分けられる）
+- hidden global `server-max-targets-per-request` は Web UI が 1 リクエストで送れる小説 ID の最大数。既定値 `100000`、未設定または 0 以下は既定にフォールバック（Web UI には表示しない）。蔵書数が極端に多い環境で `narou setting server-max-targets-per-request=200000` のように上書きできる（`server-*` は変数名から自動で global スコープに振り分けられる）
 - API の単体・一括凍結/解除は凍結集合と `frozen` タグを同期し、一覧とタグメニューを再読込する。選択中の行を右クリックした「凍結 or 解凍」は選択全件を個別にトグルし、選択外の行ではその1件だけを対象にする。上部メニューの「凍結」「凍結を解除」は選択全件を指定状態へ揃える。選択外の凍結や `404`・利用者タグは保持する
 - queue worker が `.narou/queue.yaml` 永続キューを読み書きし、download / update / auto_update / convert / send / backup / mail の queued job を別プロセスまたは worker 内処理で実行する。Ruby版同様 `pending` / `running` を分けて保持し、legacy `cmd` / `args` / `meta` / `status` / `created_at` / `started_at` を維持したまま復元できる。`concurrency` 有効時は外部通信あり(download/update/auto_update)とその他(convert/send/backup/mail)を別 lane で並列実行し、無効時は全 job を投入順に逐次実行する
 - 外部 API v2 は通常の取得・更新キューを利用する。`POST /api/v2/jobs` は `kind: download|update`・対象の配列（1〜100 件）・任意の `force` を受け付け、対象ごとの投入結果とジョブ ID を返す。`GET /api/v2/jobs/{id}` は共通状態・進捗・失敗理由・作品 ID と新着話を返す。v1 の読み取りと `/api/read/v1` は変更しない。
@@ -982,18 +796,18 @@ narou setting name         # 読み取り
 - 非対応操作は共通 capability で制限し、Worker の一覧内「保存先を開く」ボタンも無効にする。SQLite のオンデマンド EPUB は変換済みテキストの保存 codec を復号して読み、保存異常をキャッシュ欠落として隠さない。
 - Worker の EPUB 挿絵欠落警告は、挿絵が有効で本文に参照があり、実体を 1 枚も解決できない場合だけ表示する。参照のない作品や挿絵無効時には警告しない。
 - `queue_clear` は deadlock しないように永続キュー保存順を修正済み
-- local `update.auto-schedule.enable` / `update.auto-schedule` が有効なら、Ruby版同様に時刻指定で自動アップデートを Web queue に投入する。設定保存時は Ruby版同様に scheduler を stop/start し、サーバ再起動なしで変更を反映する
-- 自動アップデートは `--gl narou` → `modified` タグ対象 → その他小説の順に child `update` を実行し、child stdout/stderr と Web 用構造化進捗を Web UI コンソールへ中継する。実行中 phase の child PID は通常 job と同じ中止処理へ登録する。各 phase 後に Web サーバ側 DB を再読み込みして `modified` タグ検出漏れを防ぐ。`server_setting.current_sort` は Ruby互換に `column` 数値/数値文字列の両方を受理し、対応する `--sort-by` へ引き継ぐ。`last_check_date` も Ruby版同様に自動アップデート/modified 更新の sort key として使える。Web UI からの「全更新」も Ruby版同様に明示的な update-all 扱いとなり、開始メッセージと実際の update 対象順の両方で現在の一覧ソート順を使う。手動の `最新話掲載日確認 + modified 更新` も Ruby版同様に 1 つの `update_general_lastup` job 内で `--gl` と `tag:modified` を直列実行し、queue 詳細ラベルは `update_general_lastup` / `update_by_tag` の legacy cmd をそのまま表示する。Web UI の選択更新/convert/削除は current sort の snapshot を request に添えて server 側でも並べ直し、選択順ではなく現在の一覧ソート順で処理する。Web UI の modified / update_by_tag 系更新は、CLI `update --sort-by` が対応している列 (`id` / `last_update` / `title` / `author` / `general_lastup` / `last_check_date`) では現在の一覧ソート順を引き継ぐ
+- local `update.auto-schedule.enable` / `update.auto-schedule` が有効なら、Ruby版同様に時刻指定で自動アップデートを Web queue に投入する。設定保存時は Ruby版同様に scheduler を stop/start し、サーバー再起動なしで変更を反映する
+- 自動アップデートは `--gl narou` → `modified` タグ対象 → その他小説の順に child `update` を実行し、child stdout/stderr と Web 用構造化進捗を Web UI コンソールへ中継する。実行中 phase の child PID は通常 job と同じ中止処理へ登録する。各 phase 後に Web サーバー側 DB を再読み込みして `modified` タグ検出漏れを防ぐ。`server_setting.current_sort` は Ruby互換に `column` 数値/数値文字列の両方を受理し、対応する `--sort-by` へ引き継ぐ。`last_check_date` も Ruby版同様に自動アップデート/modified 更新の sort key として使える。Web UI からの「全更新」も Ruby版同様に明示的な update-all 扱いとなり、開始メッセージと実際の update 対象順の両方で現在の一覧ソート順を使う。手動の `最新話掲載日確認 + modified 更新` も Ruby版同様に 1 つの `update_general_lastup` job 内で `--gl` と `tag:modified` を直列実行し、queue 詳細ラベルは `update_general_lastup` / `update_by_tag` の legacy cmd をそのまま表示する。Web UI の選択更新/convert/削除は current sort の snapshot を request に添えて server 側でも並べ直し、選択順ではなく現在の一覧ソート順で処理する。Web UI の modified / update_by_tag 系更新は、CLI `update --sort-by` が対応している列 (`id` / `last_update` / `title` / `author` / `general_lastup` / `last_check_date`) では現在の一覧ソート順を引き継ぐ
 - Web queue の restore/clear API は Ruby互換に、running 中の仕事を消さずに pending/復元待ちだけを消去し、復元フラグは restore 成功後にだけ下ろす。`reorder_pending_tasks` は失敗時に success=false を返し、`taginfo.json` は選択 ID ごとのタグ出現数 (`count`) と全体件数 (`total_count`) を返す selection-aware backend になっている
-- Web UI の一覧検索は既存のタイトル・作者・サイト・タグ・状態に加え、URL、N コード、小説 ID（整数）にも対応する。貼り付けた `https://` / `http://` URL は `https:` のフィールド指定として誤認せず全文を検索する。一覧は `/api/list?all=true` を取得してクライアント側で絞り込むため、判定 (`src/web/assets/js/ui/render.js`) はサーバ側 `search[value]` と同一規則（`toc_url` の部分一致（末尾 `/` は無視）、`ncode` の部分一致または `toc_url` 最終セグメントとの一致、レコード ID の一致）を持たせ、`/api/list` は `ncode` を返す。バーチャル小説の行は自身の各列に加え、所属メンバーの `ncode` 部分一致でも一致する（`/api/list` は仮想行に `virtual_member_ncodes` を返し、Native / Workers のサーバ側検索も同じ規則で絞り込む）。コンソール拡大時は右側にまだ出力がなくても左右両ペインの高さを揃える。
+- Web UI の一覧検索は既存のタイトル・作者・サイト・タグ・状態に加え、URL、Nコード、小説 ID（整数）にも対応する。貼り付けた `https://` / `http://` URL は `https:` のフィールド指定として誤認せず全文を検索する。一覧は `/api/list?all=true` を取得してクライアント側で絞り込むため、判定 (`src/web/assets/js/ui/render.js`) はサーバー側 `search[value]` と同一規則（`toc_url` の部分一致（末尾 `/` は無視）、`ncode` の部分一致または `toc_url` 最終セグメントとの一致、レコード ID の一致）を持たせ、`/api/list` は `ncode` を返す。バーチャル小説の行は自身の各列に加え、所属メンバーの `ncode` 部分一致でも一致する（`/api/list` はバーチャル小説の行に `virtual_member_ncodes` を返し、Native / Workers のサーバー側検索も同じ規則で絞り込む）。コンソール拡大時は右側にまだ出力がなくても左右両ペインの高さを揃える。
 - 一覧の「リンク」は HTTP(S) の `original_url` だけを優先し、ID・Nコード・別名などが旧データに保存されていても `toc_url` へフォールバックする。ID 指定の更新では正しいページ URL を上書きしない（issue #33、再ダウンロード不要）。
-- Web UI からのサーバ再起動では replacement process に `--no-browser` を付与し、hidden 起動中は `--hide-console` も維持したまま再起動待機ページから同じタブで元ページへ戻る
+- Web UI からのサーバー再起動では replacement process に `--no-browser` を付与し、hidden 起動中は `--hide-console` も維持したまま再起動待機ページから同じタブで元ページへ戻る
 - systemd の `.service` 配下で Web UI から本体更新するときは、通常の `setsid` 子プロセスではなく `systemd-run` の別 transient service に既存 updater を起動させる。本体の終了後に旧 updater が zip を適用したら、元の systemd service を `systemctl restart`（user service は `--user`）で再起動する。`Restart=always` / `KillMode=control-group` による updater 強制終了を回避する。引き渡し失敗時は API も success=false とし、本体を終了しない。
 - ソース checkout の `target/<profile>/narou_rs` は local-build 版として識別し、自動更新を開始せず `git pull` + `cargo build --release` または別ディレクトリへの GitHub Release 版展開を案内する。Release 版 updater は適用失敗時もダウンロード済み `.tmp` と展開用 `update_extract.tmp` の削除を試み、失敗理由は `update.log` に残す
 - Windows の `narou web --hide-console` は GUI subsystem で起動し、通常 CLI 実行時は親コンソールへ再接続、hidden 実行時はタスクトレイの右クリックメニューから `終了` / `再起動` を呼べる。Web worker / auto-update / 即時 API 実行が起動する child process も hidden 状態を引き継ぎ、空のコンソールを開かない
 - 即時実行の `diff` / `folder` / `reboot` API は child command の失敗や replacement process 起動失敗を success=false として返し、false success を出さない
 - Web 設定画面は Ruby版同様、`tab` がある設定を `invisible` 指定でも表示する。`webui.theme` / `webui.table.reload-timing` / `webui.new-tag-color` / `webui.debug-mode` / `server-bind` / `server-basic-auth.*` / `server-ws-add-accepted-domains` / `server-add-accepted-hosts` / `self-update.variant` / `over18` も設定画面に出る
-- セルフアップデートで取得する variant（GPL版（AozoraEpub3_Lite 組込み） / 通常版（外部 AozoraEpub3））は Global タブの `self-update.variant` セレクト、または `narou setting self-update.variant=gpl|standard` で設定する。`narou setting` の一覧にも表示され、`narou setting self-update.variant=`（Web UI では「未設定」）で実行中のビルドと同じ variant に戻る。0.4.0 以下からの更新時に出る variant 選択モーダルは、この設定が既にあれば表示せず保存値で更新する
+- セルフアップデートで取得する variant（GPL 版（AozoraEpub3_Lite 組み込み） / 通常版（外部 AozoraEpub3））は Web UI の「環境設定」→「Global」タブの `self-update.variant` セレクト、または `narou setting self-update.variant=gpl|standard` で設定する。`narou setting` の一覧にも表示され、`narou setting self-update.variant=`（Web UI では「未設定」）で実行中のビルドと同じ variant に戻る。0.4.0 以下からの更新時に出る variant 選択モーダルは、この設定が既にあれば表示せず保存値で更新する
 - `webui.theme` / `webui.table.reload-timing` / `webui.performance-mode` / `webui.new-tag-color` / `webui.debug-mode` 保存時は、開いている Web UI に設定再読み込みイベントを送り、テーマメニューの変更も `webui.theme` へ保存する
 - `webui.debug-mode` が ON のときは、Web worker が失敗 child process の直近 stdout/stderr を要約して `queue_failed` イベントに載せ、Web UI 通知とコンソールに詳細エラーを出す。OFF のときは従来どおり簡潔な失敗通知だけにする
 - `/novels/{id}/download` は生成済み ebook を全量メモリへ読み込まず、`tokio::fs::File` から 64KiB チャンクでストリーミングする。大きい EPUB でも `Content-Length` / `Content-Disposition` を付けたまま返す
@@ -1004,7 +818,7 @@ narou setting name         # 読み取り
 - Web UI の `tag` / `freeze` / `remove` 相当操作は、単体・一括とも共通 use-case と native の操作 port を経由し、target 解決、`tag_colors`、凍結状態、lock チェック等を CLI と同じ規則で扱う。global settings API も設定名スコープ判定・値キャスト・`device` の派生設定補正を CLI と同じ `setting_core` へ合流し、`SettingsService` が保存・競合・ACK を管理する。
 - Web UI の単体/一括削除 API は削除成功時に console history へ削除ログを出力する。`concurrency` 有効時は非外部通信として `#console-stdout2`、無効時は `#console` を使う
 - Web UI の CSV ダウンロードは CLI `csv` の stdout を返し、export 項目を CLI と一致させる
-- Web サーバ起動時は Ruby版 `fill_general_all_no_in_database` 相当に、`general_all_no` 未設定レコードの `toc.yaml` を読んで話数をDBへ補完する
+- Web サーバー起動時は Ruby版 `fill_general_all_no_in_database` 相当に、`general_all_no` 未設定レコードの `toc.yaml` を読んで話数をDBへ補完する
 - `/` では pure JS / pure CSS の分割 asset frontend を配信し、navbar / console / control panel / list + sidebar の構成で一覧操作できる
 - UI は日本語既定で、JP/EN トグルによる切替と `localStorage` 永続化に対応する
 - `webui.theme` / `webui.performance-mode` / `webui.table.reload-timing` / `webui.new-tag-color` を設定画面と worker 側設定参照経由で反映し、theme 初期値、performance auto/on/off 判定、table reload の every/queue 挙動、新規タグ既定色へ接続する
@@ -1027,10 +841,10 @@ narou setting name         # 読み取り
 - Workers の外部 API による EPUB 配信は、認証に使った `ReadServices` を共用して重複初期化を省く。EPUB の HEAD は本文取得・変換・一時 stage・heavy permit を使わずメタデータを返し、続く GET の実行枠を塞がない。外部 API の末尾 `/`・連続 `/` もルータと同じ空要素除去で判定する。生成後のサイズを知らない HEAD では Content-Length / Accept-Ranges を付けない。通常 GET は UI と同じ生成器・整合性検証を通る（`docs/external-api.md`）。
 - 容量待ちの再投入では期限切れ lease を取り除き、再配信直後に同じ cron が配送喪失として回収することを防ぐ。未到来の backoff と並行実行が取得済みの lease は維持する。
 - Worker の待機ジョブ選択は、実行中または中断後の lease を保持する所有者を SQL 内で一度だけ取り出し、待機ジョブごとに過去の終了履歴を走査しない。同一サイト・同一作品の競合判定と 1 サイトにつき 1 件の再開規則は維持する。
-- 待機選択と atomic claim の URL / N コード照合は migration `0018_novel_target_aliases.sql` の永続索引 `novel_target_aliases` を使い、再開のたびに全作品の対応表を作り直さない。索引は作品と同じトランザクションで更新し、複数一致時の最小 ID・従来の URL suffix・数値 ID の解釈と未登録 URL の排他は維持する。
+- 待機選択と atomic claim の URL / Nコード照合は migration `0018_novel_target_aliases.sql` の永続索引 `novel_target_aliases` を使い、再開のたびに全作品の対応表を作り直さない。索引は作品と同じトランザクションで更新し、複数一致時の最小 ID・従来の URL suffix・数値 ID の解釈と未登録 URL の排他は維持する。
 - Worker の手動中断は、話・未取得画像の開始前に台帳の status と execution token を確認して後続の取得を止める。通信中の本文・画像は保存が終わる場合があるが、挿絵索引も保持し、取得後の自動変換や作者・シリーズの追加ジョブ投入前にも状態を再確認する。実際の処理が戻るまで token / lease は保持する。手動中断は `cancelled`、消去・削除した待機ジョブは集計対象外とし、`failed` を増やさない。通常の失敗は引き続き `failed` に含める。
 - Worker のキュー件数・レーン件数・待機一覧の総件数は `worker_job_counts` から読み、表示のたびに終了履歴を走査しない。集計は migration `0017_worker_job_counts.sql` のトリガーで台帳と同じトランザクションに保ち、キャンセル・消去・ロールバック・重複投入でもずれない。履歴の削除や件数の近似は行わない。
-- Worker の仮想小説の属性整合は、メンバーの JSON 配列を起点に作品 ID を主キー検索する。属性索引から無関係な漫画作品を走査せず、混在時の選択・欠けたメンバーの既存値・別実行で変更されたメンバー属性の即時反映は維持する。
+- Worker のバーチャル小説の属性整合は、メンバーの JSON 配列を起点に作品 ID を主キー検索する。属性索引から無関係な漫画作品を走査せず、混在時の選択・欠けたメンバーの既存値・別実行で変更されたメンバー属性の即時反映は維持する。
 - Worker の wall-clock / subrequest budget は話の開始前と未取得画像の直前で安全に区切る継続処理で、Web コンソールに自動再開を案内する。中断前に挿絵索引を保存し、画像が残る話はその話の位置で同じ job ID を続行する。取得済み画像は再取得せず、失敗回数は増やさない。実 workerd・D1・S3 fixture の 500 枚入り 1 話で、中断・再開・各画像 1 回の取得・EPUB への全画像埋め込みを確認する。
 - 予算終了後の継続再投入は既存 job ID の通知だけを再送し、台帳行を作り直さない。中断・すべてクリアがこの間に入っても別 ID で復活せず、消去済み状態と保存済み本文を保持する。
 - 話数の多い作品の再開では、完了済みの話のメタデータを小説配下の `.download_resume` に保存して復元し、本文の全件読み直しで予算を使い切らない。挿絵索引の保存後にだけメタデータを公開し、未完了の話は含めない。旧版・定期チェックポイントが指す未記録部分だけ本文から復元する。目次の変更・保存済み本文の欠落は破損チェックポイントとして扱い、新規ジョブ開始時と完了時には古い再開メタデータを消す。実 workerd・D1・S3 fixture で 1,685 話・目次 17 ページの継続取得と EPUB 出力を検証する。
@@ -1086,13 +900,204 @@ SQLite のミラー無効時も本文・設定・挿絵・raw・履歴・生成�
 - SQLite のミラー無効時も TOC と保存済みキーから孤児を検出し、ObjectStore の不要な本文・raw を削除する。
 - `clean` は `raw/` と `本文/` の直下だけを列挙する。SQLite ではキーの索引範囲を使い、履歴キャッシュ・挿絵の再帰走査やページごとの全件再走査を行わない。DB にだけ残る孤児と、取込後に追加された実ファイルの孤児の両方を対象にし、凍結・dry-run の扱いは維持する（issue #38）。
 - target 解決は ID / URL / Nコード / タイトル / alias / tag 展開を共通パイプラインで処理
-- `sample\\novel` で `clean`, `clean <alias>`, `clean -f`, `clean --all`, `clean --all -f` を実行し、作為的 orphan の検出と削除を確認済み
+- `sample/novel` で `clean`, `clean <alias>`, `clean -f`, `clean --all`, `clean --all -f` を実行し、作為的 orphan の検出と削除を確認済み
 
 ---
 
-### 16. `illust` — ✅ 完了
+### 16. `help` — ✅ 完了
 
-> 挿絵ハッシュストアの運用補助 (orphan/migrate/fix-ext/rebuild/s3-push/s3-verify)
+> このヘルプを表示します
+
+**実装** (`src/commands/help.rs`):
+- 未初期化時: `narou init` を促すメッセージ（`.narou/` ディレクトリ存在チェック）
+- 初期化済み: 全 34 コマンド一覧 + oneline_help（narou.rb の 24 コマンドは元と同じ順序・文言で掲載し、末尾に Rust 拡張の全 10 コマンド `db` / `illust` / `author` / `hidden` / `virtual` / `export` / `import` / `login` / `api` / `epub-order` を追加）
+- グローバルオプション表示（`--no-color`, `--multiple`, `--time`, `--backtrace`）
+- ショートカット説明（`d`, `fr` 等の例示付き）
+- `NO_COLOR` 環境変数対応（ANSIエスケープコード条件付き出力）
+- 引数なし（`narou`）およびショートカット（`h`, `he`）からのフォールバック対応
+
+**Rust 実装**:
+- 未初期化時 / 初期化済み時のトップレベル help を Ruby版相当に表示
+- 全 34 コマンドの oneline help とグローバルオプション、ショートカット説明を表示（既存 24 コマンドは narou.rb と同じ順序）
+- 全 34 コマンド（Rust 拡張 10 コマンドを含む）の `narou <command> -h` で banner・説明文・Examples・Options を表示
+- `convert` の `Configuration:` 節、`setting -h` の Variable List、`update --gl` の詳細説明表も表示
+
+---
+
+### 17. `version` — ✅ 完了
+
+> バージョンを表示します
+
+| オプション | 短縮 | 型 | デフォルト | 説明 |
+|-----------|------|-----|-----------|------|
+| `--more` | `-m` | flag | false | Java/AozoraEpub3 バージョンも表示 |
+
+**Rust 実装**: `src/commands/version.rs` で `narou -v` / `narou version` に対応。`--more` も受け付ける。help 文言と `--more` の出力は Ruby 版に合わせた。
+
+---
+
+### 18. `log` — ✅ 完了
+
+> 保存したログを表示します
+
+| オプション | 短縮 | 型 | デフォルト | 説明 |
+|-----------|------|-----|-----------|------|
+| `--num NUM` | `-n` | int | 20 | 表示行数 |
+| `--tail` | `-t` | flag | false | ストリーミング (`tail -f` 相当) |
+| `--source-convert` | `-c` | flag | false | 変換ログを表示 |
+| `<path>` | | string | — | ログファイルパス直接指定可 |
+
+**Rust 実装**: `src/commands/log.rs` で `narou log` / `-n` / `-t` / `-c` / `<path>` に対応。最新ログは `log/*.txt` を更新日時順で選択し、`.narou/local_setting.yaml` の `log.num` / `log.tail` / `log.source-convert` も既定値として反映。`-c` は Ruby版同様 `*_convert` ログだけを対象にする。
+
+**ログに残る範囲**: コンソールへ出る行は `log/*.txt` にも追記される (narou.rb `lib/narou_logger.rb` の `append_log` 相当)。`MessageSink` (`progress::console_sink`) 経由の行も同じログへ入る。以前は `src/logger.rs` が bin と lib の両方にコンパイルされて `LoggerState` が 2 つ存在し、sink 経由の行が未初期化の lib 側ロガーへ書かれて記録されなかった (2026-10 修正、issue #36)。`list` / `diff` / `help` / `log` は `logger::without_logging` で意図的にログへ残さない。回帰テストは `tests/cli_logging.rs`。
+
+---
+
+### 19. `folder` — ✅ 完了
+
+> 小説の保存フォルダを開きます
+
+| オプション | 短縮 | 型 | デフォルト | 説明 |
+|-----------|------|-----|-----------|------|
+| `--no-open` | `-n` | flag | false | パス表示のみ |
+| target | | string | — | 小説指定 |
+
+**Rust 実装**: `src/commands/folder.rs` で Ruby版 `folder.rb` を実装。引数省略時は help を表示し、target 指定時は小説保存ディレクトリを開く。`--no-open` 指定時は開かずにパスだけを表示する。
+
+**互換メモ**:
+- target 解決は ID / URL / Nコード / タイトル / alias / tag 展開を共通パイプラインで処理
+- Windows は `explorer`、macOS は `open`、Linux は `xdg-open` を使って既定のファイルマネージャを起動
+- `sample/novel` で `folder --no-open testalias` と引数省略時 help を確認済み
+
+---
+
+### 20. `browser` — ✅ 完了
+
+> 小説の掲載ページをブラウザで開きます
+
+| オプション | 短縮 | 型 | デフォルト | 説明 |
+|-----------|------|-----|-----------|------|
+| `--vote` | `-v` | flag | false | 感想ページを開く (なろうのみ) |
+| target | | string | — | 小説指定 |
+
+**Rust 実装**: `src/commands/browser.rs` で Ruby版 `browser.rb` を実装。引数省略時は help を表示し、target 指定時は `toc_url` を既定ブラウザで開く。`--vote` 指定時は `toc.yaml` の最終 `subtitle.index` を読み、`<toc_url><index>/#my_novelpoint` を開く。
+
+**互換メモ**:
+- target 解決は ID / URL / Nコード / タイトル / alias / tag 展開を共通パイプラインで処理
+- `sample/novel` で引数省略時 help を確認し、`--vote` の URL 組み立ては unit test で検証済み
+
+---
+
+### 21. `alias` — ✅ 完了
+
+> 小説のIDに紐付けた別名を作成します
+
+| オプション | 短縮 | 型 | デフォルト | 説明 |
+|-----------|------|-----|-----------|------|
+| `--list` | `-l` | flag | false | 現在の別名一覧 |
+| assignment | | string | — | `name=target` で設定、`name=` で削除 |
+
+**Rust 実装**: `src/commands/alias.rs` で Ruby版 `alias.rb` を実装。`.narou/alias.yaml` の読み書き、`--list`、`name=target` による設定、`name=` による解除、`hotentry` 禁止語、半角英数字+`_` 制約に対応した。
+
+**互換メモ**:
+- list 表示は `alias=title` 形式
+- 別名解決は `src/commands/mod.rs` / `src/commands/download.rs` の共通ターゲット解決へ統合済みで、`folder`, `browser`, `clean`, `convert`, `update`, `setting` などの既存 target 解決でも ID/タイトルに加えて Nコード・URL をそのまま受け付ける
+- `sample/novel` で `alias testalias=1`, `alias --list`, `alias testalias=` を確認済み
+
+---
+
+### 22. `inspect` — ✅ 完了
+
+> 小説状態の調査状況ログを表示します
+
+オプションなし。target 省略時 = 最終変換小説。
+
+**Rust 実装**:
+- `src/commands/inspect.rs` で `調査ログ.txt` の読み取り表示を実装。target 省略時は `.narou/latest_convert.yaml` の `id` を使い、複数 target は Ruby版同様に区切り線付きで順に表示する。ログが存在しない場合は `調査ログがまだ無いようです` を表示する
+- SQLite の `調査ログ.txt` は ObjectStore から読み、読み取り失敗を「ログなし」として隠さない。ミラー無効で実フォルダが無い `folder` 操作は利用不能と明示する。
+- `src/converter/inspector.rs` を追加し、変換時に `調査ログ.txt` を保存するようにした
+- `convert.inspect=true` と `convert --inspect` で full display、通常 convert では Ruby版同様 summary 表示にした
+- `auto_join_in_brackets` の警告/エラー、`modify_kana_ni_to_kanji_ni` INFO、`enable_erase_introduction` / `enable_erase_postscript` INFO も inspection に反映した
+- `illustration.rb` 相当として、HTML挿絵のローカル保存、保存成功 INFO、未対応画像形式 / 例外 ERROR も convert 中の inspection に反映した
+- textfile 変換時も `enable_enchant_midashi` が false なら Ruby版同様の推奨 INFO を記録し、`sample/novel` で UTF-8 / Shift_JIS の実変換と `調査ログ.txt` 保存を確認済み
+
+---
+
+### 23. `csv` — ✅ 完了
+
+> 小説リストをCSV形式で出力したりインポートしたりします
+
+| オプション | 短縮 | 型 | デフォルト | 説明 |
+|-----------|------|-----|-----------|------|
+| `--output FILE` | `-o` | string | stdout | CSV 保存先 |
+| `--import FILE` | `-i` | string | — | CSV からインポート |
+
+**Rust 実装**: `src/commands/csv.rs` で CSV export/import を実装。export は `id,title,author,sitename,url,novel_type,tags,frozen,last_update,general_lastup` を UTF-8 で出力し、`-o/--output` 指定時はファイル保存、未指定時は stdout へ出力する。import は `url` ヘッダー必須で、各行の URL を Ruby版同様 `download` 処理へ渡し、各 URL ごとに区切り線を出力する。
+
+**互換メモ**:
+- malformed CSV と `url` ヘッダー欠落はエラー終了
+- `sample/novel` で export / file output / import / malformed を確認済み
+
+---
+
+### 24. `trace` — ✅ 完了
+
+> 直前のバックトレースを表示します
+
+オプションなし。デバッグ用。
+
+**Rust 実装**: `src/commands/trace.rs` で `trace_dump.txt` をそのまま表示。保存先は Ruby版同様、`.narou` が見つかる場合はルート直下、なければ CWD 直下。
+
+---
+
+### 25. `db` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
+
+SQLite 管理データベースの保守。**0.4.0 既定は YAML 管理のまま**で、Web UI 初回ツアー(または `.narou/storage-backend` マーカーファイル=`sqlite`)で選択したときのみ有効化される。Web API は `GET/POST /api/storage/mode`。
+
+| サブコマンド | 内容 |
+|---|---|
+| `verify` | `PRAGMA integrity_check` + 全 payload の CRC-32 検査。取込済み `freeze.yaml.imported-*` があれば `repair-freeze` を案内する |
+| `export-yaml [--out DIR]` | 管理状態に加え、本文・個別設定・ユーザーサイト定義・挿絵をレガシー配置で書き出す。元の管理方式は変更しない |
+| `export-yaml --in-place` | 同じ内容を実位置へ復元してから `storage-backend` を `yaml` に戻す。読み取り・CRC・保存・S3 取得が失敗した場合は SQLite のまま維持。共有 global_setting は通常のファイル管理を維持 |
+| `vacuum` | 滞留ステージ・孤立オブジェクト・残骸を回収し、`VACUUM` と WAL トランケートで容量回収 |
+| `repair-freeze [--dry-run]` | 旧ビルドが残した `freeze.yaml.imported-*` を全て合算し、保存済みの凍結状態に無い ID を凍結へ戻す（和集合のみで、解除はしない）。`--dry-run` は復旧予定の表示のみ。取り込んだファイルは削除しない |
+| `repair-sections [target...] [--dry-run]` | 変換を止める `section generation changed during conversion` の原因になる本文/TOC 世代不整合を検査し、残っている本文候補から安全なものを canonical な `本文/<話数> <題名>.yaml` へそろえる。target は ID / URL / タイトル / Nコード / alias。省略時はバーチャル小説を除く全作品を検査する。世代が一致・近接する候補を優先し、本文が同じなら挿絵参照を残す候補を選ぶ。内容の異なる候補が競合する場合は推測せず保留する。外した重複本文は `本文/cache/<日時>.repair/` へ退避し、TOC の取得世代は採用した本文へ合わせる。`--dry-run` は書き込みフェンスを取らない読み取り検査のみ。`export` も対象作品に不整合を見つけたときは書き出し前にこのコマンドを案内する（書き出し自体は損傷ライブラリの救出用に継続する） |
+
+**復帰失敗時のデータ保全**: インプレース書き出しの管理ファイルは、保存前に SQLite へ SHA-256 指紋を記録し、原子的に置換する。`narou-compat=false` では、失敗後に残った未編集の書き出しファイルを次回起動で再取り込みせず、その後に正常保存した SQLite の状態・作品レコードを維持する。ユーザーが編集して指紋が変わった旧形式ファイルの取り込みと、`narou-compat=true` のファイル優先は維持する。
+既存の書き出しファイルと次に公開する内容の指紋を最大 2 件保持し、再試行が保存直前で停止しても前の残骸を再取り込みしない。指紋更新と公開は同じファイルロック内で行う。`--out` が実管理ディレクトリ `.narou` を指す場合も同じ保護を適用する。
+
+**作品レコードの更新競合対策**: Native SQLite の `update_records` は書き込みトランザクションを開始してから最新レコードを読み、変更と保存を同じ境界で行う。YAML 管理でもファイルロック内で最新レコードを読み直す。どちらの `save()` もプロセス内の古い全件キャッシュを置換保存せず、読み込み以降に明示変更された行・項目だけを最新値へ反映する。別プロセスが追加した作品・別項目・未知項目を保持し、既に削除された行を古い編集で復活させない。同一項目への競合は後の保存が優先され、新規 ID が衝突した場合は保存を拒否する。新規 ID の共有予約は SQLite 管理時のみ有効。
+
+**SQLite の保存・検索効率**: スナップショット保存でも、変更のない作品・タグ索引・本文参照は書き直さない。明示的な削除・タグ順の変更・本文の変更は反映し、作品・タグ連番・予約の確定は従来のトランザクション境界を維持する。通常タグの完全一致検索と非表示タグ照合はタグ索引を使い、属性タグの ON / OFF と大文字小文字の意味を変更しない。オブジェクトの列挙は SQL 内でカーソルと件数を適用し、実ファイルとの統合では保存済み DB 値を優先する。
+
+**保存方式の往復**: YAML 復帰後に編集された `database.yaml` は、SQLite へ再移行する際も取り込む（タグ変更・追加・明示削除を含む）。過去の互換モード用指紋が残っていても、書き出し時の指紋との差を優先する。未編集の書き出しファイルは上記の保全規則どおり再取り込みしない。方式変更は取得・更新等を止めてから行い、変更前のライブラリをバックアップする。
+
+**凍結状態の保存先**: YAML 管理では `.narou/freeze.yaml`、SQLite 管理では `app_state('inv','freeze')` で、どちらも Inventory の共通入口 (`Inventory::update_yaml`) を通す。SQLite 側では同じ内容が `frozen_novels` へ投影され、状態の検索 (`status` 検索式) が `narou list` と一致する。`freeze.yaml` の取込は和集合で行うため、残っていた断片ファイルが他の凍結を解除することはない (issue #35)。
+
+**前方互換モード**: `narou setting narou-compat=true` で `.narou/*.yaml` (database.yaml, database_index.yaml, freeze.yaml, alias.yaml, author.yaml, tag_colors.yaml, login_cookie.yaml, latest_convert.yaml, local_setting.yaml, queue.yaml, notepad.txt) をファイルとして維持し、narou.rb がそのまま読める状態を保つ。ファイルが正で SQLite はミラー。OFF(既定) ではファイルを `*.imported-*` へ退避し SQLite のみで管理する。`~/.narousetting/global_setting.yaml` はライブラリ状態ではないため narou-compat/SQLite の有無にかかわらず常にファイルのまま維持され、SQLite への取込・退避は行わない (旧ビルドが `app_state` の global/global_setting に残した行は、ファイルが無いとき初回読み出しでファイルへ書き戻してその行を削除する)
+
+#### Worker の S3 ストア確認
+
+`GET /api/storage/mode` は管理方式 `sqlite` に加え、`metadata_backend=d1`、
+`illustration_backend=d1|s3`、本文用 `content_backend=d1|migrating|s3`、`content_migration_api`、`s3_required` を返す（既存の認証を適用）。
+`?probe=s3` は選択された S3 に上限 1 件の LIST を行い、`s3_list=ok|failed|not_selected`
+だけを返す。失敗は HTTP 503。キー、保存先設定、プロバイダーのエラー本文は返さない。
+HTTP 200 でも正しい `ListBucketResult` 外側要素を持たない本文は LIST 成功としない。
+CI の S3 必須配備では旧 D1 marker・未設定より挿絵の S3 指定を優先する。旧 D1 挿絵は移行・削除・代替参照しない。本文も初期化時に旧 D1 本文の有無に応じて `migrating` / `s3` へ進め、新規本文を S3 に保存する。管理・目次・設定は D1 に維持する。設定不備や S3 要求失敗で D1 へ戻さず、配備後の実 LIST 成功も要求する。
+この確認は LIST 権限・接続の確認であり、挿絵の既存データ移行や GET/PUT の検証ではない。
+
+S3 の存在確認は `GET` + `Range: bytes=0-0` を使う。GET の署名は必須ヘッダのみで、
+キャッシュが変更・除去し得る `Range` は署名対象に含めない（送信自体は維持）。
+`206` の `Content-Range` と、範囲指定が外れた `200` の `Content-Length` の両方からサイズを読む。
+保存キー・索引・GET/PUT 権限の要件は変わらず、403 を成功扱いしたり D1 に逃がしたりしない。
+Worker の未指定のテキストエラー応答には `text/plain; charset=utf-8` を付け、
+日本語のキーが文字化けしないようにする（JSON エラーの Content-Type は維持）。
+
+---
+
+### 26. `illust` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
+
+> 挿絵ハッシュストアの運用補助 (orphan/migrate/fix-ext/rebuild/s3-push/s3-verify/s3-dedup)
 
 | オプション | 短縮 | 型 | デフォルト | 説明 |
 |-----------|------|-----|-----------|------|
@@ -1121,211 +1126,214 @@ S3 の改名同期は HTTP 200 だけでコピー成功としない。完全な 
 **互換メモ**:
 - ハッシュ名 (`<64-hex>.ext`) と mitemin ID 名 (`iNNNN.ext`) は canonical とみなし、cache の対応表に既に載っていれば自動的に "到達可能" として orphan 判定から除外する
 - 移行 (`migrate`) 後の cache 更新は、同ルーチン内で `IllustrationStore::remember_hash_source` / `remember_mitemin` を直接呼んで反映する。`rebuild` は store を白紙から組み立てる
-- `sample\\novel` で orphan/migrate/fix-ext/rebuild の dry-run を実行し、作為的 legacy ファイルと孤児ファイルの検出を確認
+- `sample/novel` で orphan/migrate/fix-ext/rebuild の dry-run を実行し、作為的 legacy ファイルと孤児ファイルの検出を確認
 
 ---
 
-### 18. `help` — ✅ 完了
+### 27. `author` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
 
-> このヘルプを表示します
+作者ページを登録しておくと、**まだ管理していない作品**を通常のダウンロード経路で追加する。Native は対象省略の `narou update` の後段、Workers は一括更新 API (`/api/update` の update-all、対象なしの `/api/jobs` Update) と定期実行から継続して確認する（個別更新では確認しない）。小説がまだ 0 件のライブラリも対象になる。
 
-**実装** (`src/commands/help.rs`):
-- 未初期化時: `narou init` を促すメッセージ（`.narou/` ディレクトリ存在チェック）
-- 初期化済み: 全26コマンド一覧 + oneline_help（narou.rb の24コマンドは元と同じ順序・文言で掲載。Rust 拡張の `illust` と `login` を追加。`db` は一覧に含まれない）
-- グローバルオプション表示（`--no-color`, `--multiple`, `--time`, `--backtrace`）
-- ショートカット説明（`d`, `fr` 等の例示付き）
-- `NO_COLOR` 環境変数対応（ANSIエスケープコード条件付き出力）
-- 引数なし（`narou`）およびショートカット（`h`, `he`）からのフォールバック対応
+| Native CLI | 内容 |
+|---|---|
+| `add <URL>` | 作者ページを登録。`author_url` に一致するサイト定義が必要 |
+| `list` | 登録済みの作者（サイト / ページ URL） |
+| `remove <URL\|番号>` | `list` の 1 始まりの番号か URL で追跡解除。0 は拒否し、取得済み作品は削除しない |
+| `check [--dry-run]` | 全作者を確認して未管理の作品を取得する。`--dry-run` は追加予定の URL だけを表示し、取得しない。一覧取得に失敗した作者がいる場合は件数を表示して終了コード 1。暁の作者ページは `/users/<id>?page=N` のページ送りを `author_next_pattern` で辿る (相対「次へ」リンクはサイトのルートへ解決する) |
 
-**Rust 実装**:
-- 未初期化時 / 初期化済み時のトップレベル help を Ruby版相当に表示
-- 全26コマンドの oneline help とグローバルオプション、ショートカット説明を表示（既存24コマンドは narou.rb と同じ順序）
-- `narou <command> -h` の banner、説明文、Examples、Options を Ruby版各 command に合わせて整備
-- `convert` の `Configuration:` 節、`setting -h` の Variable List、`update --gl` の詳細説明表も表示
+**保存形式**: 小説とは別の inventory `author`（Native は SQLite `app_state` / `.narou/author.yaml`、Workers は D1 の `app_state(scope='inv', key='author')`）に、**作者ページ URL（ユニーク）→ サイト名** だけを持つ。名前や日時などの帳簿は持たない。登録・解除は Native の Inventory 原子更新、Workers の全スナップショット CAS で保存し、別の登録操作を上書きしない。
 
----
+**サイト定義**: `author_url`（作者ページを認識する正規表現）/ `author_api_url`（作品一覧の取得先の雛形。任意）/ `author_novel_pattern`（作品を抜く正規表現。`novel_url` か、`author_work_url` 用の capture）/ `author_work_url`（capture から作品 URL を作る雛形）/ `author_next_pattern`（ページ分けされた一覧の次ページ。ハーメルン・アルファポリス等で使用。終了は次ページが無いか訪問済みに戻ったとき）。匿名の一覧が「完全」に見えてもログイン限定作品が欠けるサイト（Pixiv の R-18）は `author_login_merge: yes` を指定し、匿名の一覧と保存済みログインごとの一覧を統合する。
 
-### 19. `version` — ✅ 完了
+**共通取得**: `author add/check` も現在の実効サイト定義を使う。作品一覧の取得・認証・シリーズ所属作品の除外は CLI / Worker の単発 URL 展開と共通。offset 型 API は `author_page_url` / `author_page_size` / `author_page_total_pattern` / `author_page_max_start` でページ送りする。なろう API の公式開始位置上限を越える場合や総件数に届かない場合は、途中までの一覧を成功扱いしない。
 
-> バージョンを表示します
+**HTML 一覧の DSL**: 作者一覧にも `preprocess:` を実行し、出力した中間行を `author_novel_pattern` / `author_next_pattern` で読む。`extract_all(/正規表現/flags)` は現在の本文から全マッチを出現順の配列にする。capture があれば最初の capture、なければマッチ全体を返し、任意 capture の未一致は null、マッチなしは空配列になる。通常の式なので `for` や `.compact` 等でも使え、既存の実行予算・配列／文字列サイズ上限を適用する。ノベルアップ＋ではユーザー側の DSL を編集するだけで作品カードの選別やページ送りを変更できる。
 
-| オプション | 短縮 | 型 | デフォルト | 説明 |
-|-----------|------|-----|-----------|------|
-| `--more` | `-m` | flag | false | Java/AozoraEpub3 バージョンも表示 |
+シリーズ所属作品の除外は数値 ID の部分一致ではなく作品 URL の完全一致で行う。`author_series_episode_work_url` / `author_comic_series_page_work_url` で capture から所属作品の URL を組み立てるか、パターンで `novel_url` / `url` を直接取得する。Pixiv の同じ数値 ID を持つ小説・イラスト・シリーズを混同せず、所属一覧を取得できなかったシリーズは単体作品を除外しない。
 
-**Rust 実装**: `src/commands/version.rs` で `narou -v` / `narou version` に対応。`--more` も受け付ける。help 文言と `--more` の出力は Ruby 版に合わせた。
+アルファポリスの作者一覧は作品タイトル欄からサイト内の小説だけを列挙する。漫画、外部登録、プロフィール内リンクは除外し、現在ページ直後のページリンクを辿る。単発取得と継続追跡で同じ定義を使う。
 
----
+**Workers の継続追跡**: `/api/update` と Update ジョブの投入、および定期更新の最終ページから、作者ごとの `author_check` ジョブを投入する。実効サイト定義・Cookie・待機ポリシーは単発取得と共通で、登録済み作品は TOC URL の索引で除外する。`update.disabled-author-tracking=true` で自動確認を止められるが、作者タブの「今すぐ確認」は実行できる。解除済み作者の古い確認ジョブはスキップし、一覧取得後も登録を再確認する。すでに通常の Download ジョブとして投入された作品は、作者の解除だけではキャンセルしない。
 
-### 20. `log` — ✅ 完了
+作者確認の成功は作品列挙と子 Download ジョブの投入完了を表し、全作品の取得完了ではない。子ジョブは独立した失敗・チェックポイント・上限付き再試行を持つため、作者確認だけを見ず、取得ジョブの終端も確認する。次の定期確認では管理済み URL を除外し、新たに公開された作品を追加する。
 
-> 保存したログを表示します
+**CLI の対象**: `narou author` は Native のローカルライブラリ専用。Workers の作者管理は Web UI から行い、Native CLI から Workers へ接続する機能は提供しない。
 
-| オプション | 短縮 | 型 | デフォルト | 説明 |
-|-----------|------|-----|-----------|------|
-| `--num NUM` | `-n` | int | 20 | 表示行数 |
-| `--tail` | `-t` | flag | false | ストリーミング (`tail -f` 相当) |
-| `--source-convert` | `-c` | flag | false | 変換ログを表示 |
-| `<path>` | | string | — | ログファイルパス直接指定可 |
+```sh
+narou author add https://mypage.syosetu.com/2842627/
+narou author list
+narou author check --dry-run
+narou author remove 1
+```
 
-**Rust 実装**: `src/commands/log.rs` で `narou log` / `-n` / `-t` / `-c` / `<path>` に対応。最新ログは `log/*.txt` を更新日時順で選択し、`.narou/local_setting.yaml` の `log.num` / `log.tail` / `log.source-convert` も既定値として反映。`-c` は Ruby版同様 `*_convert` ログだけを対象にする。
+**Web UI / API**: Native・Workers 共通で「環境設定 → 作者」から登録・一覧確認・追跡解除・今すぐ確認ができる。このタブは即時保存で、「設定を保存」は不要。`GET /api/authors` は `{success, authors:[{site,url}]}`、`POST /api/authors` と `DELETE /api/authors` は本文 `{url}`、`POST /api/authors/check` は `{dry_run}` を受け付ける。
 
-**ログに残る範囲**: コンソールへ出る行は `log/*.txt` にも追記される (narou.rb `lib/narou_logger.rb` の `append_log` 相当)。`MessageSink` (`progress::console_sink`) 経由の行も同じログへ入る。以前は `src/logger.rs` が bin と lib の両方にコンパイルされて `LoggerState` が 2 つ存在し、sink 経由の行が未初期化の lib 側ロガーへ書かれて記録されなかった (2026-10 修正、issue #36)。`list` / `diff` / `help` / `log` は `logger::without_logging` で意図的にログへ残さない。回帰テストは `tests/cli_logging.rs`。
+**単発取得との区別**: 通常のダウンロード欄や `download` に作者 URL を入れる操作は、その時点の作品一覧の取得だけであり、追跡登録は増やさない。継続追跡には `author add` または作者タブでの登録が必要。
 
 ---
 
-### 21. `folder` — ✅ 完了
+### 28. `hidden` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
 
-> 小説の保存フォルダを開きます
+作品・タグ・作者・サイトを一覧から非表示にする。表示だけを制御し、更新・変換・バックアップなどの内部処理は非表示作品も対象にする。
 
-| オプション | 短縮 | 型 | デフォルト | 説明 |
-|-----------|------|-----|-----------|------|
-| `--no-open` | `-n` | flag | false | パス表示のみ |
-| target | | string | — | 小説指定 |
+| Native CLI | 内容 |
+|---|---|
+| `add <target>...` | 作品を非表示にする（ID / URL / タイトル / Nコード / alias） |
+| `add --tag <TAG>` / `--author <AUTHOR>` / `--site <DOMAIN or サイト名>` | タグ・作者・サイトを非表示にする（繰り返し指定可） |
+| `remove ...` | `add` と同じ指定で表示に戻す |
+| `list` | 非表示の作品・タグ・作者・サイトを表示する |
+| `clear` | すべて解除する |
+| `list --show-hidden` | 非表示も含めて作品一覧を表示する |
 
-**Rust 実装**: `src/commands/folder.rs` で Ruby版 `folder.rb` を実装。引数省略時は help を表示し、target 指定時は小説保存ディレクトリを開く。`--no-open` 指定時は開かずにパスだけを表示する。
-
-**互換メモ**:
-- target 解決は ID / URL / Nコード / タイトル / alias / tag 展開を共通パイプラインで処理
-- Windows は `explorer`、macOS は `open`、Linux は `xdg-open` を使って既定のファイルマネージャを起動
-- `sample\\novel` で `folder --no-open testalias` と引数省略時 help を確認済み
-
----
-
-### 22. `browser` — ✅ 完了
-
-> 小説の掲載ページをブラウザで開きます
-
-| オプション | 短縮 | 型 | デフォルト | 説明 |
-|-----------|------|-----|-----------|------|
-| `--vote` | `-v` | flag | false | 感想ページを開く (なろうのみ) |
-| target | | string | — | 小説指定 |
-
-**Rust 実装**: `src/commands/browser.rs` で Ruby版 `browser.rb` を実装。引数省略時は help を表示し、target 指定時は `toc_url` を既定ブラウザで開く。`--vote` 指定時は `toc.yaml` の最終 `subtitle.index` を読み、`<toc_url><index>/#my_novelpoint` を開く。
-
-**互換メモ**:
-- target 解決は ID / URL / Nコード / タイトル / alias / tag 展開を共通パイプラインで処理
-- `sample\\novel` で引数省略時 help を確認し、`--vote` の URL 組み立ては unit test で検証済み
+- 保存は在庫 `hidden`（Native は `.narou/hidden.yaml` / SQLite `app_state('inv','hidden')`、Workers は D1 の `app_state`）。SQL 一覧は `NovelFilter` の除外条件（作品ID / タグ / 作者 fold / サイト fold）で絞り込む。
+- タグ非表示はそのタグを持つ作品も隠す。作者は作品レコードの `author`、サイトは `domain` または `sitename` で照合する。
+- Web UI / Workers API: `GET /api/hidden`、`POST /api/hidden`（`action: add|remove|clear` と `novels` / `tags` / `authors` / `sites`）。Web UI は一覧の「非表示も表示」、作品行の右クリック、オプション →「非表示設定...」から操作する。
 
 ---
 
-### 23. `alias` — ✅ 完了
+### 29. `virtual` — 🟡 部分 (narou.rs 独自, Ruby版対応外)
 
-> 小説のIDに紐付けた別名を作成します
+> 複数の実小説を 1 つのバーチャル小説（`ncode = vs_<ID>`）として登録・管理する
 
-| オプション | 短縮 | 型 | デフォルト | 説明 |
-|-----------|------|-----|-----------|------|
-| `--list` | `-l` | flag | false | 現在の別名一覧 |
-| assignment | | string | — | `name=target` で設定、`name=` で削除 |
+| サブコマンド | 説明 |
+|---|---|
+| `add --title <TITLE> [--author <AUTHOR>] [--site <SITE>] [--domain <DOMAIN>] [--tag <TAG>]... [--attribute <小説\|漫画>] <members>...` | 既存の複数作品を指定順にまとめてバーチャル小説を登録する。`--author` / `--site` は既定で空文字。`--tag` は繰り返し指定可。`--attribute` はメンバー属性が混在する場合の指定用。`members` は ID / URL / タイトル / Nコード / alias（重複は先着順で除去） |
+| `list` | 登録済みのバーチャル小説を一覧表示する（`ncode`、タイトル、作品数、属性・混合の有無、非表示タグ `vs_<ID>`、各メンバーの位置・ID・タイトル） |
+| `order <target> <order>` | 現在の 1 始まり位置をカンマ区切りで全件指定し、結合順を変更する（例: `2,1,3`）。`<target>` は `vs_<ID>`・数値 ID・その他ターゲット解決に対応 |
+| `append <target> <members>...` | 既存のバーチャル小説の末尾にメンバーを追加する（指定順、重複除去）。既に別のバーチャル小説に属する作品やバーチャル小説自身は拒否する |
+| `attribute <target> <小説\|漫画>` | メンバー属性が混在するバーチャル小説の属性タグを `小説` または `漫画` に変更する |
+| `remove <target>` | バーチャル小説を削除する（メンバーの実作品は削除せず保持する） |
 
-**Rust 実装**: `src/commands/alias.rs` で Ruby版 `alias.rb` を実装。`.narou/alias.yaml` の読み書き、`--list`、`name=target` による設定、`name=` による解除、`hotentry` 禁止語、半角英数字+`_` 制約に対応した。
+```sh
+narou virtual add --title "シリーズまとめ" --author "作者名" --site カクヨム 1 2 3
+narou virtual list
+narou virtual order vs_1 2,1,3
+narou virtual append vs_1 4 5
+narou virtual attribute vs_1 漫画
+narou virtual remove vs_1
+```
 
-**互換メモ**:
-- list 表示は `alias=title` 形式
-- 別名解決は `src/commands/mod.rs` / `src/commands/download.rs` の共通ターゲット解決へ統合済みで、`folder`, `browser`, `clean`, `convert`, `update`, `setting` などの既存 target 解決でも ID/タイトルに加えて Nコード・URL をそのまま受け付ける
-- `sample\\novel` で `alias testalias=1`, `alias --list`, `alias testalias=` を確認済み
-
----
-
-### 24. `inspect` — ✅ 完了
-
-> 小説状態の調査状況ログを表示します
-
-オプションなし。target 省略時 = 最終変換小説。
-
-**Rust 実装**:
-- `src/commands/inspect.rs` で `調査ログ.txt` の読み取り表示を実装。target 省略時は `.narou/latest_convert.yaml` の `id` を使い、複数 target は Ruby版同様に区切り線付きで順に表示する。ログが存在しない場合は `調査ログがまだ無いようです` を表示する
-- SQLite の `調査ログ.txt` は ObjectStore から読み、読み取り失敗を「ログなし」として隠さない。ミラー無効で実フォルダが無い `folder` 操作は利用不能と明示する。
-- `src/converter/inspector.rs` を追加し、変換時に `調査ログ.txt` を保存するようにした
-- `convert.inspect=true` と `convert --inspect` で full display、通常 convert では Ruby版同様 summary 表示にした
-- `auto_join_in_brackets` の警告/エラー、`modify_kana_ni_to_kanji_ni` INFO、`enable_erase_introduction` / `enable_erase_postscript` INFO も inspection に反映した
-- `illustration.rb` 相当として、HTML挿絵のローカル保存、保存成功 INFO、未対応画像形式 / 例外 ERROR も convert 中の inspection に反映した
-- textfile 変換時も `enable_enchant_midashi` が false なら Ruby版同様の推奨 INFO を記録し、`sample\\novel` で UTF-8 / Shift_JIS の実変換と `調査ログ.txt` 保存を確認済み
+**実装・挙動メモ**:
+- バーチャル小説自体も `novels` の 1 行として `ncode = vs_<ID>` で登録され、同名の非表示管理用タグ `vs_<ID>` が自動付与される。
+- メンバーに属する個別作品は通常の一覧表示から自動除外される。
+- `append` / `order` / `remove` では作品レコードと所属情報を同じ保存境界で更新し、タグ・話数（`general_all_no`）・最新話掲載日を再計算する。
+- `convert vs_<ID>` でメンバーを登録順に結合した EPUB を出力する。親（`ncode = vs_<数字>`）は `update` の取得対象外（`--force` 時も同じ）。
+- 属性タグ（`小説` / `漫画`）はメンバーの属性から自動分類され、混在時のみ `add --attribute` / `attribute` で変更できる。
+- Web UI からも「オプション」メニューの各項目および `/api/virtual_novels` API 経由で同じ操作が行える（詳細は `WEBUI.md` §3.11）。
 
 ---
 
-### 25. `csv` — ✅ 完了
+### 30. `export` / `import` — ✅ 完了 (CLI) / Web v2 現行仕様 (narou.rs 独自, Ruby版対応外)
 
-> 小説リストをCSV形式で出力したりインポートしたりします
+選択した作品の小説データを ZIP で持ち出し、別のライブラリへ取り込む。
 
-| オプション | 短縮 | 型 | デフォルト | 説明 |
-|-----------|------|-----|-----------|------|
-| `--output FILE` | `-o` | string | stdout | CSV 保存先 |
-| `--import FILE` | `-i` | string | — | CSV からインポート |
+| コマンド | 内容 |
+|---|---|
+| `export <target>... [-o FILE]` | 作品を ZIP へ書き出す。target は ID / URL / タイトル / Nコード / alias。省略時は `narou-export-<日時>.zip` |
+| `import <FILE> [--overwrite\|--skip]` | ZIP を取り込む。既定は既存作品をスキップ。`--overwrite` で置換 |
 
-**Rust 実装**: `src/commands/csv.rs` で CSV export/import を実装。export は `id,title,author,sitename,url,novel_type,tags,frozen,last_update,general_lastup` を UTF-8 で出力し、`-o/--output` 指定時はファイル保存、未指定時は stdout へ出力する。import は `url` ヘッダー必須で、各行の URL を Ruby版同様 `download` 処理へ渡し、各 URL ごとに区切り線を出力する。
-
-**互換メモ**:
-- malformed CSV と `url` ヘッダー欠落はエラー終了
-- `sample\\novel` で export / file output / import / malformed を確認済み
+- ZIP: `manifest.json` + 通常ファイルの `novels/<index>/...` + 挿絵の共有ブロブ `blobs/<sha256>`。作品メタデータ（`toc_url` / title / author / sitename / domain / tags / novel_type / ncode）と各ファイルのサイズ・SHA-256 を manifest に記録する。
+- ZIP 形式は `3`（旧形式 `1` / `2` も読み取り可）。`挿絵/*` は内容 SHA-256 ごとに `blobs/<sha256>` へ 1 回だけ書き、各作品のファイルは manifest の `blob` から参照する。複数の小説が同じ挿絵を使っていても ZIP 上の実体は 1 つで、取り込み時は作品ごとの `挿絵/<名前>` へ復元される。
+- バーチャル小説だけの指定でもメンバーを重複なく先に格納し、親の `virtual_members` に作品 URL を結合順で記録する。親には自身の変換設定・置換規則・明示的な表紙だけを同梱し、本文を複製しない。
+- 取り込みは通常作品を復元してから取り込み先 ID で親を登録する。既存メンバーのスキップ・親の再取り込み・構成順の上書きに対応し、メンバー失敗時は親を公開しない。親の永続識別 URL はライブラリ ID と分離し、取り込み先の `vs_<ID>` と内部タグを再生成する。Native で正規の作品 ID `0` が割り当てられたメンバーも扱う。
+- CLI の Native 書き出しは専用の一時ディレクトリへ完全な保存内容を取得する。SQLite のミラー無効時も raw・履歴・生成物・利用者ファイルを含め、S3 の挿絵も同梱する。実行中の変換先へ一時復元せず、その生成物を後片付けで削除しない。
+- Native は旧データのエスケープ済みフォルダ名も既存の保存先として解決する。全角の `：` / `＜` / `＞` や末尾の `．` などを含む既存データを、DB・フォルダ名の書き換えや作品の読み飛ばしなしで書き出せる。本文・設定の読み書きも同じ既存フォルダを参照し、別の正規名フォルダを作らない。両方が存在する場合は正規名を優先し、自動的に内容を統合しない。
+- SQLite 管理の旧形式バーチャル小説も永続識別 URL へ補正して書き出せる。FS→SQL 移行後の識別情報は SQL 側の所有権で更新し、退役済みのファイル側ゲートを再使用しない。
+- Worker は作品フォルダの一覧を挿絵索引で補完し、S3 の共有プールにだけ存在する画像も同梱する。画像の実体は共通の論理キーで確認し、旧配置への読み取り互換を維持する。
+- Web v2 の ZIP 生成・検証・展開は Dedicated Worker 上の WASM が担当し、ZIP 全体をサーバーへ送る方式へフォールバックしない。パス・重複・宣言サイズ・CRC・SHA-256 を検証し、非公開 stage の保存成功後だけ作品を公開する。
+- 通信要求はフレームを含め 8 MiB / 100 レコード以下に分割する。作品全体・全 ZIP の展開サイズに旧来の 512 MiB 一律上限は置かず、manifest・索引・メタデータの制御上限と有界バッファを別に管理する。
+- Web の既定 `runtime` は raw・履歴・確認済みの派生物を snapshot・本文通信の前に除外し、本文・目次・設定・挿絵・未知の利用者ファイルを保持する。catalog の除外件数・用途は開始前に表示する。`complete` は保存先が対応する保守データも対象にし、Worker は raw を新規保存しない。
+- Web UI は `/api/transfer/v2` の session / チャンク API（v0.6.7 以降）を使用する。session と操作の永続 ACK で再送・再開を扱い、公開済み作品をキャンセルで巻き戻さず、未公開分を回収する。既存の Web 認証ミドルウェア配下で動作する。
+- 一時停止・再開・破棄は同じ操作IDで永続receiptを再送できる。確定したrevision競合だけを再照合し、423や通信断では元のfingerprintを維持する。試行上限後も未確定操作を保持し、未完了を成功表示しない。DELETEの操作IDはqueryまたは専用ヘッダで渡す。
+- S3 への取り込みでは、ファイル一覧や各ファイルの受信後、保存先での確定を待ってから次へ進む。確定待ちで一時停止した場合も、同じ ZIP で再開すると受信済みの部分を再送せずに確定を続ける。
+- NativeでSQLiteを選択済みなのに管理DBを開けない場合、転送capabilitiesはSQLiteのまま利用不可と理由を返し、永続変更を拒否する。転送を黙ってYAML管理へ切り替えない。
+- Web v2 の終端回収は元の owner / epoch で stage を abort してから進め、24時間の lease 期限を待ち続けない。バーチャル小説のメンバーは、保存済みの投影内 URL 索引で解決し、消失・所属競合は公開前の plan 競合として扱う。
+- Web v2 の計画表示は題名の先頭200文字を使い、公開時は題名全体を保持する。閉鎖後の取消・回復では公開用メタデータを読み直さず、永続化済みの公開ID・owner・epochで巻き戻す。巻き戻し完了時に `rolled_back` の receipt と失敗理由（ある場合）を `/plan` に残し、計画上の新規・上書きを成功と数えない。元の所有権・確定印の検証は維持する。
+- 上書きはアーカイブに含まれるファイルだけを置換し、既存の余分なファイルや新しい話を削らない。CLI の既存取り込みでの `sqlite.mirror-files=false` の制限と、Web v2 の参照公開は別経路として確認する。詳細は `WEBUI.md` §6.1b。
+- ブラウザ保存は File System Access または Service Worker の pull 型ストリームを使い、全量 `Blob` 化へフォールバックしない。FSA の picker はクリック中、SW の開始は最初の ZIP byte まで遅らせる。保存先の書き込みを待って次のチャンクを受け取り、中継の状態消失・明示的な完了通知前の切断・キャンセルを成功扱いしない。
+- 共通コア `src/transfer` は wasm32 でもビルドでき、CLI / Native Web API / Worker / ブラウザ WASM が生成・検証・取り込み計画を共有する。
+- **Web の完了判定**: 元ブランチの実Firefox大容量往復・Chromium FSA・隔離provider・workerd/D1の観測範囲は [`docs/client-transfer-design.md`](docs/client-transfer-design.md) §16.1、統合ツリーの確認は §16.2 を参照。対象別の成功を全suite一括成功や全providerでの受入完了とは扱わない。サマリの `export` / `import` の完了はCLIを指し、Web全体やHTTP 413の解消・公開済みを意味しない。
+- **書式 (ZIP の中身) の詳細は [`docs/transfer-archive-format.md`](docs/transfer-archive-format.md)** を参照 (`manifest.json` のスキーマ・検証ルール・衝突規則・同梱するファイル・挿絵の扱い)。
 
 ---
 
-### 26. `trace` — ✅ 完了
+### 31. `login` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
 
-> 直前のバックトレースを表示します
+ブラウザのある端末とダウンロード実行ホストが別であることを前提にしたログイン情報管理コマンド。取得側は別実行ファイル `narou_rs_login` が担当し、本コマンドは受け入れ・書き出し・一覧・登録・追加・並べ替え・削除を行う。
 
-オプションなし。デバッグ用。
+| サブコマンド | 内容 |
+|---|---|
+| `list` | サイトごとにログインを番号・名前・短縮 ID・ホスト数つきで表示 (Cookie 値は `name=…` に伏せる) |
+| `import <file> [--passphrase P] [--replace] [--name N]` | `narou_rs_login --export` の書き出しファイル (YAML) を取り込む。`--name` でそのファイルが持ち込むログインに名前を付ける (`本垢` など)。`--replace` で取り込みに含まれないサイトを削除 |
+| `export <file> [--passphrase P] [--clear-text]` | 保存済み情報を書き出しファイルへ出力。`--passphrase` 指定時は Argon2id→XChaCha20-Poly1305 で暗号化 |
+| `rename <site> <番号> <名前>` | ログインに名前を付ける (`""` で名前を消す)。番号は `list` の 1 始まり |
+| `order <site> 2,1,3` | 現在の位置 (1 始まり) を新しい試行順に並べ替える。件数・重複は検証 |
+| `clear [site] [--index N]` | 1 サイト分 / `--index` でそのサイトの 1 件だけ / 引数なしですべて削除 |
 
-**Rust 実装**: `src/commands/trace.rs` で `trace_dump.txt` をそのまま表示。保存先は Ruby版同様、`.narou` が見つかる場合はルート直下、なければ CWD 直下。
+CLI での Cookie 直接登録（`set` / `add`）は廃止した。登録経路は、`narou_rs_login` のブラウザ取得、書き出しファイルの取り込み、および Web UI の「環境設定」→「ログイン」タブでの Cookie ヘッダー直接登録（`POST /api/login/cookie`）である。CLI では名前と順序の管理・取り込み・書き出し・削除を行う。
+
+**取得用 bin**: `narou_rs_login` は小説・作者・トップページの URL、サイト名、親ドメインも受理し、通常は YAML の `login_url` を開く。`login_wall_error: login` のサイトに作品・作者 URL を渡した場合は、そのページを開いてブラウザ確認を行えるようにする。アルファポリスは `narou_rs_login alphapolis.co.jp --name 本垢` で取得できる。対象作品の保存後確認は共通の取得・YAML 前処理と設定済み `user-agent` を使い、HTTP エラーやログイン壁を成功表示しない。Cookie の保存だけで WAF 通過や閲覧権限を保証するものではない。
+
+`narou_rs_login <作品または作者URL> --browser-token` はサイト定義の `browser_token` に従う。`script_url` / `function` を指定したサイト（ノベルアップ＋）では隔離ブラウザ内で正規 SDK を使う。`wait_for_page: true` のサイト（アルファポリス）では SDK を注入せず、対象ページの通常のブラウザ確認を使う。両方式で `cookie_name` が必要で、SDK 設定と `wait_for_page` は併用できない。SDK 方式だけ、`--port` 未指定時は空き非 0 ポートを使う。確認・ログイン後に Enter で保存し、実際の取得で有効性を確認する。CAPTCHA は手動操作が必要。
+
+Native の連続取得では `NAROU_RS_BROWSER_TOKEN=1` を指定すると、検出したブラウザ確認やログイン壁で同梱 `narou_rs_login` を呼ぶ（既定オフ、Chromium 系ブラウザが必要）。アルファポリスのページ方式は、ブラウザ接続後に発行を最大15秒待ち、対象 URL に適用される指定 Cookie が得られた場合だけ再試行する。常駐ブラウザにはせず、目次は1回、本文は各話、作者一覧はページ・ログイン ID の組み合わせにつき1回まで。保存済みアカウントの Cookie・ログイン ID・名前・順序を維持する。確認が完了しなければ従来の認証エラーで止まり、CAPTCHA の自動解読や通過保証は行わない。Worker ではブラウザを起動しない。
+一時ブラウザプロファイルは取得後に削除する。Windows などでブラウザ終了後もファイルがロックされて削除できない場合は警告し、有効なトークンの保存・再試行は続ける。取得自体に失敗した場合は元のエラーを返す。
+
+カクヨムは `narou_rs_login kakuyomu.jp --name NEXT`、または対象作品 URL の指定で `/auth/login` を開く。NEXT の有料部分にはアカウントの閲覧権も必要で、ログイン済みというだけで取得可能とは判定しない。未ログイン・権利なしでは警告付きで無料分を取得し、保存済みの話を欠く部分一覧では更新を見送って既存データを保持する。
+
+**保存形式**: `login_cookie` inventory (SQLite `app_state` / `.narou/login_cookie.yaml`) に、**1 サイト = 順序つきログイン配列** (`LoginGroup { id, site, label, cookies: [{ host, cookie }], added_at }` の JSON 配列) を `enc:v1:<nonce>:<payload>` として暗号化保存。並び順がそのまま試行順になる。鍵は `.narou/login.key` (初回作成、Unix では 0600) または `NAROU_RS_LOGIN_KEY` (base64)。在庫のキー (サイト名) を AEAD の associated data に束ねるため別サイトへの流用は不可。旧形式の平文値はそのまま読め (ホスト名で束ねた旧暗号文も可)、次回保存時にサイト単位の新形式へ移行する。
+
+**1 ログイン = 複数ホスト (取り込んだ 1 ファイル = 1 ログイン)**: ブラウザのセッションは `pixiv.net` と `www.pixiv.net` のように複数ホストにまたがるため、取得側はサイトのドメインファミリーを 1 つのログインにまとめて保存する。送信時は `merged_cookie()` が各ホストの Cookie を 1 本の `Cookie:` ヘッダに畳み、名前が衝突したときは具体的なホストを優先する。まとめ先のサイト名はサイト定義 (`webnovel/*.yaml`) のドメインで決め、定義が無ければホストを使う (親ドメインのキーは配下の定義があればそこへ寄せる)。
+
+ドメインファミリーの収集・サイト名への畳み・親ホストの検索は Public Suffix List を使い、`co.jp` のような複数ラベルの suffix を別サイトの共有範囲と誤認しない。アルファポリスの `alphapolis.co.jp` / `www.alphapolis.co.jp` は 1 サイトへまとめ、無関係な `*.co.jp` や suffix 自体は同じログインへ入れない。
+
+旧形式 (版 1 の host→cookie、版 2 のホストごとの一覧) は読み取り時に**ホストごとに並べ直してから 1 ログインへ畳み直す**ので、1 ファイル = 1 セッションのまま入る (版 2 の同じ位置は同じアカウント)。過去にホストごとに分解されたまま保存されたデータも、読み込み時に「ホストが重ならず Cookie 名も衝突しない」ログイン同士を 1 つに畳んで書き戻す。
+
+**セッション ID**: 各ログインに UUID を振り（保存値に含める）、小説レコードは `requires_login` に加えて `login_session`（成功したログインの ID）を持つ。フラグ付きの小説は次回以降その ID のログインを最初のリクエストから送るため、一覧の総当たりをしない。ID の無い旧データはストア読み込み時に採番・保存される。
+
+**試行順の使われ方**: ダウンロード時、ログイン壁 (404 / `login_pattern`) か部分一覧 (`login_partial_pattern`) のときに保存済みを**順に試す**。ログイン壁は成功した時点で、部分一覧は「欠けが消えた／取得話数が増えた」時点で打ち切る。採用したログインはその後の本文取得にも使う。`Set-Cookie` の書き戻しは、その応答で実際に送ったログインだけを更新する (別アカウントのセッションを壊さない)。
+
+ログイン画面を返す初回 GET の再利用も同じ再試行処理へ渡す。HTTP 200 のままログイン壁が残る資格情報は採用せず、資格情報が無い／全件失敗なら題名なし・0 話の小説を作らない。アルファポリスの未レンタル話は YAML が `login_partial_pattern` で示し、保存 Cookie を試した後も制限が残れば無料公開・レンタル済みの話だけを取得する。後からのレンタルは通常の更新で追加でき、保存済みの話が欠ける部分一覧では既存データを保持する。
+
+**データ管理方式 (YAML / SQLite)**: Web UI の「環境設定」→「WEB UI」タブに「データ管理方式」があり、現在のモード表示・SQLite 管理への移行・YAML 管理への復帰ができる。API は `GET/POST /api/storage/mode` (実装 `src/web/storage.rs`、`narou db export-yaml --in-place` と同じ書き出しを先に行う)。`NAROU_RS_LEGACY_YAML=1` のときは固定され、API は `locked_by_env: true` を返す。
+
+**書き出し形式**: `version`/`exported_at`/`library`/`encrypted`/`kdf`/`salt`/`payload`/`sites` を持つ YAML エンベロープ (version 3)。`narou_rs_login --export <file>` が生成し、ライブラリ外ではそれが既定の出力になる。version 2 (`credentials:` にホストごとの 1 本) と version 1 (`cookies:` のホスト→Cookie マップ) も読み取り可能。
+
+**書き出しの保護**: `--passphrase` は 8 文字以上を要求し、空文字・短すぎる値では書き出さない (取り込みは旧ファイル互換のため任意長のパスフレーズを受け付ける)。書き出しファイルは Unix では 0600 で作成し、既存のシンボリックリンクは追従しない。
+
+**ブラウザ取得**: 既定は `--remote-debugging-port=0` で起動し、`<profile>/DevToolsActivePort` と `/json/version` の WebSocket URL が起動したブラウザの port/host/path と一致することを確認してから Cookie を取得する。`--port` の明示指定や `--browser-token` の非 0 ポートでも、起動した子プロセス自身の stderr に通知された Browser エンドポイントの port/host/path と照合し、同じポートの別プロセスへ接続しない。起動通知の読み取り・接続・ハンドシェイク・送受信にはサイズと待機上限を置く。取得後は Cookie 配列を複製せずに処理し、ブラウザの終了を待ってからプロファイルを片付ける。
+
+**ヘルプ**: トップレベル一覧と `narou login -h` は実装と同期している。`-h` の `<sub>` 一覧は `list`/`import`/`export`/`rename`/`order`/`clear` を、Examples は `rename`・`order`・`clear --index` を含む主要形を、オプション一覧は `--passphrase`/`--replace`/`--clear-text`/`--name`/`--index` を表示する。
+**Web UI**: Web UI の「環境設定」→「ログイン」タブで一覧（サイト → 名前つきログイン）・取り込み（名前欄つき。空欄ならファイル名を使用）・Cookie ヘッダー直接登録（URL / ドメイン / サイト名解決・先頭の `Cookie:` 除去・形式検証・暗号化保存・マスク表示）・名前変更・並べ替え（上下ボタン）・1 件削除・サイト削除・全削除に対応する。取り込みはファイル選択（FileReader）と貼り付けの両方に対応。API: `GET /api/login`、`POST /api/login/import`、`POST /api/login/cookie`、`POST /api/login/rename`、`POST /api/login/order`、`DELETE /api/login`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}`。
 
 ---
 
-## 実装優先度
+### 32. `api` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
 
-### P0: コアパイプラインの完成
-既存9コマンドの互換性を完成させる。
+外部公開 API (`/api/v1`・`/api/v2`) の Bearer トークンを管理する。v1 の一覧・目次・本文・EPUB・MCP は v2 でも同じパス末尾・引数・出力形式で利用でき、v2 は `POST /api/v2/jobs`（取得・更新の投入）と `GET /api/v2/jobs/{id}`（状態・話数進捗・失敗理由・管理 ID と新着話の結果）を追加する。MCP は v2 と同じ面をツールとして公開し、読み取り系のツールに加えて `create_job`（投入）と `get_job_status`（状態・結果）を備える。HTTP の `/api/v2/jobs` と MCP のツールは同じアダプタを通るため、同じ要求には同じ結果が返る。stdio 版 (`narou_rs_mcp`) でも投入でき、実行は `narou web` のキューワーカーが行う（未起動なら待機のまま残る）。同じトークンで利用し、取得結果は再試行後も保持する。仕様は [`docs/external-api.md`](docs/external-api.md) を参照。
 
-| タスク | コマンド | 影響 |
-|-------|---------|------|
-| download `--force`, `--no-convert`, `--freeze` | download | DL フラグ互換 |
-| update の残互換実装 | update | Ruby版ターゲット解決・`--gl`主要挙動・`update.strong`・section hash cache 永続化・digest選択肢・差分用 cache 退避・Ctrl+C 中断・hotentry の copy/send/mail までは実装済み。hotentry 周辺の細部が残る |
-| convert send | convert | `--no-strip` まで実装済み。残りは実機 send 最終確認 |
-| download の残互換実装 | download | command 固有の欠落はほぼ解消。`mail` 系の end-to-end は `tests/mail_e2e.rs` で別途完了済み |
+| サブコマンド | 内容 |
+|---|---|
+| `create [名前]` | 新しいトークンを作る。作成したトークンを表示する (値はこの時だけ平文で出る) |
+| `list` | 保存済みトークンを名前・ID・指紋・作成日時つきで表示する |
+| `delete <ID>` | トークンを削除する。`-` や `--` から始まる ID も、そのまま指定できる |
+| `info` | 外部 API の URL・認証モード・エンドポイント一覧を表示する |
 
-### P1: 設定管理基盤
-多くのコマンドが `local_setting` / `global_setting` に依存する。
+保存先は在庫 `api_tokens` (Native は `.narou/api_tokens.yaml` / SQLite `app_state`、Worker は D1 `app_state`)。値は平文 (設定の `server-basic-auth.password` と同じ扱い) で、`external-api.require-token` (既定 true) が有効なあいだ Bearer トークンとして照合される。
 
-| タスク | 説明 |
-|-------|------|
-| `setting` コマンド | 設定の読み書き・一覧・バリデーション |
-| `default.*` / `force.*` 解決 | 設定カスケードの実装 |
-| 設定値型バリデーション | boolean/integer/float/string/directory/select/multiple |
+一覧のページ処理と目次・本文の識別子は HTTP / stdio MCP の共通サービスで解釈する。通常作品の本文キーは話番号、バーチャル小説は `メンバーID:話番号`。HTTP の `limit=all&offset=N` は N 件目以降を返し、全話取得は本文を欠落・破損のまま成功させない。入力・欠落・競合・内部障害の応答は Native／Workers で共通化している。
 
-### P2: ユーティリティコマンド
-比較的独立して実装可能。
+Cloudflare Workers では Cloudflare Zero Trust の Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`) を優先し、その資格情報が secret に入っていれば narou の Bearer トークンは求めない。Access を設定していない Worker では Bearer トークンを要求する。
 
-| コマンド | 難易度 | 依存 |
-|---------|:------:|------|
-| `help` | 低 | なし |
-| `version` | 低 | なし |
-| `folder` | 低 | なし |
-| `browser` | 低 | なし |
-| `alias` | 低 | `alias.yaml` |
-| `clean` | 低 | TOC 読み込み |
-| `csv` | 中 | DL パイプライン |
-| `inspect` | 中 | Inspector メッセージ |
-| `log` | 中 | ログシステム |
+---
 
-### P3: 端末連携
-外部ツール依存。
+### 33. `epub-order` — ✅ 完了 (narou.rs 独自, Ruby版対応外)
 
-| コマンド | 難易度 | 依存 |
-|---------|:------:|------|
-| `send` | 高 | USB マスストレージ、端末別規則 |
-| `mail` | 高 | SMTP 設定 |
-| `diff` | 中 | 外部 diff ツール、raw データ管理 |
+話順が実際に変わると、掲載順に戻した場合も含め、対象作品の更新日 (`last_update`) だけを保存日時に更新する。最新話掲載日 (`general_lastup`) は変更しない。バーチャル小説は親作品だけを更新する。同じ並びの再保存では日時を変更しない。
 
-### P4: グローバル機能
+`narou epub-order 12` で現在の並びと元の目次番号を確認し、`narou epub-order 12 3,1,2` のように元の番号を全話分、重複なく指定する。バーチャル小説も `narou epub-order vs_7 1,3,2,4` のようにメンバーをまたいで指定できる。
 
-| 機能 | 説明 |
-|------|------|
-| `--no-color` | 全コマンド対応 |
-| `--multiple` | 引数区切り `,` 対応 |
-| `--time` | 実行時間計測 |
-| `--backtrace` | 詳細エラー表示 |
-| コマンドショートカット | 1-2文字省略名 |
-| `default_args.*` | コマンド別デフォルト引数 |
+変更は次回の EPUB 生成から反映する。既存のファイルは `narou convert 12` などで再生成する。元の目次や更新順は変更しない。新着は末尾に加わる。`narou epub-order 12 --reset` で現在の目次順（バーチャル小説は現在のメンバー順）に戻す。
 
 ---
 
@@ -1342,20 +1350,3 @@ S3 の改名同期は HTTP 200 だけでコピー成功としない。完全な 
 | `:directory` | ディレクトリパス (存在チェック) | `"/path/to/dir"` |
 | `:select` | 選択肢から一つ | `device`: `kindle`, `kobo`, 等 |
 | `:multiple` | 選択肢から複数 (カンマ区切り) | `economy`: `cleanup_temp,send_delete` |
-
-### Worker の S3 ストア確認
-
-`GET /api/storage/mode` は管理方式 `sqlite` に加え、`metadata_backend=d1`、
-`illustration_backend=d1|s3`、本文用 `content_backend=d1|migrating|s3`、`content_migration_api`、`s3_required` を返す（既存の認証を適用）。
-`?probe=s3` は選択された S3 に上限 1 件の LIST を行い、`s3_list=ok|failed|not_selected`
-だけを返す。失敗は HTTP 503。キー、保存先設定、プロバイダーのエラー本文は返さない。
-HTTP 200 でも正しい `ListBucketResult` 外側要素を持たない本文は LIST 成功としない。
-CI の S3 必須配備では旧 D1 marker・未設定より挿絵の S3 指定を優先する。旧 D1 挿絵は移行・削除・代替参照しない。本文も初期化時に旧 D1 本文の有無に応じて `migrating` / `s3` へ進め、新規本文を S3 に保存する。管理・目次・設定は D1 に維持する。設定不備や S3 要求失敗で D1 へ戻さず、配備後の実 LIST 成功も要求する。
-この確認は LIST 権限・接続の確認であり、挿絵の既存データ移行や GET/PUT の検証ではない。
-
-S3 の存在確認は `GET` + `Range: bytes=0-0` を使う。GET の署名は必須ヘッダのみで、
-キャッシュが変更・除去し得る `Range` は署名対象に含めない（送信自体は維持）。
-`206` の `Content-Range` と、範囲指定が外れた `200` の `Content-Length` の両方からサイズを読む。
-保存キー・索引・GET/PUT 権限の要件は変わらず、403 を成功扱いしたり D1 に逃がしたりしない。
-Worker の未指定のテキストエラー応答には `text/plain; charset=utf-8` を付け、
-日本語のキーが文字化けしないようにする（JSON エラーの Content-Type は維持）。

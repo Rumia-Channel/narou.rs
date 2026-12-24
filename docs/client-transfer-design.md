@@ -1,6 +1,6 @@
 # 小説データ転送のクライアント主体設計
 
-状態: **別ブランチで実装・統合検証中。未リリース。** `feature-client-transfer` で作業し、版数は `0.6.6` のままとする。main/develop への統合、タグ・Release の作成は行わない。移行前の調査、実装契約、実測済みの範囲 (§16.1) を分けて記す。
+状態: **別ブランチ実装後に統合検証ツリーで確認済み（未リリース）。** 当初は `feature-client-transfer`（版数 `0.6.6` 据え置き）で main/develop 非統合のまま作業していたが、その後の全ブランチ統合ツリーでの確認結果は §16.2 に分けて記録している（タグ・Release の作成は別途判断）。移行前の調査、実装契約、元ブランチでの実測（§16.1）、統合ツリーでの確認（§16.2）を区別して記す。
 対象は Native / Workers 共通の Web UI による小説データの持ち出し・取り込み。CLI はローカル実行を維持する。
 ZIP の中身の仕様は [transfer-archive-format.md](transfer-archive-format.md)。本書は HTTP プロトコル・実行場所・保存境界の再設計である。
 
@@ -194,12 +194,12 @@ DBのrow、S3 blob、YAML/FS mirrorを同じObjectKeyの論理データへ解決
 | `POST /{s}/advance` | catalog、選択済みsnapshotを有界処理で準備する |
 | `GET /{s}` | 準備状況、総数・サイズ、失敗と期限 |
 | `GET /{s}/manifest/chunks/{n}` | snapshot 確定後の archive manifest の raw JSON バイト。最大8 MiB |
-| `GET /{s}/batches/{b}` | snapshot準備時に固定した順序・境界で最大100 file-chunkレコード、総本文8 MiB以下を返す。通常の逐次読出しに使う |
+| `GET /{s}/batches/{b}` | snapshot準備時に固定した順序・境界で最大100 file-chunkレコード、総本文8 MiB以下を返す。通常の逐次読み出しに使う |
 | `GET /{s}/files/{f}/chunks/{n}` | snapshot の個別チャンク。seek/retry 時だけ使い、通常の小ファイルごとにGETを発行しない |
-| `POST /{s}/complete` | クライアントの ZIP 出力 close 成功を受け、読出し session を終了 |
-| `POST /{s}/pause` | snapshotを保持し、新しい読出しを止める |
-| `POST /{s}/resume` | snapshotの保持を再確認して読出しを再開。出力先を失った場合は新しいZIPへ保存し直す |
-| `DELETE /{s}` | 読出しを中止し、snapshot pin と私有 stage を解放 |
+| `POST /{s}/complete` | クライアントの ZIP 出力 close 成功を受け、読み出し session を終了 |
+| `POST /{s}/pause` | snapshotを保持し、新しい読み出しを止める |
+| `POST /{s}/resume` | snapshotの保持を再確認して読み出しを再開。出力先を失った場合は新しいZIPへ保存し直す |
+| `DELETE /{s}` | 読み出しを中止し、snapshot pin と私有 stage を解放 |
 
 ファイル ID は manifest の作品順・ファイル順から再現できる連番として対応づける。HTTP 用にパス・タイトルをもう1組巨大な JSON へ複製しない。`chunk_bytes = 8 MiB - 64 KiB` を session 作成時に固定し、offset は `n * chunk_bytes`。batch の境界も同じ snapshot に固定し、同じ GET は同じレコード集合を返す。不正範囲、短い read、元データ消失を成功 EOF にしない。
 
@@ -207,17 +207,17 @@ DBのrow、S3 blob、YAML/FS mirrorを同じObjectKeyの論理データへ解決
 
 通常の `advance` は最大8 MiBのバイト処理、または100項目の制御処理で checkpoint を永続化して返す。実際の adapter の SQL / subrequest 上限が先ならさらに小さく切る。長いファイルがあっても次回の invocation から進める。
 
-8 MiB の HTTP 読出しを `AssetStore::read_range` の64 KiBごとに別の S3 GET へ変換してはならない。`read_stream_range(key, range)` を追加し、S3 は1回の Range GETを64 KiB以下のチャンクで返す。D1/SQLite は必要な chunk 行の範囲を読む。FS は seek する。SplitStore 等は同じ契約を委譲する。既存 `read_range` の64 KiB契約は変えない。
+8 MiB の HTTP 読み出しを `AssetStore::read_range` の64 KiBごとに別の S3 GET へ変換してはならない。`read_stream_range(key, range)` を追加し、S3 は1回の Range GETを64 KiB以下のチャンクで返す。D1/SQLite は必要な chunk 行の範囲を読む。FS は seek する。SplitStore 等は同じ契約を委譲する。既存 `read_range` の64 KiB契約は変えない。
 
-圧縮保存された source をチャンクごとに先頭から展開し直す二乗コストも禁止する。既存の圧縮オブジェクトだけは、初回に64 KiB以下の復号ストリームを私有 raw stage へ一度だけ保存する。この初期化単位は既存ストアの復号後上限16 MiBの1オブジェクトまでとし、その回は初期化だけで返す（同じ回にさらに8 MiBをコピーしない）。内部復号器の状態を invocation 間で永続化できないための明示的な処理予算の例外であり、HTTP本文8 MiBの上限を変更しない。初期化前にowner/参照を永続化し、完了したstageは応答消失後も再利用する。途中の初期化は安全に回収・再実行し、以後のrange読出しは通常の8 MiB単位に戻す。大きな未圧縮ファイルにはこの16 MiB上限を適用しない。
+圧縮保存された source をチャンクごとに先頭から展開し直す二乗コストも禁止する。既存の圧縮オブジェクトだけは、初回に64 KiB以下の復号ストリームを私有 raw stage へ一度だけ保存する。この初期化単位は既存ストアの復号後上限16 MiBの1オブジェクトまでとし、その回は初期化だけで返す（同じ回にさらに8 MiBをコピーしない）。内部復号器の状態を invocation 間で永続化できないための明示的な処理予算の例外であり、HTTP本文8 MiBの上限を変更しない。初期化前にowner/参照を永続化し、完了したstageは応答消失後も再利用する。途中の初期化は安全に回収・再実行し、以後のrange読み出しは通常の8 MiB単位に戻す。大きな未圧縮ファイルにはこの16 MiB上限を適用しない。
 
 挿絵索引の初回 catalog 準備も、既存の16 MiB以下のYAMLオブジェクト1個を読む内部初期化単位とする。値全体のmapや全ファイル名のsort用Vecは作らず、YAMLイベントからファイル名を私有spoolへ流し、以後は100件以下のページで検査する。この段階で画像・本文・rawを取得しない。入力・anchor投影・送信待ちpartを含む保持メタデータは24 MiB内とし、必要ならpartを5 MiBにする。parserが1個のscalarを復号する一時領域は入力上限内の別作業領域であり、保持予算と混同しない。alias展開後のspool件数・byteもメタデータのadmissionで数え、入力より小さいと仮定しない。解析・容量エラーで途中までの一覧を成功扱いせず、私有stageを回収する。
 
-**Native の authoritative Inventory commit だけの例外:** 既存の保護されたライブラリ全体の YAML / SQLite metadata（作品行、tag sequence、仮想所属、索引）の確定・undo/redo は、既存の共通ロックと原子的な公開・rollback 境界で行い、ローカル I/O が8 MiBを超える場合がある。書込み・ファイル hash / image copy の作業 buffer は64 KiB以下とし、既に Native プロセス内にある Inventory snapshot を Worker の128 MiB / portable codec の保持24 MiB保証に含めない。これは Native 全体 metadata storage / serialization の作り直しを今回の転送payload再設計へ含めないための明示的な許可であり、ライブラリ全体の `database.yaml` に新しい16 MiB上限を設けない。
+**Native の authoritative Inventory commit だけの例外:** 既存の保護されたライブラリ全体の YAML / SQLite metadata（作品行、tag sequence、バーチャル小説の所属、索引）の確定・undo/redo は、既存の共通ロックと原子的な公開・rollback 境界で行い、ローカル I/O が8 MiBを超える場合がある。書込み・ファイル hash / image copy の作業 buffer は64 KiB以下とし、既に Native プロセス内にある Inventory snapshot を Worker の128 MiB / portable codec の保持24 MiB保証に含めない。これは Native 全体 metadata storage / serialization の作り直しを今回の転送payload再設計へ含めないための明示的な許可であり、ライブラリ全体の `database.yaml` に新しい16 MiB上限を設けない。
 
 この例外を「全 physical I/O が8 MiB以下」と言い換えてはならない。HTTP request のフレーム込み8 MiB、通常の bounded data/control advance、file publication の分割、事前の個別metadata/field admission は従来どおりである。Worker/D1 と WASM に全ライブラリ・巨大cellの例外を与えず、前段の圧縮source / 索引1個の16 MiB初期化例外も拡大しない。
 
-データ本文は raw bytes とし、HTTP `Content-Encoding` 付き upload は受け付けない。レスポンスは `no-transform` を指定し、クライアントは宣言だけでなく実読出し byte を上限付きで数える。これはサーバーの ZIP 展開をなくす選択であり、高圧縮率の本文では ZIP 全体の送信より通信量が増える。転送削減は Skip・verified reuse・未確定チャンクだけの再送によって行い、「WASM 化すれば必ず送信量も減る」とは約束しない。
+データ本文は raw bytes とし、HTTP `Content-Encoding` 付き upload は受け付けない。レスポンスは `no-transform` を指定し、クライアントは宣言だけでなく実読み出し byte を上限付きで数える。これはサーバーの ZIP 展開をなくす選択であり、高圧縮率の本文では ZIP 全体の送信より通信量が増える。転送削減は Skip・verified reuse・未確定チャンクだけの再送によって行い、「WASM 化すれば必ず送信量も減る」とは約束しない。
 
 ### 6.5 wire manifest の有界 planning
 
@@ -291,12 +291,12 @@ sequenceDiagram
 6. 複数作品が同じ一瞬の状態とは保証しない。各作品は固定した版で整合し、親の所属と参照メンバー集合を固定する。親とメンバーの集合取得時は共通の順序で fence を取る。
 7. 準備完了前に ZIP の出力は開始しない。不足ファイルや容量不足を、ダウンロードの途中で初めて知らせる構成を避ける。
    prefixの列挙はcursorが尽きるまで行う。現行Workerの10,000オブジェクト/prefix相当のページ打切りを成功として流用しない。総entry上限や実行予算に達した場合は継続cursorまたは明示的エラーにし、黙ってファイルを欠落させない。
-8. WASM は manifest を増分で読み、file ID順のバッチから raw bytes を受ける。JS の8 MiB窓から64 KiBずつ渡し、必要な再読出しだけ個別chunk GETを使う。WASM は size/SHA を期待値と比較しながら Deflate し、manifest と central directory を最後に出す。
+8. WASM は manifest を増分で読み、file ID順のバッチから raw bytes を受ける。JS の8 MiB窓から64 KiBずつ渡し、必要な再読み出しだけ個別chunk GETを使う。WASM は size/SHA を期待値と比較しながら Deflate し、manifest と central directory を最後に出す。
 9. 期待 SHA を再計算値で黙って置き換えない。source や転送の破損を新しい正しい manifest として取り込まない。
 10. ZIP64 を有効にし、単一entryサイズとdirectory offsetの32 bit超過を検証する。vendor `async_zip` はstream entryでZIP64を用いるため、新exportは小容量でもZIP64になり得る。同期CLIの`zip` crateと非同期/WASMの`async_zip`を別々に検証し、大容量だけの手書き別実装は作らない。
 11. 出力先の backpressure は Worker → WASM → ファイル GET まで伝える。close 成功後のみ `complete` を送る。
 
-snapshot 作成には保存容量と I/O が必要な場合がある。これは ZIP をサーバーに生成させる理由ではなく、更新と独立した読出し・再試行を保証するためのコストである。空き容量・pin の寿命を開始前に表示する。
+snapshot 作成には保存容量と I/O が必要な場合がある。これは ZIP をサーバーに生成させる理由ではなく、更新と独立した読み出し・再試行を保証するためのコストである。空き容量・pin の寿命を開始前に表示する。
 
 ## 9. WASM とブラウザ実装の契約
 
@@ -337,7 +337,7 @@ snapshot 作成には保存容量と I/O が必要な場合がある。これは
 - identity は `(session,file,chunk_index)`。manifestは予約file IDを使う。同じsize/SHAの再送は既存receipt、違う内容は `409 chunk_conflict`。二重計上・暗黙の置換をしない。
 - 先にstageへ永続化し、実SHAを確認し、receipt・確定offset・確定prefixのSHAをCAS保存してからACK。manifestのseal、ready、completeを含む同じoperationの再送も、消失前の結果を回収できる。
 - 複数 invocation が同じ chunk を処理した場合も、採用する stage は1つ。CAS に負けた stage は回収対象にする。使用中 lease を失った処理は receipt や公開を確定できない。
-- 巨大ファイルを1 requestの finalization で読み直さない。受信時の SHA-256 状態を、採用した chunk/offset と同じ durable checkpoint に保存する。現依存の `sha2` 0.11 の `SerializableState` を使い、独自暗号実装や Rust メモリ布局の保存はしない。
+- 巨大ファイルを1 requestの finalization で読み直さない。受信時の SHA-256 状態を、採用した chunk/offset と同じ durable checkpoint に保存する。現依存の `sha2` 0.11 の `SerializableState` を使い、独自暗号実装や Rust メモリレイアウトの保存はしない。
 - hash checkpoint は server 内部情報。算法・codec 版を束ね、クライアントから受け取らない。未知の版・破損状態は該当未確定ファイルを最初から再送させ、前に verified になったファイルは保持する。
 - stageもinvocationを越えてappend/complete/abortできるportを設ける。S3は交渉したpayload長のpartと永続multipart journal、FSは確定長までのfsync/途中tailの切戻し、SQLite/D1はchunk行とCASを使う。part数等のbackend上限をcapabilitiesで先に判定する。公開 `StagedAsset` はwhole-file SHA検証とstore sealの両方の後だけ作る。
 
@@ -368,8 +368,8 @@ revisionは現状既存ではないためmigrationで追加する。SQLite/D1は
 1. mutation fenceの下で、**最初に新しいreader/writerのadmissionを閉じる**。epoch付きgateをdurableに保存してから、既存readerのdrainを始める。drain確認とgate閉鎖の間に新readerを通さない。
 2. reader leaseは30秒、進行中は10秒間隔で更新するが、**更新もadmission gateと同じCAS条件**を使う。gate閉鎖後はrenewを拒否し、旧readerを最長30秒で失効させる。HTTP内で待ち続けずstatus/advanceでdrainを進め、失効readerは次のlogical file openで中断する。
 3. FSではlease確認とopenを共有OSロック内で行う。POSIXのopen handleはrename後も旧版を読む。Windows等でopen handleがrenameを妨げた場合は予期した `novel_busy` / rollback とし、強制上書きしない。publisherは生きたOSロックを期限だけで奪わず、 `waiting_readers` / 423で保持プロセスの終了を案内する。
-   SQLite/D1の複数chunk SELECTは自動でsnapshotになると仮定しない。open時にobject generationを固定し、各chunkのSQL/読出しで同じgenerationを条件にする。canonical設置の開始でgenerationを進め、失効した旧readerは途中でもstaleとして中断する。古いchunkと新しいchunkを混ぜて成功させない。S3はopen時に解決したimmutable物理版を使う。
-4. readerがdrainしたら、record・対象ファイル・仮想所属のrevisionを再検査する。Createはtoc_url・ID・保存先prefixを予約する。
+   SQLite/D1の複数chunk SELECTは自動でsnapshotになると仮定しない。open時にobject generationを固定し、各chunkのSQL/読み出しで同じgenerationを条件にする。canonical設置の開始でgenerationを進め、失効した旧readerは途中でもstaleとして中断する。古いchunkと新しいchunkを混ぜて成功させない。S3はopen時に解決したimmutable物理版を使う。
+4. readerがdrainしたら、record・対象ファイル・バーチャル小説の所属のrevisionを再検査する。Createはtoc_url・ID・保存先prefixを予約する。
 5. 置換するファイルのpre-image、metadataのundo/new値、新規パス、設置予定fingerprintをprivate journalへ保存する。余分なファイルを触らない。shared画像poolは新規パスの削除リストへ入れない。
 6. `publishing` を保存し、有界処理でファイルを設置する。gate中の新readerは `503 novel_recovering`、競合writerは423。他作品は使える。設置前後のfingerprintも確認し、予期しないbyte変更はconflict/recovery_requiredにする。
 7. 全ファイル設置後に、record・タグ連番・親所属・作品別receipt・journal committedを確定する。DBは同一transaction/batch、YAMLは §11.3 のjournaled commitであり、同じ保証と偽らない。
@@ -384,9 +384,9 @@ Native の削除は OS lock → 実 metadata authority の順で検査し、そ�
 
 Native の source admission も、catalog 列挙・snapshot・本文 read より前に現在作品と保持 gate の namespace を検査する。旧形式の親・子 folder が別作品として登録されている場合、子を選択していない親 export へ「unknown file」として取り込まず、CLI と Web v2 の両方で衝突を解消するよう拒否する。論理 prefix だけでなく、旧 flat 配置への解決や filesystem alias による実 directory の重なりも所有境界に含める。
 
-削除前に current record または完全一致の ordinary claim から証明した folded URL を gate origin へ結び、metadata 消失後も別 identity が旧 byte を取り込まない。既に portable URI を持つ仮想親の URI は通常 metadata writer から変更・旧 URI へ巻き戻しできない。legacy 仮想 URI の初期化だけは、同じ ID・prefix・original OPEN epoch の専用 CAS で許可し、metadata commit より前に candidate origin を永続化しない。commit 後の応答消失・再起動は、実 current row と同じ legacy origin の証明で修復・収束する。
+削除前に current record または完全一致の ordinary claim から証明した folded URL を gate origin へ結び、metadata 消失後も別 identity が旧 byte を取り込まない。既に portable URI を持つバーチャル親の URI は通常 metadata writer から変更・旧 URI へ巻き戻しできない。legacy バーチャル小説 URI の初期化だけは、同じ ID・prefix・original OPEN epoch の専用 CAS で許可し、metadata commit より前に candidate origin を永続化しない。commit 後の応答消失・再起動は、実 current row と同じ legacy origin の証明で修復・収束する。
 
-未登録 prefix を whole-library backup へ含める場合も、不在を読出し許可とみなさない。保持している original lease に加え、完全一致する OPEN gate の空でない origin、現在作品・他の保持 gate との論理/実 directory の非重複、未公開 active claim がないことを実 metadata authority の下で証明する。既存ファイルを保持した paused create を除外して「成功した backup」にしてはならない。
+未登録 prefix を whole-library backup へ含める場合も、不在を読み出し許可とみなさない。保持している original lease に加え、完全一致する OPEN gate の空でない origin、現在作品・他の保持 gate との論理/実 directory の非重複、未公開 active claim がないことを実 metadata authority の下で証明する。既存ファイルを保持した paused create を除外して「成功した backup」にしてはならない。
 
 portable metadata commit と origin 更新の間で停止した場合、live `ncode == vs_ID`・同じ prefix・完全一致する `https://narou.rs/virtual/vs_ID` origin だけを readonly な検査 view で current portable URI と対応させる。global current-map の走査だけで他作品の gate を永続更新しない。変更対象の修復・削除では original OPEN epoch と OS authority を持つ同じ prefix だけを CAS 修復し、keep-files 削除も metadata DELETE より前に portable origin を残す。
 
@@ -398,7 +398,7 @@ portable metadata commit と origin 更新の間で停止した場合、live `nc
 
 writerはすべて私有stageへ書き、canonical設置だけをepochで条件付ける。FSはepoch検査とrenameを奪取不能なOSロック内、SQLite/D1は同一transactionのguard内で行う。S3はD1検査の直後にmutable keyへPUTするだけではlate completeを防げないので、以下を必須とする。
 
-- 本文の既存immutable版とwrite-once画像poolはその参照を使う。残るmutableなS3旧配置への新規書込みはimmutable物理版へ行い、logical key→物理版の参照だけをDB transaction / YAML journalで公開する。既存配置は旧データ読出し用に残し、書込みfallbackにはしない。
+- 本文の既存immutable版とwrite-once画像poolはその参照を使う。残るmutableなS3旧配置への新規書込みはimmutable物理版へ行い、logical key→物理版の参照だけをDB transaction / YAML journalで公開する。既存配置は旧データ読み出し用に残し、書込みfallbackにはしない。
 - epochを失ったmultipart completeが遅れて成功しても、公開参照を変更できずorphanになる。全S3 writerをこの境界に移し、事後fingerprintだけでTOCTOUを解消したことにしない。
 - seal時の実SHAとhash名画像の名前を照合する。poolは条件付きPUT（`If-None-Match: *`）/completeでwrite-onceを強制し、既存なら検証済み同一byteだけreuseする。不一致・破損・条件付き書込み非対応は明示的エラーで、通常PUTへfallbackしない。rollbackでpool自体は削除しない。
 
@@ -443,7 +443,7 @@ CLI の ZIP 取り込みは従来の `sqlite.mirror-files=false` 拒否を維持
 - `reuse` の問い合わせは認証済みライブラリの選択範囲だけ。共有 pool を任意 hash で探す存在確認 API を作らない。再利用参照も公開まで pin する。
 - 圧縮率だけの一律拒否はしない。正常な HTML / 本文も高圧縮率になる。宣言と実サイズの一致、容量予告、処理予算、取消、メタデータの有限予算で ZIP bomb に対処する。
 - status/progress は ID/数/byte と安全な表示文字列だけ。Cookie、session secret、保存鍵、署名 URL をログに載せない。
-- 制御 fetch は同一 origin・認証付き、redirect を成功として扱わない。Access の HTML、認証リダイレクト、413 の HTML を JSON として処理しない。error body の読出しは先頭16 KiBまでに限る。
+- 制御 fetch は同一 origin・認証付き、redirect を成功として扱わない。Access の HTML、認証リダイレクト、413 の HTML を JSON として処理しない。error body の読み出しは先頭16 KiBまでに限る。
 
 | 検出 | UI の扱い |
 |---|---|
@@ -507,10 +507,10 @@ export/import の shared core、raw-to-store 変換、publication を HTTP handl
 
 | 検証対象 | シナリオと成功条件 |
 |---|---|
-| 報告された合計サイズ | 168作品、展開後合計1 GiB以上。Nativeのcompleteではraw・本文を含めて全SHAを一致させ、runtimeでは表示した投影集合だけで一致させる。512 MiB付近で止まらない |
+| 報告された合計サイズ | 168 作品、展開後合計1 GiB以上。Nativeのcompleteではraw・本文を含めて全SHAを一致させ、runtimeでは表示した投影集合だけで一致させる。512 MiB付近で止まらない |
 | 413の実経路 | 前段を1リクエスト10 MiBに制限したHTTP fixture経由で、100 MB超のZIPを実ブラウザから取り込む。全制御/バイナリ要求が交渉上限以下。provider本番とは区別する |
 | 単一大容量 | 256 MiB超、さらに4 GiB超の単一entryとdirectory offset超過を生成可能なディスクfixtureで確認。ZIP64中央索引とCRC/SHAまで照合 |
-| WASMの実使用 | Firefox / Chromiumで配布artifactを読み、実WASMの実行・entry読出しを観測。通信ログに旧ZIP endpoint、`application/zip` upload、Base64 data frameがない |
+| WASMの実使用 | Firefox / Chromiumで配布artifactを読み、実WASMの実行・entry読み出しを観測。通信ログに旧 ZIP endpoint、`application/zip` upload、Base64 data frameがない |
 | 独立reader | 小容量は既存CLI/旧fixtureと互換。大容量はCLIと別実装ZIP readerで全entryを照合。WASM自身だけのroundtripで完了にしない |
 | メモリと停止伝播 | Wasm linear memoryとJS側bufferを別計測。遅い保存先/送信先でreadが停止し、総ファイル数・本文量に比例してbyte bufferが増えない |
 | Worker予算 | 実workerdで複数request・別isolate/再起動を跨ぐ。CPU/128 MB/SQL/subrequest予算を満たし、次chunkを確定できる |
@@ -527,7 +527,7 @@ export/import の shared core、raw-to-store 変換、publication を HTTP handl
 | gate/epochの競争 | admission閉鎖とdrainの隙間、期限切れreader、停止したFS writer、遅れたS3 completeを故障注入。新旧混在の成功応答・失効ownerのcanonical変更がない |
 | 保存方針の投影 | Nativeの完全ZIPをWorkerへ取り込み、raw除外の事前表示/未確認時の本文PUTゼロ/確認後の必要データ保存/原本ZIP不変を確認。旧本文履歴を誤除外しない |
 | role別の通信ゼロ | YAML/SQLite/D1各保存先でruntime/completeを比較。runtimeのraw・確認済み生成物、未選択履歴についてdata GET/PUTとserver stage生成がゼロ。本文・設定・挿絵索引・unknownは保持。rawをbodyと偽装した直接API要求は拒否 |
-| 論理データの重複排除 | 同じ本文がDBとFS mirrorに存在しても1file/1payload。DB本体やWALを送らず、mirror出力方針と通信選別を混同しない。除外対象はsnapshot準備でも実バイトを読まない |
+| 論理データの重複排除 | 同じ本文がDBとFS mirrorに存在しても1 file/1payload。DB本体やWALを送らず、mirror出力方針と通信選別を混同しない。除外対象はsnapshot準備でも実バイトを読まない |
 | タグ・所属の並行変更 | 別作品のタグ連番、親所属、属性を同時変更。rollbackで他操作を消さず、最終 metadata とreceiptが同じ境界 |
 | 消失と取消 | tab/Worker/process/isolateを止め、sessionとpublicationを復旧。完了作品は残り、未公開分は再開/回収、MemoryPermitは解放 |
 | GCとの競合 | 長い転送、無活動期限、lease喪失、失敗したDELETE。使用中/pre-image/現行/共有poolを誤削除せず、orphanは回収される |
@@ -535,7 +535,7 @@ export/import の shared core、raw-to-store 変換、publication を HTTP handl
 | Native保存方式 | YAML、SQLite+mirror、DB-only、S3挿絵で実CLI/Webを動かす。Web v2のmirror=false import/exportと、CLIの既存制約を分けて確認。既存のescaped folderとユーザー編集を保持 |
 | Worker保存方式 | 実workerdのD1+S3 fixture。dedup poolのみの挿絵、旧D1本文、内容codec、S3停止を含める。fail closedを維持 |
 | ブラウザ保存 | Chromium FSA、Firefox SW、可能な環境のSafariで操作。user activation、disk/quota不足、cancel、SW更新、HTML認証応答、保存完了表示を確認 |
-| 配布と旧タブ | clean buildされたNative通常/GPL/Worker assetsでWASM MIME/hash/ABIを検査。stale glue/WASM/SW・欠落artifact・旧サーバーで旧ZIP経路に戻らない |
+| 配布と旧タブ | clean buildされたNative通常/GPL/Worker assetsでWASM MIME/hash/ABIを検査。stale glue/WASM/SW・欠落artifact・旧サーバーで旧 ZIP 経路に戻らない |
 | 認証 | Native loopback/Basic/internal token/Origin、Worker Cookie/Access、期限切れ認証、reader worker拒否。認証前に本文を受信しない |
 
 CI は core・adapter・WASM 単体に加え、**生成済み配布assetsを使う実ブラウザ E2E**を必須 gate にする。対応していない環境の検証は明示し、実施していない browser/provider の成功を記載しない。
@@ -554,19 +554,19 @@ CI は core・adapter・WASM 単体に加え、**生成済み配布assetsを使�
 | SW の長い確認待ち | 修正前は、最初の write 前に6分待つと、queue の0/1のどちらでも0 byteの保存と次の write の待機が発生。修正後の実 Firefox では、最初の byte 前に6分待つ場合と、64 KiB出力後に6分止める場合の両方で1 MiBを保存し、独立したSHA-256を一致させた |
 | 消費者回帰 | `tests/transfer_streaming.test.mjs` は37件成功。SWの確認待ち・中継状態消失・EOF/heartbeat競合に加え、412→423→412の再照合、ACK消失後の同じfingerprintの再送、6試行後も未確定操作を保持する回帰を確認。再試行上限の423でreceiptを消す経路も修正前の失敗・修正後の成功を確認 |
 | 配布 artifact の契約 | `tests/transfer_artifacts.test.mjs` は12件成功。欠落・hash/URL不整合・worker依存・lean依存境界を検査 |
-| workerd/D1 の故障契約 | `worker_entry/tests/transfer.mjs` は終了コード0。ACK再送・再起動再開・部分batch/SHA不一致・仮想メンバー消失時のplan競合・全pin確定までのgate保持・旧epoch解放拒否を確認。50,000件の挿絵索引と、12 MiB YAML / 3 MiB scalar / 18 MiB escaped JSON の実処理で、D1 fragmentは32 KiB以下、測定したWASM領域は112 MiB未満。S3・一般Web契約とは別検証 |
-| Native Firefox の大容量往復 | 実配布WASMで168作品を選び、346file / 4224 MiBをZIP保存。128 MiBと4 GiB+17byteの利用者fileを保持し、raw 4file / 1027 MiBはsnapshot前に除外。出力途中で一時停止し同じsessionから保存し直した138,536,498byteのZIPを独立readerで全347entryのCRC/SHA/size照合後、実UIからYAMLとSQLite DB-onlyへ各168作品を公開。両保存先の大容量実体と完了receiptまで一致し、DB-onlyに小説mirrorは無い。全20,236要求の記録打切り0・413/過大拒否/旧ZIP endpoint各0、最大upload 8,323,449byte、最大response 8,323,297byte |
-| Firefox の取込中断再開 | 実ZIPを実UIから取り込み、YAML・SQLite DB-onlyの両方で同じsessionの一時停止・再開後に168作品を公開。SQLiteは8,512,323byte確定で停止し、19,083,302byte確定後に公開。canonical全346file・18,894,138byteのSHA/size/実体generationと168件のcommitted/created receiptを独立照合。別sessionの実UI破棄もquery操作IDのDELETEが200となり、公開済み346参照・168作品を保持した。全6684要求の記録打切り/413/旧ZIP経路/過大拒否は0、最大upload8,323,449byte。以前のSQLite試験失敗とは別の成功実測 |
-| Native の実 HTTP 回帰 | 168作品のruntime/complete選別とYAML公開receipt、6 MiB題名、親子namespace重なり、SQLite DB-onlyの公開・完了receipt・再書き出しが成功。SQLite利用不可の501拒否と、normal/admin双方のquery操作IDによるYAML/SQLite破棄も成功。旧JSON呼出しを移行した158作品の往復を再実行し成功。転送library44件とmigration4件も成功。SQLiteの既存76件では共有canonical blobの保持・最後の参照解除時の回収を確認 |
-| Native の取得・コマンド回帰 | commands 108件、実SQLite CLI 3件、SQLite object-store 38件、実HTTP Cookieを含む取得8suite・40件が成功。追加のlegacy cache・中止・設定競合・S3論理alias・v8移行・CLI転送・仮想小説・大metadataの8suiteは修正後に各対象を実行し計40件成功（browser fixture 1件は明示実行用）。仮想原点のlibrary回帰50件も成功。最新workspace全体の成功とは扱わない |
-| Chromium の実保存 picker | 実ネイティブ保存ダイアログで168作品・346fileを通常2回保存し、全347entryのCRC/SHA/sizeを独立照合。別試験ではZIP sink83byteで一時停止し、未完成fileは0byte・成功表示なし。同じsnapshot/sessionを新しいpicker・別fileへ再開し、17,935,010byteの完成ZIPを全entry照合。全3546要求で413・旧ZIP経路・除外fileの通信は0。既存ZIPへの追記ではない |
-| Cloudflare の隔離 fixture | 268115eの隔離CI44013246489でmetadata全3・publication全9・gates全2scenarioと各cleanup jobが成功。要求数275 / 520 / 1073、WASM高水位34,930,688 / 34,930,688 / 26,607,616byte。各isolateの上限134,217,728byte、既存の全14assertion・時間/通信予算を維持。primary marker・tail接続連続性・sampling・異常outcomeの厳格検査も通過し、本番配備はしていない |
-| Worker の一般契約・S3 | 268115eのCIで一般Web・仮想小説・作者・転送契約とproduction release artifactが成功。8f722の取消契約を含むローカルLTO無効の実S3 lifecycleも終了コード0。500挿絵、16 MiB超64frame animationのmultipart保存とbyte一致export、EPUBのalpha/表示時間、実RangeのEOF前キャンセル・上流切断・admission解放が成功。4096²/6000²画像の658²表紙もpixel/alpha一致、WASM高水位54,067,200byte（JS heap別）。終端回収・同job旧token・旧origin拒否、取消6条件の元予約保持と完全回収、1685話/17目次ページの予算継続・既取得本文の再取得なし・完全EPUB、規則のhot reloadまで成功。最新production profileの成功とは扱わない |
-| Worker の実強制終了復旧 | 47232fのfixtureを実workerdで実行し終了コード0。original ID/generation/prefix/epochとplanned checkpointを保ったまま3回だけ回復し、business attemptsは0のまま。失効させるのはjob leaseだけで、強制終了したreaderの30秒leaseは自然失効を待ち、元予約を保持したclosed cleanupから回収。既存の60秒待機上限・回復予算・TTLは変更せず、同サイトの待機作品が再開。900話では実際のcursor進行だけで回復予算を戻し、既取得話の再取得なしで完全EPUBまで成功 |
-| Worker 配信readerの現行回帰 | 現行artifactで実workerdの38/38条件が成功。画像なし・同じ欠落画像の両205話で本文取得は各205回、画像probeは0/1回。初読のS3破損・参照の差替え/削除を拒否し、管理認証・偽造制御・closed/replaced gate・EOF/取消・仮想小説・HEAD・writer並行を確認。全1275 S3要求でD1 source書込試行0、S3 source書込0。ローカルrelease/LTO無効の検証であり、本番配備ではない |
+| workerd/D1 の故障契約 | `worker_entry/tests/transfer.mjs` は終了コード0。ACK再送・再起動再開・部分batch/SHA不一致・バーチャル小説メンバー消失時のplan競合・全pin確定までのgate保持・旧epoch解放拒否を確認。50,000件の挿絵索引と、12 MiB YAML / 3 MiB scalar / 18 MiB escaped JSON の実処理で、D1 fragmentは32 KiB以下、測定したWASM領域は112 MiB未満。S3・一般Web契約とは別検証 |
+| Native Firefox の大容量往復 | 実配布 WASM で 168 作品を選び、346 file / 4,224 MiB を ZIP 保存。128 MiB と 4 GiB+17 byte の利用者 file を保持し、raw 4 file / 1,027 MiB は snapshot 前に除外。出力途中で一時停止し同じ session から保存し直した 138,536,498 byte の ZIP を独立 reader で全 347 entry の CRC/SHA/size 照合後、実 UI から YAML と SQLite DB-only へ各 168 作品を公開。両保存先の大容量実体と完了 receipt まで一致し、DB-only に小説 mirror は無い。全 20,236 要求の記録打切り 0・413 / 過大拒否 / 旧 ZIP endpoint 各 0、最大 upload 8,323,449 byte、最大 response 8,323,297 byte |
+| Firefox の取込中断再開 | 実 ZIP を実 UI から取り込み、YAML・SQLite DB-only の両方で同じ session の一時停止・再開後に 168 作品を公開。SQLite は 8,512,323 byte 確定で停止し、19,083,302 byte 確定後に公開。canonical 全 346 file・18,894,138 byte の SHA/size/実体 generation と 168 件の committed/created receipt を独立照合。別 session の実 UI 破棄も query 操作 ID の DELETE が 200 となり、公開済み 346 参照・168 作品を保持した。全 6,684 要求の記録打切り / 413 / 旧 ZIP 経路 / 過大拒否は 0、最大 upload 8,323,449 byte。以前の SQLite 試験失敗とは別の成功実測 |
+| Native の実 HTTP 回帰 | 168 作品のruntime/complete選別とYAML公開receipt、6 MiB題名、親子namespace重なり、SQLite DB-onlyの公開・完了receipt・再書き出しが成功。SQLite利用不可の501拒否と、normal/admin双方のquery操作IDによるYAML/SQLite破棄も成功。旧JSON呼出しを移行した158作品の往復を再実行し成功。転送library44件とmigration4件も成功。SQLiteの既存76件では共有canonical blobの保持・最後の参照解除時の回収を確認 |
+| Native の取得・コマンド回帰 | commands 108件、実SQLite CLI 3件、SQLite object-store 38件、実HTTP Cookieを含む取得8suite・40件が成功。追加のlegacy cache・中止・設定競合・S3論理alias・v8移行・CLI転送・バーチャル小説・大metadataの8suiteは修正後に各対象を実行し計40件成功（browser fixture 1件は明示実行用）。バーチャル小説の原点のlibrary回帰50件も成功。最新workspace全体の成功とは扱わない |
+| Chromium の実保存 picker | 実ネイティブ保存ダイアログで 168 作品・346 file を通常 2 回保存し、全 347 entry の CRC/SHA/size を独立照合。別試験では ZIP sink 83 byte で一時停止し、未完成 file は 0 byte・成功表示なし。同じ snapshot/session を新しい picker・別 file へ再開し、17,935,010 byte の完成 ZIP を全 entry 照合。全 3,546 要求で 413・旧 ZIP 経路・除外 file の通信は 0。既存 ZIP への追記ではない |
+| Cloudflare の隔離 fixture | 268115eの隔離CI 44013246489でmetadata全3・publication全9・gates全2scenarioと各cleanup jobが成功。要求数275 / 520 / 1073、WASM高水位34,930,688 / 34,930,688 / 26,607,616 byte。各isolateの上限134,217,728 byte、既存の全 14 assertion・時間/通信予算を維持。primary marker・tail接続連続性・sampling・異常outcomeの厳格検査も通過し、本番配備はしていない |
+| Worker の一般契約・S3 | 268115e の CIで一般Web・バーチャル小説・作者・転送契約とproduction release artifactが成功。8f722 の取消契約を含むローカルLTO無効の実S3 lifecycleも終了コード0。500挿絵、16 MiB超64 frame animationのmultipart保存とbyte一致export、EPUBのalpha/表示時間、実RangeのEOF前キャンセル・上流切断・admission解放が成功。4096²/6000²画像の658²表紙もpixel/alpha一致、WASM高水位54,067,200 byte（JS heap別）。終端回収・同job旧token・旧origin拒否、取消6条件の元予約保持と完全回収、1,685 話/17 目次ページの予算継続・既取得本文の再取得なし・完全EPUB、規則のhot reloadまで成功。最新production profileの成功とは扱わない |
+| Worker の実強制終了復旧 | 47232f の fixtureを実workerdで実行し終了コード0。original ID/generation/prefix/epochとplanned checkpointを保ったまま3回だけ回復し、business attemptsは0のまま。失効させるのはjob leaseだけで、強制終了したreaderの30秒leaseは自然失効を待ち、元予約を保持したclosed cleanupから回収。既存の60秒待機上限・回復予算・TTLは変更せず、同サイトの待機作品が再開。900話では実際のcursor進行だけで回復予算を戻し、既取得話の再取得なしで完全EPUBまで成功 |
+| Worker 配信readerの現行回帰 | 現行artifactで実workerdの38/38条件が成功。画像なし・同じ欠落画像の両205話で本文取得は各205回、画像probeは0/1回。初読のS3破損・参照の差替え/削除を拒否し、管理認証・偽造制御・closed/replaced gate・EOF/取消・バーチャル小説・HEAD・writer並行を確認。全1,275 S3 要求でD1 source書込試行0、S3 source書込0。ローカルrelease/LTO無効の検証であり、本番配備ではない |
 | Rust の全 target / feature | readerとlease-aware指紋照合を含む `cargo clippy --workspace --all-targets --all-features -- -D warnings` はexit 0。Native reader回帰7件、本文snapshot回帰14件も成功。vendored dependency とnative host用Worker manifestの既存警告は別途表示される。最新workspace全テストの成功とは区別する |
 
-最新Native全CLI、新しいLinux CI browser gate、後続修正を含むproduction profileの全体CIは、まだ完了として記載しない。readerの旧35/38実行で見つかった本文二重取得・初読破損の見逃しは、検証済みstream・同じleaseの指紋照合へ接続し直し、上記38/38で修正を確認した。Nativeの168作品・4 GiB超entryの実Firefox往復、Chromium実picker保存、隔離providerの128 MiB試験、ローカルS3の全lifecycleと実強制終了復旧は上表の範囲で確認済み。新しいCI gateは17 MiB利用者fileで配布UI/WASMの書出し・独立ZIP検証・YAML/DB-only取込を行う構成だが、268115eのNative全suiteが先に失敗し未実行。ローカルの新規Selenium Firefoxはheadless・headed双方で起動途中exit 1・registry初期化エラーとなったため、既存の実Firefox操作成功とは区別する。17 MiB smokeを4 GiBの実測とは扱わない。以前の `Array buffer allocation failed` は、テストhelperのpath上書きによりNodeが巨大な失敗差分を生成した箇所で発生したもので、Worker OOMの証拠には数えない。
+最新Native全CLI、新しいLinux CI browser gate、後続修正を含むproduction profileの全体CIは、まだ完了として記載しない。readerの旧35/38実行で見つかった本文二重取得・初読破損の見逃しは、検証済みstream・同じleaseの指紋照合へ接続し直し、上記38/38で修正を確認した。Nativeの168 作品・4 GiB超entryの実Firefox往復、Chromium実picker保存、隔離providerの128 MiB試験、ローカルS3の全lifecycleと実強制終了復旧は上表の範囲で確認済み。新しいCI gateは17 MiB 利用者 fileで配布UI/WASMの書出し・独立ZIP検証・YAML/DB-only取込を行う構成だが、268115eのNative全suiteが先に失敗し未実行。ローカルの新規Selenium Firefoxはheadless・headed双方で起動途中exit 1・registry初期化エラーとなったため、既存の実Firefox操作成功とは区別する。17 MiB smokeを4 GiBの実測とは扱わない。以前の `Array buffer allocation failed` は、テストhelperのpath上書きによりNodeが巨大な失敗差分を生成した箇所で発生したもので、Worker OOMの証拠には数えない。
 
 隔離 CI の WebSocket 監視は切断時にイベントを再取得できないため、fixture 専用の Tail Worker で実行証跡を専用 D1 に保存する。HTTP 試行ごとの連番・実行結果・ステータスだけを照合し、再送前の試行も、欠落・不一致・異常終了なら失敗とする。fixture Worker は応答へ `x-test-transfer-dispatched` を付け、証跡必須は Worker が応答を生成した試行 (dispatched) に限る。edge が worker へ届かず生成した応答 (route 未収束の 404 等、cf-ray あり・dispatched 印なし) と、応答を受け取らなかった試行は、正当に証跡を持たないため失敗ではなく `transfer_trace_gaps` として記録する。ただし dispatched 印のない応答に証跡がある場合は矛盾として失敗させる。Tail Worker は外部公開せず、テスト終了時に D1 とともに削除する。実 D1 では `metadata` と 33 作品の `gates` が進行中に 55 分を超えたため、判定条件は変えず、ケース実行の上限を 75 分 (job 上限 85 分未満、cleanup の余裕を残す) とする。
 
@@ -581,11 +581,11 @@ CI は core・adapter・WASM 単体に加え、**生成済み配布assetsを使�
 | Native startup backup | 16件成功 |
 | JavaScript 消費者・artifact | 49件成功 |
 | Worker 設定生成 | request signal 有効化後の54件成功 |
-| Worker 取得レーン・配信 | artifact `8495875855d2` で10/10・38/38成功。配信は1275 S3要求、D1 source書込0 |
-| Worker 強制終了復旧・一般契約 | 同artifactで元の作成識別子・自然なreader失効を保つ3回復旧と900話の継続が成功。一般Web・作者・仮想小説・転送の全フェーズも終了コード0 |
-| 配布 codec とビルド | `c839d49e36ce` / ABI 2 を再生成・lean検証。実codecは37,764,424byte metadata、18,350,080byte heap、read/write最大64KiBで成功。Worker release/wasm-opt・Native bin/browser fixtureもビルド成功 |
-| Native 実Firefox + 10MiB gateway | `c839d49e36ce`で168作品・17,935,008byte ZIPを独立CRC/SHA照合後、YAMLとSQLite DB-onlyへ各168作品を公開。保存実体・receiptも一致。全13,979要求で413・旧ZIP endpoint・過大拒否・記録打切り0。最大upload8,323,449byte、最大transfer response8,323,297byte |
-| Worker S3全lifecycle | 最終artifact `c839d49e36ce`で終了コード0。上流ヘッダ前・本文途中の実service-dispatch取消、元readerの自然失効、500画像・64frameのalpha/timing、1685話/17目次ページの再取得なし継続、取消6条件・旧token/旧origin拒否を確認。Wasm高水位54,591,488byte（JS heap除外） |
+| Worker 取得レーン・配信 | artifact `8495875855d2` で10/10・38/38成功。配信は1,275 S3 要求、D1 source書込0 |
+| Worker 強制終了復旧・一般契約 | 同artifactで元の作成識別子・自然なreader失効を保つ3回復旧と900話の継続が成功。一般Web・作者・バーチャル小説・転送の全フェーズも終了コード0 |
+| 配布 codec とビルド | `c839d49e36ce` / ABI 2 を再生成・lean 検証。実 codec は 37,764,424 byte metadata、18,350,080 byte heap、read/write 最大 64 KiB で成功。Worker release/wasm-opt・Native bin/browser fixture もビルド成功 |
+| Native 実Firefox + 10 MiB gateway | `c839d49e36ce`で168 作品・17,935,008 byte ZIPを独立CRC/SHA照合後、YAMLとSQLite DB-onlyへ各168 作品を公開。保存実体・receiptも一致。全13,979 要求で413・旧 ZIP endpoint・過大拒否・記録打切り0。最大 upload 8,323,449 byte、最大 transfer response 8,323,297 byte |
+| Worker S3 全 lifecycle | 最終 artifact `c839d49e36ce` で終了コード 0。上流ヘッダ前・本文途中の実 service-dispatch 取消、元 reader の自然失効、500 画像・64 frame の alpha/timing、1,685 話 / 17 目次ページの再取得なし継続、取消 6 条件・旧 token / 旧 origin 拒否を確認。Wasm 高水位 54,591,488 byte（JS heap 除外） |
 
 `cargo clippy --workspace --all-targets --all-features -- -D warnings` も成功した。vendored `async_zip` の警告は残る。別途実行した Worker wasm の厳格 Clippy は91件の既存 lint で未通過であり、成功扱いしない。CI の wasm gate は core / Worker の `cargo check` である。
 
@@ -595,7 +595,7 @@ S3中断fixtureは通知前に共有Promise参照を消す自己デッドロッ�
 
 統合コミット `36ab9ce` の [Native CI](https://github.com/Rumia-Channel/narou.rs/actions/runs/44150552490) はテスト・Clippy の後、公開 rustdoc の2リンクで停止し、後続のLinux実ブラウザには進まなかった。[Cloudflare隔離CI](https://github.com/Rumia-Channel/narou.rs/actions/runs/44150552508) は publication / gates で `ECONNRESET`、metadata は3シナリオ完走後も tail 途絶のため失敗した。これはOOMが観測された結果ではない。tail切断や異常outcomeの時点で試験子プロセスを停止し、最初の失敗理由を返す。監視の欠落を許容したり、通信断を成功として扱ったりしない。
 
-取込の計画は検証済み断片からURLと題名の表示分だけを読み、通常作品は空の仮想メンバー工程を省く。作品メタデータの全読み出しは gate close と commit に限定する。公開直前に書誌断片が欠けた場合、セッションをいきなり終端失敗にせず、その作品を巻き戻して失敗を報告する。取消・回復も保存済みの公開仕様とバックエンドの巻き戻し記録を使うため、欠けた断片を必要としない。確定印・所有権・本来の題名の保持は変更しない。
+取込の計画は検証済み断片からURLと題名の表示分だけを読み、通常作品は空のバーチャル小説メンバー工程を省く。作品メタデータの全読み出しは gate close と commit に限定する。公開直前に書誌断片が欠けた場合、セッションをいきなり終端失敗にせず、その作品を巻き戻して失敗を報告する。取消・回復も保存済みの公開仕様とバックエンドの巻き戻し記録を使うため、欠けた断片を必要としない。確定印・所有権・本来の題名の保持は変更しない。
 
 巻き戻し完了時は永続 `rolled_back` receipt を記録し、`/plan` に元の操作・失敗理由・確定ファイル0件を返す。未公開の新規IDは返さず、上書きでは既存作品IDを保持する。UIはreceiptを計画上の操作より優先するため、巻き戻しを新規・上書き成功に計上しない。永続的な公開確定印があれば既存の成功receiptを保持する。
 

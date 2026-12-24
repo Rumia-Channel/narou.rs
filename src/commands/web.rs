@@ -963,11 +963,11 @@ fn watch_server_settings(state: narou_rs::web::AppState) -> tokio::task::JoinHan
                         state.apply_server_security(&security);
                         state
                             .push_server
-                            .broadcast_echo("server-* 設定を再適用しました", "stdout");
+                            .broadcast_echo("サーバー設定を再適用しました", "stdout");
                     }
                 }
                 Err(error) => {
-                    tracing::warn!("server 設定の再読み込みに失敗しました: {error}");
+                    tracing::warn!("サーバー設定の再読み込みに失敗しました: {error}");
                 }
             }
 

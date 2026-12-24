@@ -1,6 +1,6 @@
 # ブラウザ側 AozoraEpub3_Lite 変換 設計案 (opt-in S3 直接取得)
 
-日付: 2026-12-22 / 状態: **narou.rs 側実装済み (全ソースレーン・schema 3)** (現行契約は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) が正。以下の設計記述は経緯で、現行実装は cached converted_text だけでなく未変換/keep-txt off・独自 EPUB 順・仮想小説もブラウザ wasm で本文レンダリングする。単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Dantalian 側 UI 組み込みは同指示書に従い別途)
+日付: 2026-12-22 / 状態: **narou.rs 側実装済み (全ソースレーン・schema 3)** (現行契約は [browser-epub-api.md](browser-epub-api.md) と [dantalian-worker-handoff.md](dantalian-worker-handoff.md) が正。以下の設計記述は経緯で、現行実装は cached converted_text だけでなく未変換/keep-txt off・独自 EPUB 順・バーチャル小説もブラウザ wasm で本文レンダリングする。単一 GET plan に入力 presigned URL を含め、/api/v1・/api/v2・/api/read/v1 に公開。Dantalian 側 UI 組み込みは同引き継ぎガイドに従い別途)
 
 ## 1. 結論
 
@@ -10,7 +10,7 @@
   Web UI の既存 EPUB ダウンロードや定期更新・キュー変換ジョブは従来どおり
   Worker が生成する (必要なら Dantalian 等のクライアントが plan/wasm を使う)。
 - cached `converted_text` (`novel.txt`) は任意の高速経路。未変換・
-  `convert.keep-txt=false`・独自 EPUB 順・仮想小説も、TOC/本文/設定を入力に
+  `convert.keep-txt=false`・独自 EPUB 順・バーチャル小説も、TOC/本文/設定を入力に
   wasm が本文レンダリングから EPUB 構築まで実行する。
 - Worker が担うのは認証、変換入力とスナップショットの確定、短期 presigned
   **GET** URL の発行、ソース plan の検証/参照画像探索のための入力読み出し。
@@ -63,6 +63,8 @@ Worker の EPUB 応答は `worker_entry/src/epub_stream.rs` が担当する。
   ここを分けないと Worker とブラウザで出力が drift する。
 
 ## 4. アーキテクチャ
+
+> ※ 初期設計案。現行仕様は単一の `GET .../browser-epub/plan` に presigned GET URL を含める構成であり、`POST .../plan` + `POST .../inputs` の 2 段階 API は廃止されている。最新契約は [browser-epub-api.md](browser-epub-api.md) を参照。
 
 ```
 Web UI (メインスレッド)
@@ -152,6 +154,8 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
 
 ## 5. セキュリティ境界 (重要)
 
+> ※ 初期設計案。既定 `off`・ページ単位発行等の記述は検討時点のもので、現行仕様（グローバル設定 `convert.browser-epub` 既定 `true`、単一 `GET .../plan`、URL TTL 300 秒など）は [browser-epub-api.md](browser-epub-api.md) を参照。
+
 現行の [client-transfer-design.md](client-transfer-design.md) §3 は
 「ブラウザに S3 鍵、物理 ObjectKey、D1 ID、native パスを渡さない。任意の S3 に
 対する CORS 設定や presigned PUT を必須にしない」を境界にしている。
@@ -163,7 +167,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
   その1オブジェクトを取得できる。緩和策:
   - exact-key・GET/HEAD のみ、短 TTL、ページ単位・必要時発行、plan 外の
     キーは署名しない。
-  - URL・署名をログ、エラーメッセージ、Referer、分析に載せない。
+  - URL・署名をログ、エラーメッセージ、Referer、アクセス解析（analytics）に載せない。
   - 認証・csrf・グローバル設定を URL 発行のたびに確認。設定を off に
     戻しても既発行 URL は TTL まで有効 (完全即時失効はできない) ため、
     TTL は短く既定 60 秒、最大 120 秒程度に固定する。
@@ -171,7 +175,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
     パスからそれらが見える。content blob キーは不透明な nonce、挿絵は
     hash 名だが、この点は「ブラウザに物理キーを見せない」原則との意図的な
     トレードオフとして管理者に明示する。
-- バケットは private のまま。必要な CORS の例 (値は自部署の exact origin):
+- バケットは private のまま。必要な CORS の例 (値は自身の配備環境の exact origin):
   ```json
   [{
     "AllowedOrigins": ["https://narou.example.com"],
@@ -192,7 +196,7 @@ Worker: レコード/設定/変換テキスト/挿絵一覧を確定
 
 ## 6. Dantalian の S3 直送方式との関係 (採用可能)
 
-Dantalian (`C:/Users/rumia/Desktop/APP/Rust/Dantalian`) は同じ
+Dantalian は同じ
 Cloudflare Workers + Wasabi (S3 互換) 構成で、**ブラウザと S3 の直接送受信 +
 Worker は署名・セッション・finalize だけ**という方式を既に実装している。
 今回のブラウザ EPUB 変換にその接続方式をそのまま採れる。確認した実装:
@@ -274,6 +278,8 @@ Phase 2 は「Dantalian の presigned multipart 方式」を保存に取り込�
 
 ## 8. 設定とフォールバック
 
+> ※ 初期設計案。現行仕様は [browser-epub-api.md](browser-epub-api.md) を参照（設定キーは `convert.browser-epub`、既定 `true`、`converted_text` 未キャッシュや独自 EPUB 順・バーチャル小説も対象）。
+
 - グローバル設定 (管理者/配備単位) を提案:
   - `convert.browser-epub.enabled: false` (既定 off)
   - 必要なら内部固定/上限付き: URL TTL 60s (30〜120)、入力ページ 64 件。
@@ -312,8 +318,8 @@ Phase 2 は「Dantalian の presigned multipart 方式」を保存に取り込�
 - 新規 `epub_wasm` (GPL別成果物)、単一 GET plan API、ブラウザ Dedicated Worker、
   presigned GET (短 TTL)、既存 sink、Worker フォールバック。
 - cached converted_text 経路に加え、未変換・`convert.keep-txt=false`・
-  独自 EPUB 順・仮想小説 (メンバー順/エイリアス画像) の生ソースレンダリングを
-  wasm に実装済み。plan が生 TOC/本文/設定/仮想メンバーを渡し、shared
+  独自 EPUB 順・バーチャル小説 (メンバー順/エイリアス画像) の生ソースレンダリングを
+  wasm に実装済み。plan が生 TOC/本文/設定/バーチャル小説メンバーを渡し、shared
   `narou_rs::converter` pipeline と AozoraEpub3_Lite を同じ wasm で実行する。
 - schema_version=3 / abi_version=2。出力はブラウザ内で完結し、S3 への
   書き戻し (presigned PUT) や Worker への本文保存は行わない。生成 EPUB の

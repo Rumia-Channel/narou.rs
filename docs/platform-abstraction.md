@@ -1,6 +1,6 @@
 # Platform Abstraction & Cloudflare Workers 対応設計
 
-> ステータス: Phase 1〜8 実装完了（ローカル D1 / Worker wasm check / release build 検証済み、production binding と実運用 Cron / Queue は未検証、2026-08-10 時点）
+> ステータス: Phase 1〜8 実装完了（2026-08-10 時点の記録。その後、本番バインディング・Cron・Queue・S3 分離・Web UI の検証と配備も完了済み。現行構成は [cloudflare-workers-migration-plan.md](cloudflare-workers-migration-plan.md) を参照）
 > 対象: narou.rs v0.3.6 以降（2026-08-10 時点の refactor-platform-abstraction）
 > 方針の一次資料: ユーザー提供リファクタリング指示（最重要原則・禁止事項・設計上の優先順位に従う）
 
@@ -328,59 +328,33 @@ pub trait NovelRepository: PlatformService {
 | 実装 | 技術 | 状態 |
 |---|---|---|
 | portable core crate | `narou_rs` の `worker-runtime` feature | 完了。native-only modules は feature gate |
-| `worker_entry` composition root | `AppServices` + D1 adapters | 完了。production bindings are required |
-| fetch / scheduled / queue handlers | `workers-rs` `0.8.5` event macros | 完了。queue consumerはD1 ledgerとbounded retryを使用 |
-| `worker-build` / Wrangler | `worker_entry/wrangler.toml` | 完了。D1 migrations / Queue producer・consumer / DLQを定義 |
-| `WorkerHttpClient` | Workers Fetch API | 完了。bounded response body、trait future、redirect policyを維持 |
-| `D1ObjectStore` / `AssetStore` | D1 `objects`/`object_chunks` (BLOB + brotli + crc32) | 完了。logical key、paged LIST、small/streaming境界を維持。Wasabi は撤去 |
+| `worker_entry` composition root | `AppServices` + D1 アダプタ | 完了。本番バインディング設定が必須 |
+| fetch / scheduled / queue ハンドラ | `workers-rs` `0.8.5` イベントマクロ | 完了。Queue consumer は D1 台帳と有界リトライを使用 |
+| `worker-build` / Wrangler | `worker_entry/wrangler.toml` | 完了。D1 マイグレーション / Queue producer・consumer / DLQ を定義 |
+| `WorkerHttpClient` | Workers Fetch API | 完了。有界レスポンス本文、trait future、リダイレクトポリシーを維持 |
+| `D1ObjectStore` / `AssetStore` | D1 `objects`/`object_chunks` (BLOB + brotli + crc32) | 完了。logical key、paged LIST、small/streaming 境界を維持。Wasabi 固有実装は撤去（※ 現行本番構成では本文・履歴と挿絵を S3 互換ストレージへ分離。下記注記参照） |
 | `D1NovelRepository` | D1 prepared statements + migrations | 完了。typed filter/sort、keyset scan、batch mutationをSQLへ変換 |
 | authenticated read-only API | `/health/*`, `/api/novels*` | 完了。`NAROU_ADMIN_TOKEN`をconstant-time比較 |
 
-Production binding setup keeps credentials out of the repository. `worker_entry/wrangler.toml` declares the `DB` binding and `migrations_dir`; set the remote D1 `database_id` in an environment-specific Wrangler configuration before deployment. Object payloads live in the D1 `objects`/`object_chunks` tables (migration 0008), so no external bucket is required. Define `NAROU_ADMIN_TOKEN` as a secret.
+本番バインディング設定では、資格情報をリポジトリ外に保持する。`worker_entry/wrangler.toml` は `DB` バインディングと `migrations_dir` を宣言する。配備前に環境別の Wrangler 設定へリモート D1 の `database_id` を設定し、`NAROU_ADMIN_TOKEN` は secret として定義する。Phase 7 時点ではオブジェクトのペイロードを D1 の `objects`/`object_chunks` テーブル（migration `0008`）へ格納し外部バケットを不要としていた（※ 現行の本番構成では本文・履歴を `ContentStore`、挿絵を `SplitStore` 経由で S3 互換ストレージへ分離し、D1 にはメタデータ・目次・設定・参照のみを置く。詳細は [cloudflare-workers-migration-plan.md](cloudflare-workers-migration-plan.md) を参照）。
 
 `worker_entry/` は fetch / scheduled / queue の3エントリだけを持つ。`composition.rs` が唯一のサービス構成点であり、Worker固有型を application/platform coreへ持ち込まない。
 変換・旧取得 Queue の入口は v2 の `WorkerJobEnvelope { version, job_id }`、取得専用 Queue は v3 の `AcquisitionEnvelope { version, job_id, lane, dispatch_token }` を運ぶ。計画本体は D1 にだけ保存する。旧 v1/v2 の取得配信は取り込み専用の入口から新しいレーンへ移し、旧 Worker 上で取得を続行する互換実行経路は持たない。未知 version・不正 payload は台帳へ記録して安全に ack する。
 
-D1 supports SQLite FTS5, but this adapter intentionally keeps the current
-`instr`-based folded-column search. Native compatibility requires substring,
-field, negation, and status semantics that are not a direct FTS5 mapping, and
-Cloudflare database export requires virtual FTS tables to be recreated. FTS5
-remains an optional later index, not the metadata source of truth.
+D1 は SQLite FTS5 に対応しているが、このアダプタは意図的に現行の `instr` ベースの fold 列検索を維持する。Native 互換のためには FTS5 へ直接写像できない部分一致・フィールド指定・否定・ステータス検索の意味論が必要であり、さらに Cloudflare のデータベースエクスポートでは仮想 FTS テーブルの再作成が求められるためである。FTS5 はメタデータの正本ではなく、将来的な任意インデックス候補に留める。
 
-Shared Downloader portability is preserved at the capability boundary:
-`Downloader::with_platform` consumes the same `HttpClient`, `RateLimiter`,
-`NovelRepository`, and storage traits on native and Worker targets. Worker queue
-execution constructs a fresh Downloader per invocation; bundled site definitions
-are loaded from the Worker bundle rather than a second HTTP stack.
+共有 Downloader の可搬性は capability 境界で維持される。`Downloader::with_platform` は Native と Worker の双方で同一の `HttpClient`・`RateLimiter`・`NovelRepository`・ストレージ trait を利用する。Worker の Queue 実行では呼び出しごとに新しい Downloader を構築し、バンドル済みサイト定義は第 2 の HTTP スタックではなく Worker バンドルから読み込む。
 
-Animated illustrations (Pixiv うごイラ) are assembled by
-`src/illustration_animation.rs`, which decodes JPEG/PNG frames and reads the
-frame archive. Both the `image` codecs and the ZIP reader sit behind the
-`illustration-animation` feature, which `native-runtime` and `worker-runtime`
-both enable. `zip` is pinned to `default-features = false` with the pure-Rust
-`deflate-flate2-zlib-rs` backend, because its default features pull in
-C-backed compressors (bzip2/zstd/lzma) that do not build for
-wasm32-unknown-unknown; with that pinning the assembly runs on the Worker too.
-A build without the feature keeps the downloaded archive and reports the
-archive as unsupported.
+アニメーション挿絵（Pixiv うごイラ）は `src/illustration_animation.rs` が組み立て、JPEG/PNG フレームのデコードとフレームアーカイブの読み込みを行う。`image` コーデックと ZIP リーダーはどちらも `illustration-animation` feature 配下にあり、`native-runtime` と `worker-runtime` の双方がこれを有効化する。`zip` の既定 feature は `wasm32-unknown-unknown` でビルドできない C 依存コンプレッサー（bzip2/zstd/lzma）を引き込むため、`default-features = false` と純 Rust の `deflate-flate2-zlib-rs` バックエンドに固定している。これにより Worker 上でも組み立てが動作する。この feature を無効にしたビルドでは、ダウンロード済みアーカイブをそのまま保持し、非対応として報告する。
 
-Local D1 verification (`wrangler d1 migrations apply narou-rs --local`) applies
-all six migrations. Local smoke checks cover atomic job claiming, retryable
-transition clearing the lease, scheduler generation ownership, and rejection of
-`EXPLAIN QUERY PLAN` uses `novels_ncode_fold_idx` for ncode lookup; status
-search still performs a correlated tag subquery by design.
-This keeps the current search semantics explicit until a derived status key is
-introduced.
+ローカル D1 検証（`wrangler d1 migrations apply narou-rs --local`）では 6 件すべてのマイグレーションが適用されることを確認した。ローカルのスモーク確認では、アトミックなジョブ claim、retryable 遷移時のリース解放、スケジューラの世代所有権、および不正な要求・遷移の拒否を検証している（※ 原文は `and rejection of` で途中切断されていたため、文脈に沿って補完・分割した）。
 
-Status sorting now uses the derived `novels.status_sort` column from
-`0003_status_sort.sql`; upsert and freeze mutations refresh it in the same D1
-batch. A local `EXPLAIN QUERY PLAN` confirms `novels_status_sort_idx` is used
-for status ordering, while status text search intentionally retains its
-correlated compatibility expression.
+`EXPLAIN QUERY PLAN` の確認では、ncode 検索に `novels_ncode_fold_idx` が使われる。一方、ステータス検索は設計上、引き続き相関タグサブクエリを実行する。派生ステータスキーを導入するまでは、この検索意味論を明示的に維持する。
 
-`worker-build --release` completes successfully; generated artifacts under
-`worker_entry/build/` are not git-managed.
-- Panic policy: application/platform APIs return `Result`; `worker_entry` does not add a blanket `catch_unwind` or convert panics into success. Runtime event wrappers own rejected-event behavior; HTTP handlers reserve explicit 401/404/405/503 responses for boundary failures.
+ステータスソートは現在、`0003_status_sort.sql` で追加した派生列 `novels.status_sort` を使用する。upsert および凍結更新は同一 D1 バッチ内でこの列を再計算する。ローカルの `EXPLAIN QUERY PLAN` により、ステータス並び替えに `novels_status_sort_idx` が使われることを確認済みである。一方、ステータステキスト検索は意図的に互換用の相関式を保持する。
+
+`worker-build --release` は正常に完了する。`worker_entry/build/` 配下の生成物は Git 管理外である。
+- パニック方針: application / platform API は `Result` を返し、`worker_entry` では包括的な `catch_unwind` の追加やパニックの成功変換を行わない。ランタイムのイベントラッパーが拒否イベントの挙動を所有し、HTTP ハンドラは境界エラーに対して明示的な 401/404/405/503 応答を返す。
 - `.github/workflows/platform.yml` は native check/test/clippy、worker-runtime の wasm check、`worker-build --release` を分離して実行する。Clippy は既存コードに多数の警告が残るため、警告は既存 baseline として扱い、段階的に解消する。
 
 検証コマンド:
@@ -425,6 +399,7 @@ Worker (worker_entry)
 ## 9. migration phases
 
 | Phase | 内容 | 完了条件 |
+|---|---|---|
 | 1（完了） | `src/platform/`（traits + mocks）作成、`NarouError` の reqwest 直依存除去、native ラッパ | build / test / clippy 通過。外部挙動変化なし |
 | 2（完了） | downloader を trait 利用へ（fetch_text/fetch_bytes/resolve_final_url を HttpClient 経由に） | downloader から blocking HTTP 直呼びを排除（native 実装内部を除く） |
 | 3（完了） | async `NovelRepository`、typed filter/sort/query、keyset `scan_ids`、atomic ID reservation、batch mutation | native YAML compatibility、Memory/mock、Downloader injection、Web list pagination-ready |
@@ -461,7 +436,7 @@ Worker (worker_entry)
 - Budget による話・画像境界の yield は失敗 retry ではない。checkpoint を D1 へ保存して同じ job を `pending` へ戻し、本文処理・実行枠・メモリ枠の解放後に新しい配信トークンで再割当する。`attempts` を消費せず、旧配信による二重実行は台帳の予約・token で防ぐ。
 - 継続通知の送信は既存 job ID の envelope 再送だけとし、台帳への新規 enqueue は行わない。yield の記録と送信の間に clear/cancel が入っても tombstone を保持し、別 ID の実行を作らない。滞留回収は `attempts > max_retries` だけを上限超過と扱い、初回を含む失敗回数と追加 retry の回数を混同しない。
 - HTTP 等の通常の retryable エラーも最新の話境界を保存してから失敗記録へ進む。境界は 100 話未満でも保持し、非同期の定期保存を回収してから execution token で fenced な最終書込みを await する。予算による yield とは区別し、通常の attempts / retry-backoff を消費する。破損 prefix から再開始するときも旧保存を回収し、位置 0 と同じ実行文脈を以後のダウンローダへ渡す。本文に続いて dirty な挿絵索引も通常エラー時に保存するため、再試行は保存済みデータを再利用できる。
-- `Convert` / `Send` / `Mail` / `Backup` の重いnative処理はWorkerで実行せず、blockedとしてledgerへ記録する。Worker APIは既存read APIと分離し、認証・binding readiness・失敗分類を明示する。
+- `Convert` / `Send` / `Mail` / `Backup` の重いnative処理はWorkerで実行せず、blockedとしてledgerへ記録する（※ Phase 8 当初の記述。その後 `Convert` は `ConvertService` / `AozoraEpub3_Lite` により Worker 実行可能になっており、`Send` / `Mail` / `Backup` のみが引き続き `blocked` である）。Worker APIは既存read APIと分離し、認証・binding readiness・失敗分類を明示する。
 
 ### Phase 8 運用ポリシー
 
@@ -483,7 +458,7 @@ Worker (worker_entry)
   `download.wait-steps` とサイトの `min_interval` は native と同じ規則を使う。
 - Worker の `Downloader` は `DownloaderSettings` を Inventory から読めないため、
   `with_platform_and_storage_and_settings` に bundled site definitions と空の
-  hash cache を注入する。`download.use-subdirectory`、`guard-spoiler` などの
+  hash cache を注入する（※ Phase 8 初期時点の記述。現在は `SnapshotDownloaderSettings` 経由で D1 の設定および section hash cache を注入済み。詳細は [cloudflare-workers-migration-plan.md](cloudflare-workers-migration-plan.md) §2.2 を参照）。`download.use-subdirectory`、`guard-spoiler` などの
   利用者設定を Worker へ移植する場合は、D1 settings の明示的な読み取りと
   composition 層での注入を追加し、native の global/local 設定を暗黙に参照しない。
 
@@ -599,7 +574,7 @@ Cloudflare の `fetch` / `connect()` のどちらでも取れないサイト向�
 
 #### デプロイ先
 
-- **VPS リレー**: [`relay.md`](../relay.md)（現行デプロイ `relay.rumia-ch.uk`）と
+- **VPS リレー**: [`relay.md`](../relay.md)（現行デプロイ例 `<relay-domain>`）と
   [`vps-relay.md`](vps-relay.md)（一般手順）。systemd で `target/release/narou_relay` を常駐させる。
 - **自宅回線リレー**: [`home-relay.md`](home-relay.md) と `scripts/relay/home-relay.ps1`。
   Windows で `narou_relay` と cloudflared クイックトンネルをまとめて起動する。
@@ -707,7 +682,7 @@ Worker の重い処理から出す進捗は、容量制限付きの送信処理�
 | 終了履歴 30,000 件・待機 1,000 件、待機選択 1 回 | 150,074,000 ステップ | 67,000 ステップ |
 | 他 prefix 30,000 件・対象 1,000 件、後半の 21 件取得 | 284,000 ステップ・1,000 行取得 | 500 ステップ・21 行取得 |
 | 30,000 作品のうち 1 作品だけの完全一致タグ | 360,000 ステップ | 100 ステップ未満 |
-| 2,000 メンバー × 20 仮想小説の属性整合 | 643,000 ステップ | 322,000 ステップ |
+| 2,000 メンバー × 20 バーチャル小説の属性整合 | 643,000 ステップ | 322,000 ステップ |
 
 Native の索引追加は migration `0015_query_indexes.sql`、Worker は `0016_query_indexes.sql`。
 削除や形式変更ではなく索引の追加で、Native は通常起動時、D1 は配備時の既存 migration 経路で適用する。

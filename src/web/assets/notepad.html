@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>メモ帳 - Narou.rb WEB UI</title>
+  <title>メモ帳 - Narou.rs WEB UI</title>
   <link rel="stylesheet" href="/assets/css/theme.css">
   <link rel="stylesheet" href="/assets/css/base.css">
   <link rel="stylesheet" href="/assets/css/layout.css">
@@ -50,13 +50,13 @@
 <body>
   <nav class="navbar">
     <div class="navbar-inner">
-      <a class="navbar-brand" href="/">Narou.rb</a>
+      <a class="navbar-brand" href="/">Narou.rs</a>
     </div>
   </nav>
   <div class="notepad-container">
     <h1>メモ帳</h1>
     <ul>
-      <li>編集したら自動でサーバに保存されます</li>
+      <li>編集したら自動でサーバーに保存されます</li>
       <li>別のブラウザで開いていても内容をリアルタイムに同期します</li>
     </ul>
     <textarea id="notepad"></textarea>
@@ -100,7 +100,7 @@
               if (result.applied) {
                 showStatus('他の画面の変更を反映しました');
               } else if (result.keptLocalEdits) {
-                showStatus('サーバのメモ帳が更新されました。入力内容は保持しています', true);
+                showStatus('サーバーのメモ帳が更新されました。入力内容は保持しています', true);
               }
             }
           } catch (_) {}

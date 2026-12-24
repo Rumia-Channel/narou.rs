@@ -82,7 +82,7 @@ pub async fn handle(req: Request, env: Env) -> worker::Result<Response> {
         // `.narou` マーカー書き換えと DB 再初期化を伴う。Worker では
         // ストアは D1 に固定で切替先が存在しない。
         (Method::Post, "/api/storage/mode") => {
-            not_supported("この Worker 環境では管理方式は D1 に固定です")
+            not_supported("この Worker 環境では管理方式が D1 に固定されています")
         }
         // POST /api/diff — native は保存済みの版履歴 (novel_versions) と
         // 作業セットの差分を取る。Worker の D1/R2 には版履歴が存在しない

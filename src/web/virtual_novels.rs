@@ -1,6 +1,6 @@
 //! バーチャル小説の Web API。
 //!
-//! 仮想小説は `novels` の通常行なので一覧 (`/api/list`) にはそのまま出る。
+//! バーチャル小説は `novels` の通常行なので一覧 (`/api/list`) にはそのまま出る。
 //! ここでは登録・メンバー順の変更・削除を扱う。
 
 use axum::{
@@ -202,7 +202,7 @@ pub async fn api_virtual_convert(
         let result = async {
             let record = state.services.content.read_record(&mut reads, NovelId(id)).await
                 .map_err(|error| error.to_string())?
-                .ok_or_else(|| format!("仮想小説 vs_{id} が見つかりません"))?;
+                .ok_or_else(|| format!("バーチャル小説 vs_{id} が見つかりません"))?;
             let path = super::novels::generate_virtual_epub(&mut reads, record).await
                 .map_err(|(_, message)| message)?;
             Ok::<_, String>(path)

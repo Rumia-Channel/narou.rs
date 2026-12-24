@@ -27,7 +27,7 @@
 | 種別 | 従来 | 変更後 |
 |---|---|---|
 | **後方互換性** (新 narou.rs が旧データを読める) | 維持 | **維持** — 既存の `.narou/*.yaml` ライブラリ・設定からの自動取り込みを保証する |
-| **前方互換性** (旧ツール = Ruby 版 narou.rb や旧 narou.rs が新データを読める) | 一部要求 (YAML 意味論一致) | **破棄** — SQLite 化以降、旧ツールからの可読性は保証しない |
+| **前方互換性** (旧ツール = Ruby 版 narou.rb や旧 narou.rs が新データを読める) | 一部要求 (YAML 意味論一致) | **破棄**（当初案。P6 で撤回し、現在は YAML 既定＋ロールバック互換を維持） — SQLite 化以降、旧ツールからの可読性は保証しない |
 
 - 捨てるのは「データ形式の相互運用」のみ。**CLI 引数・出力メッセージ・終了コード・Web UI の外部挙動は一切変えない**。
 - `webnovel/*.yaml` (サイト定義)・`replace.txt`・`setting.ini` 等の**ユーザーが直接編集する意味のあるファイルは対象外**(YAML 駆動サイト定義ポリシーは維持)。移行対象は「プログラム管理の状態」に限定する。
@@ -88,6 +88,8 @@ src/native/sqlite/                (NEW: rusqlite ラッパ)
 
 ## 4. 前方互換性の破棄 (捨てるもの)
 
+> ※ 当初案の記述である。P6（文末）で撤回し、現在は YAML 管理が既定・SQLite はオプトインであり、`narou db export-yaml` によるロールバック互換および `narou-compat` モードを維持している。
+
 - `database.yaml` 等への**新規書き出しは廃止** (export-yaml のみ)。Ruby 版 narou.rb・旧 narou.rs からの DB 可読性は保証外。
 - `Inventory` の atomic write + fs2 lock パターン、`IndexStore` SHA256 fingerprint、Windows retry ループの YAML 前提コードは削減対象。
 - 上記に伴い **AGENTS.md の「Init / Local Data Compatibility」「互換性の要件レベル」節を本計画確定時に改訂**し、Serena memory (`porting_status`) も更新する。
@@ -112,7 +114,7 @@ src/native/sqlite/                (NEW: rusqlite ラッパ)
 
 | Phase | 内容 | 受け入れ条件 |
 |---|---|---|
-| **P0 監査** | NovelRecord 45列 ↔ `novels` 列の対応表確定、golden fixture (sample/novel + WebNocel 由来の匿名化ライブラリ) 収集 | 対応表がレビュー済みで tests/golden/ に固定データあり |
+| **P0 監査** | NovelRecord 45列 ↔ `novels` 列の対応表確定、golden fixture (sample/novel + 検証用ライブラリ由来の匿名化データ) 収集 | 対応表がレビュー済みで tests/golden/ に固定データあり |
 | **P1 エンジン導入** | rusqlite 追加、schema migrations、`NativeNovelRepository` の SQLite 実装を trait の裏側として追加 (切替はしない) | 既存全テストが YAML 経由で pass、新実装が同じ golden で同一結果 (dual-run テスト) |
 | **P2 メタデータ切替** | settings/freeze/alias/tag colors/queue/notepad/latest_convert も SQLite 化、auto-import 実装、`narou db` サブコマンド (verify/export-yaml/vacuum) | golden library で import → 全コマンド操作 → export が元 YAML と意味論一致。Web UI 全 API の結合テスト pass |
 | **P3 既定化** | 新規 `narou init` は SQLite を既定に。YAML writer を export 専用へ。perf 計測 (list/sort/tag 一括 1000 件) | 既定フローで YAML を書かないことが assert され、性能劣化なし (目標: 全操作 YAML 比 2x 以内) |
@@ -144,7 +146,7 @@ src/native/sqlite/                (NEW: rusqlite ラッパ)
 
 `src/db/*` (大幅縮小), `src/native/{novel_repository,legacy_persistence}.rs`, `src/queue.rs`, `src/web/{global_settings,misc,jobs}.rs`, `src/application/jobs.rs`, `worker_entry/d1_repository.rs` (SQL 共有化), `Cargo.toml`, `AGENTS.md`, `COMMANDS.md`
 
-P4b 追加分: `src/commands/diff.rs` (--list/--show/--restore/--merge-from), `src/commands/update.rs` + `src/downloader/mod.rs` (snapshot フック), `src/web/jobs.rs` (api_diff 拡張・restore/merge エンドポイント), D1 migration 追加
+P4b 追加分: `src/commands/diff.rs` (--history [旧仮名 --list]/--show/--restore/--merge-from/--merge-sections [旧仮名 --section]), `src/commands/update.rs` + `src/downloader/mod.rs` (snapshot フック), `src/web/jobs.rs` (api_diff 拡張・restore/merge エンドポイント), D1 migration 追加
 
 ## 11. 差分履歴・マージ・ロールバック (P4b 詳細設計)
 
@@ -198,7 +200,7 @@ update 実行 → 差分検出 (既存ロジック)
 | 操作 | 従来 | 変更後 |
 |---|---|---|
 | `narou diff <id>` | diff.txt の最新差分表示 | **同一出力**を head version の unified_diff から表示 |
-| `narou diff <id> --list` | (なし・追加) | version 一覧 (`id, origin, created_at, sections, summary`) ※実装ではフラグ名 `--history` |
+| `narou diff <id> --list`（実装は `--history`） | (なし・追加) | version 一覧 (`id, origin, created_at, sections, summary`) ※ 当初仮フラグ名 `--list`。実装フラグ名は `--history` |
 | `narou diff <id> --show <ver>` | (追加) | 指定版の unified diff 表示 |
 | `narou diff <id> --restore <ver>` | (追加) rollback | 対象版の sections を**コピーして新 head にする** (非破壊。※計画の `--drop-newer` オプションは未実装、常に copy-forward) |
 | `narou diff <id> --merge-from <ver> [--merge-sections N,...]` | (追加) merge | 指定版 (省略時は全指定 section) を現行へ上書き複写し新 head 作成 ※実装フラグ名は `--merge-sections` |
@@ -210,13 +212,15 @@ update 実行 → 差分検出 (既存ロジック)
 
 ### 11.4 Worker / D1
 
+> ※ **Workers 側は未実装**。以下の `novel_versions` 系 3 テーブルおよび履歴連動機能は Native SQLite のみに実装されている。
+
 同じ 3 テーブルを D1 migration として追加。Worker crawler が update 時に自動 snapshot (§11.2 と同フロー) を書き、Web DL 時 EPUB は head version を使えるため「DL するだけで過去版 EPUB」も可能になる (`?version=` クエリ拡張は任意)。
 
 ### 11.5 追加テスト
 
 - 更新 2 回 → versions=2、head diff が旧 `diff.txt` 生成物と文字列一致
 - rollback → 本文が対象版と一致、かつ新 version が作られていること
-- merge (--section) → 非指定 section が不変であること
+- merge (`--merge-sections`、旧仮名 `--section`) → 非指定 section が不変であること
 - history-limit 超過で最古 version が削除され、残存 diff 表示が壊れないこと
 
 ## P6: 0.4.0 デュアルモード + 移行ツアー (2026-08-25 追加実装)

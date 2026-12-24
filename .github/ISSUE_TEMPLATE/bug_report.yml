@@ -1,12 +1,12 @@
 name: 不具合報告
-description: narou.rs で発生した不具合を報告する
+description: narou.rs で発生した不具合を報告します。
 body:
   - type: input
     id: version
     attributes:
       label: narou.rs のバージョン
-      description: CLI では `narou version` で確認できます。分からない場合は「不明」と入力してください。
-      placeholder: 例）v0.6.13
+      description: CLI では `narou_rs version` で確認できます。分からない場合は「不明」と入力してください。
+      placeholder: "例: v0.7.6"
     validations:
       required: true
 
@@ -27,8 +27,8 @@ body:
     attributes:
       label: 使用している版
       options:
-        - 通常版（非 GPL）
-        - GPL 版（Lite 組み込み）
+        - 通常版（非 GPL・外部 AozoraEpub3）
+        - GPL 版（AozoraEpub3_Lite 組み込み）
         - 該当なし（Workers）
         - 不明
     validations:

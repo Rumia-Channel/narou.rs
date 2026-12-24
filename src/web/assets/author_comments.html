@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>まえがき・あとがき - Narou.rb WEB UI</title>
+  <title>まえがき・あとがき - Narou.rs WEB UI</title>
   <link rel="stylesheet" href="/assets/css/theme.css">
   <link rel="stylesheet" href="/assets/css/base.css">
   <link rel="stylesheet" href="/assets/css/layout.css">
@@ -60,7 +60,7 @@
 <body>
   <nav class="navbar">
     <div class="navbar-inner">
-      <a class="navbar-brand" href="/">Narou.rb</a>
+      <a class="navbar-brand" href="/">Narou.rs</a>
     </div>
   </nav>
   <div class="ac-container">
@@ -85,7 +85,7 @@
           document.getElementById('ac-stats').innerHTML =
             '<li>まえがき率 ' + data.introductions_ratio + '%</li>' +
             '<li>あとがき率 ' + data.postscripts_ratio + '%</li>' +
-              '<li><a href="/novels/' + novelId + '/setting#row-enable_author_comments">まえがき・あとがき削除設定へ飛ぶ</a></li>';
+              '<li><a href="/novels/' + novelId + '/setting#row-enable_author_comments">まえがき・あとがき自動検出設定へ移動</a></li>';
 
           var tbody = document.getElementById('ac-body');
           data.comments.forEach(function(c) {

@@ -1,5 +1,5 @@
 name: 機能追加・改善の要望
-description: narou.rs に追加してほしい機能や、改善してほしい点を提案する
+description: narou.rs に追加してほしい機能や、改善してほしい点を提案します。
 body:
   - type: textarea
     id: proposal

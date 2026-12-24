@@ -66,7 +66,7 @@ fn create(service: &ApiTokenService, name: Option<&str>) -> Result<()> {
     println!("  ID: {}", token.id);
     println!("  トークン: {}", token.token);
     println!();
-    println!("  HTTP ヘッダ: Authorization: Bearer {}", token.token);
+    println!("  HTTP ヘッダー: Authorization: Bearer {}", token.token);
     println!("  保存は平文です。失ったら作り直してください。");
     Ok(())
 }
@@ -89,7 +89,7 @@ fn info(service: &ApiTokenService) -> Result<()> {
         narou_rs::application::external_api::REQUIRE_TOKEN_SETTING,
     )
     .unwrap_or(true);
-    println!("外部公開 API: /api/v1");
+    println!("外部公開 API: /api/v1 (および /api/v2)");
     println!(
         "  Bearer 認証: {}",
         if require_token {
@@ -110,7 +110,7 @@ fn info(service: &ApiTokenService) -> Result<()> {
     println!("  POST /api/v1/mcp                         MCP (JSON-RPC 2.0)");
     // v2 は v1 の読み取りをすべて `/api/v2` 配下に載せ、ジョブ API を足す。
     println!();
-    println!("v2 (/api/v2): v1 の読み取りエンドポイントは同じ形で使える");
+    println!("v2 (/api/v2): v1 と同じ読み取りエンドポイントに加え、以下を利用できます");
     println!("  POST /api/v2/jobs                        取得・更新ジョブの投入");
     println!("  GET  /api/v2/jobs/{{id}}                   ジョブの状態・進捗・結果");
     println!("  POST /api/v2/mcp                         MCP (JSON-RPC 2.0)");

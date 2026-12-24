@@ -102,7 +102,7 @@ pub async fn load_member_records(
             "バーチャル小説のメンバー ID {id} が見つかりません",
         )))?;
         if record.ncode.as_deref().is_some_and(crate::virtual_novel::is_virtual_ncode) {
-            return Err(NarouError::InvalidTarget(format!("仮想小説をメンバーにはできません: {id}")));
+            return Err(NarouError::InvalidTarget(format!("バーチャル小説をメンバーにはできません: {id}")));
         }
     }
     Ok(records)
@@ -131,7 +131,7 @@ async fn load_admitted_member_records(
         if record.id != id || original.prefix() != keys.prefix() || was_virtual != is_virtual {
             return Err(NarouError::Platform("novel namespace or kind changed during member reader admission".into()));
         }
-        if is_virtual { return Err(NarouError::InvalidTarget(format!("仮想小説をメンバーにはできません: {id}"))); }
+        if is_virtual { return Err(NarouError::InvalidTarget(format!("バーチャル小説をメンバーにはできません: {id}"))); }
         records.insert(id, record);
     }
     Ok(records)

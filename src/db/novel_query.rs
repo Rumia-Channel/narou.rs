@@ -211,9 +211,30 @@ pub fn build_where<B>(filter: &NovelFilter, mut bind: impl FnMut(NovelBind) -> B
         };
         builder.binds.push(bind(values));
     }
+    // Virtual novels' member ncodes back both the exact `ncode` filter and
+    // Any terms. The map is bound only when a term can consult it and the
+    // caller supplied membership data, so unrelated SQL stays identical.
+    let virtual_member_ncodes_json = (filter.ncode.is_some()
+        || filter
+            .terms
+            .iter()
+            .any(|term| term.field == SearchField::Any && !term.values.is_empty()))
+    .then(|| filter.virtual_member_ncodes.as_ref().filter(|groups| !groups.is_empty()))
+    .flatten()
+    .map(|groups| {
+        serde_json::to_string(groups).expect("serializing virtual member ncodes cannot fail")
+    });
     if let Some(ncode) = &filter.ncode {
-        builder.sql.push_str(" AND n.ncode_fold = ?");
-        builder.binds.push(bind(NovelBind::Text(fold(ncode))));
+        let folded = fold(ncode);
+        if let Some(members) = &virtual_member_ncodes_json {
+            builder.sql.push_str(" AND (n.ncode_fold = ? OR EXISTS (SELECT 1 FROM json_each(?) AS vm WHERE CAST(vm.key AS INTEGER) = n.id AND EXISTS (SELECT 1 FROM json_each(vm.value) AS mn WHERE mn.value = ?)))");
+            builder.binds.push(bind(NovelBind::Text(folded.clone())));
+            builder.binds.push(bind(NovelBind::Text(members.clone())));
+            builder.binds.push(bind(NovelBind::Text(folded)));
+        } else {
+            builder.sql.push_str(" AND n.ncode_fold = ?");
+            builder.binds.push(bind(NovelBind::Text(folded)));
+        }
     }
     if let Some(is_narou) = filter.is_narou {
         builder.sql.push_str(" AND n.is_narou = ?");
@@ -231,18 +252,6 @@ pub fn build_where<B>(filter: &NovelFilter, mut bind: impl FnMut(NovelBind) -> B
         builder.sql.push_str(" AND n.end = ?");
         builder.binds.push(bind(NovelBind::Int(end as i64)));
     }
-    // Any search also looks through virtual novels' member ncodes. The map is
-    // bound only when at least one positive/negative Any term has values and
-    // the caller supplied membership data, so unrelated SQL stays identical.
-    let virtual_member_ncodes_json = filter
-        .terms
-        .iter()
-        .any(|term| term.field == SearchField::Any && !term.values.is_empty())
-        .then(|| filter.virtual_member_ncodes.as_ref().filter(|groups| !groups.is_empty()))
-        .flatten()
-        .map(|groups| {
-            serde_json::to_string(groups).expect("serializing virtual member ncodes cannot fail")
-        });
     for term in &filter.terms {
         if term.values.is_empty() {
             builder
@@ -580,6 +589,34 @@ mod tests {
         assert!(select_by_toc_url_sql().contains("n.toc_url_fold = ? ORDER BY n.id LIMIT 1"));
         assert!(select_by_title_sql().contains("n.title_fold = ? ORDER BY n.id LIMIT 1"));
         assert!(select_by_id_sql().ends_with("WHERE n.id = ? LIMIT 1"));
+    }
+
+    #[test]
+    fn ncode_filter_binds_virtual_member_ncodes_only_when_supplied() {
+        let mut groups = std::collections::BTreeMap::new();
+        groups.insert(10, vec!["n9669bk".to_string(), "n1980en".to_string()]);
+        let filter = NovelFilter {
+            ncode: Some("N9669BK".into()),
+            virtual_member_ncodes: Some(groups),
+            ..Default::default()
+        };
+        let with_members = build_where(&filter, |bind| bind);
+        assert!(with_members.sql.contains("n.ncode_fold = ?"));
+        assert!(with_members.sql.contains("json_each(?)"));
+        assert_eq!(with_members.sql.matches('?').count(), 3);
+        assert_eq!(with_members.binds.len(), 3);
+        assert_eq!(with_members.binds[0], NovelBind::Text("n9669bk".into()));
+        assert_eq!(with_members.binds[2], NovelBind::Text("n9669bk".into()));
+
+        let plain = build_where(
+            &NovelFilter {
+                ncode: Some("N9669BK".into()),
+                ..Default::default()
+            },
+            |bind| bind,
+        );
+        assert!(!plain.sql.contains("json_each"));
+        assert_eq!(plain.binds, vec![NovelBind::Text("n9669bk".into())]);
     }
 
 }

@@ -1,8 +1,8 @@
 # 小説 ZIP 転送形式 (`format_version: 3`、旧形式 `1` / `2` も読み取り可)
 
-> `narou export` / `narou import` が使う **小説データ転送アーカイブ** の書式です。
+> `narou export` / `narou import` が使う **小説データ転送アーカイブ** の書式である。
 > 形式そのものは `src/transfer` (プラットフォーム非依存) に実装があり、CLI・Native Web
-> API・Worker・ブラウザ WASM が生成・検証・取り込み計画を共有します。
+> API・Worker・ブラウザ WASM が生成・検証・取り込み計画を共有する。
 
 - 逐次生成: `ArchiveStream<W>` / `AsyncArchiveStream<W>` (ZIP64、64 KiB 単位の I/O)
 - クライアント検証: `ValidatedArchive` (immutable な範囲読み出し、全エントリ検証後だけ個別展開)
@@ -12,7 +12,7 @@
   複数の作品・複数のファイル名から参照する (形式 `3`)
 - 全量 utility: `build_archive` / `parse_archive` / `plan_import` (fixture 等向け。本番の Web 転送には使わない)
 
-**未公開の別ブランチ実装**: Web は `/api/transfer/v2` のセッション・生バイト転送へ切り替え、ZIP の生成・検証・展開をブラウザの Dedicated Worker + WASM が担当する。ZIP 全体 POST・サーバー ZIP・Base64 応答への互換フォールバックは持たない。統合動作検証は未完了。実行場所と公開・再開境界は [クライアント主体の転送設計](client-transfer-design.md) を参照。
+**Web 転送 (`/api/transfer/v2`)**: Web は `/api/transfer/v2` のセッション・生バイト転送を使用し、ZIP の生成・検証・展開をブラウザの Dedicated Worker + WASM が担当する（v0.6.7 で統合済み）。ZIP 全体 POST・サーバー ZIP・Base64 応答への互換フォールバックは持たない。実行場所と公開・再開境界は [クライアント主体の転送設計](client-transfer-design.md) を参照。
 
 ## 1. 全体構造
 
@@ -86,8 +86,8 @@ novels/1/...
 | `domain` | 任意 | サイト定義のドメイン |
 | `tags` | 任意 | 通常タグ。空配列も可。**属性タグはここに入らない** (§2.4) |
 | `attribute_tag` | 任意 | 作品種別の分類。`"小説"` / `"漫画"` のいずれか (§2.4) |
-| `novel_type` | 必須 | 小説種別 (0 = なし / 1 = 連続 / 2 = 短編) |
-| `ncode` | 任意 | サイトの N コード |
+| `novel_type` | 必須 | 小説種別 (0 = なし / 1 = 連載 / 2 = 短編) |
+| `ncode` | 任意 | サイトの Nコード |
 | `subtitle` | 任意 | あらすじ (`toc.yaml` の `story`) |
 | `general_lastup` | 任意 | 最新話掲載日 |
 | `last_update` | 任意 | 最終更新日時 |
@@ -241,7 +241,7 @@ whole-value utility とのバイト一致は保証しない。同じ形式・検
 - 新規作成時、アーカイブに `attribute_tag` が無ければ分類は付けない。
   分類は **取り込み先 repository 側の初期化**に任せる (§2.4)。
 - 同じ `toc_url` が 1 アーカイブ内に複数あると、そのうち 1 件だけ処理し、他はエラーとして
-  報告する (アーカイブはライブラリ.Inject 前の状態で planning されるため)。
+  報告する (取り込み計画はライブラリへの反映前に一括で作成されるため)。
 - 取り込みで再利用するのは **`toc_url` だけ**。`file_title` / 保存フォルダ名 /
   `original_url` / `raw_title` / ログイン状態は **転送されない**。保存フォルダ名は
   ncode とタイトルから取り込み側で再計算する。
@@ -338,5 +338,5 @@ node transfer_wasm/tests/streaming.mjs target/transfer-wasm-smoke/narou_transfer
 - 書き出しは `format_version: 3`。挿絵の共有ブロブ (`blobs/<sha256>` と `files[].blob`) を導入した。旧リーダーは形式 `3` を `UnsupportedVersion` として拒否し、書き込み前に安全に止まる。
 - 形式 `1` / `2` の通常作品は引き続き読み取れる。`attribute_tag` (§2.4) のない旧アーカイブは `tags` からの移行で読み取れる。`blob` は形式 `3` 以外では拒否する。
 - `1` / `2` / `3` 以外は `UnsupportedVersion` として拒否する。
-- 取り込み側は「manifest に無いものは壊さない」を原則にしている (古いアーカイブで
-  新しいネタが失われない)。
+- 取り込み側は「manifest に無いものは壊さない」を原則にしている (古いアーカイブの取り込みで
+  新しい項目やデータが失われない)。

@@ -23,7 +23,7 @@ Worker の EPUB 生成と同じ全ソースレーンを plan/wasm が扱う:
 - 独自 EPUB 順: `epub-order.json` の `SavedOrder::apply` と同じ章見出し・順序を
   適用し、`convert_ordered_epub` と同じ入力順/見出しで再レンダリングする。
   空/reset の非 custom sidecar は通常の `convert_only` と同じ原順。
-- 仮想小説: メンバー順・各メンバー TOC/本文・挿絵索引/画像を解決し、メンバー
+- バーチャル小説: メンバー順・各メンバー TOC/本文・挿絵索引/画像を解決し、メンバー
   ごとの章見出しと挿絵エイリアス (`挿絵/v<id>-<ordinal>...`) を適用して
   1 冊に結合・レンダリングする。`load_book` と同じ規則。
 - 条件を外れた場合 (S3 入力にできない本文/挿絵、TOC/検証不整合、成果物なし、
@@ -52,6 +52,8 @@ S3 入力の presigned URL を含める。wasm は各セクション YAML を取
 - グローバル設定のデフォルト表示のため、`default_global_setting_value` で
   convert.browser-epub の既定値 true を Web UI に返す。
 
+### 2.1 エンドポイント一覧
+
 すべて GET / HEAD のみ。カスタムリクエストヘッダー不要。
 
 | パス | 認証 | CORS | 備考 |
@@ -76,60 +78,62 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 
 形 (例。engine URL/hash と inputs は実際の値):
 
-    {
+```json
+{
+  "schema_version": 3,
+  "supported": true,
+  "plan": {
+    "schema_version": 3,
+    "engine": {
+      "build_id": "218b4a43...64hex",
+      "abi_version": 2,
       "schema_version": 3,
-      "supported": true,
-      "plan": {
-        "schema_version": 3,
-        "engine": {
-          "build_id": "218b4a43...64hex",
-          "abi_version": 2,
-          "schema_version": 3,
-          "manifest_url": "https://narou.example/assets/epub-wasm/manifest.json?v=...",
-          "loader_url": "https://narou.example/assets/epub-wasm/epub_wasm.js?v=...",
-          "loader_sha256": "...",
-          "wasm_url": "https://narou.example/assets/epub-wasm/epub_wasm_bg.wasm?v=...",
-          "wasm_sha256": "..."
-        },
-        "novel": {
-          "id": 4, "revision": "2026-10-15T00:00:00Z",
-          "title": "...", "author": "...", "filename": "....epub"
-        },
-        "options": {
-          "title": "...", "author": "...", "vertical": true,
-          "cover_from_first_image": false, "font_always": false,
-          "line_height": 1.8, "rotate_image": null,
-          "image_compress": null
-        },
-        "illustration_index": null,
-        "illustration_sources": {},
-        "stored_illustrations": ["挿絵/<sha256>.png"],
-        "cover_image": null,
-        "object_prefix": "novels/<site>/<file_title>",
-        "inputs": [
-          {
-            "key": "novels/<site>/<file_title>/novel.txt",
-            "role": "text",
-            "url": "https://s3.../bucket/prefix/content/<nonce>.bin?X-Amz-...",
-            "size": 123, "stored_size": 80,
-            "encoding": "brotli", "crc32": 123456,
-            "sha256": "<decoded sha256 hex>",
-            "expires_at": "2026-...Z"
-          },
-          {
-            "key": "novels/<site>/<file_title>/挿絵/<sha256>.png",
-            "role": "illustration",
-            "url": "https://s3.../...",
-            "size": 100, "stored_size": 100,
-            "encoding": "none", "crc32": 0,
-            "sha256": null,
-            "expires_at": "..."
-          }
-        ],
-        "max_images": 512,
-        "url_ttl_seconds": 300
+      "manifest_url": "https://narou.example/assets/epub-wasm/manifest.json?v=...",
+      "loader_url": "https://narou.example/assets/epub-wasm/epub_wasm.js?v=...",
+      "loader_sha256": "...",
+      "wasm_url": "https://narou.example/assets/epub-wasm/epub_wasm_bg.wasm?v=...",
+      "wasm_sha256": "..."
+    },
+    "novel": {
+      "id": 4, "revision": "2026-10-15T00:00:00Z",
+      "title": "...", "author": "...", "filename": "....epub"
+    },
+    "options": {
+      "title": "...", "author": "...", "vertical": true,
+      "cover_from_first_image": false, "font_always": false,
+      "line_height": 1.8, "rotate_image": null,
+      "image_compress": null
+    },
+    "illustration_index": null,
+    "illustration_sources": {},
+    "stored_illustrations": ["挿絵/<sha256>.png"],
+    "cover_image": null,
+    "object_prefix": "novels/<site>/<file_title>",
+    "inputs": [
+      {
+        "key": "novels/<site>/<file_title>/novel.txt",
+        "role": "text",
+        "url": "https://s3.../bucket/prefix/content/<nonce>.bin?X-Amz-...",
+        "size": 123, "stored_size": 80,
+        "encoding": "brotli", "crc32": 123456,
+        "sha256": "<decoded sha256 hex>",
+        "expires_at": "2026-...Z"
+      },
+      {
+        "key": "novels/<site>/<file_title>/挿絵/<sha256>.png",
+        "role": "illustration",
+        "url": "https://s3.../...",
+        "size": 100, "stored_size": 100,
+        "encoding": "none", "crc32": 0,
+        "sha256": null,
+        "expires_at": "..."
       }
-    }
+    ],
+    "max_images": 512,
+    "url_ttl_seconds": 300
+  }
+}
+```
 
 ### フィールド
 
@@ -138,7 +142,7 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 - supported / fallback_reason: false の理由。既知の理由:
   browser_epub_disabled, engine_unavailable, s3_unavailable, text_not_s3,
   sections_not_s3, illustrations_not_s3, section_missing, section_changed,
-  toc_missing, virtual_not_supported (メンバー所属が読めない仮想小説),
+  toc_missing, virtual_not_supported (メンバー所属が読めないバーチャル小説),
   illustration_limit。未知の理由もフォールバックとして扱う。
   以前の custom_order / keep_txt_off / not_cached は source レーンで扱うため
   通常は返らない。
@@ -155,8 +159,9 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 - illustration_index: IllustrationIndex の JSON (旧透過 YAML スキーマ)。
   null は索引なし。index の rewrite もサーバーと同じ内容。
 - stored_illustrations: set_image_names に渡す名前 (cover ファイル名や
-  挿絵/<filename>)。S3 dedup プールにだけ実体がある挿絵も、サーバーが
-  converted_text を scan して参照を probe して含める。
+  挿絵/<filename>)。Worker の既存判定と同じ規則で解決し、S3 dedup プールに
+  だけ実体がある挿絵も、サーバーが converted_text (source レーンでは生本文/
+  索引) を scan して参照を probe し、S3 に存在する参照画像を出力対象に含める。
 - cover_image: 明示的 cover.jpg/cover.png/cover.jpeg のファイル名。
 - object_prefix: NovelObjectKeys.prefix。wasm は画像入力キーを
   <prefix>/挿絵/<sanitized> または <prefix>/<root file> として扱う。
@@ -176,17 +181,14 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
   - sections: 最終出力順の [{input_key, override_headings,
     virtual_transform?}]。override_headings は独自順で見出しを TOC から上書き。
     virtual_transform は {member_index,index,href,chapter} を持つ。
-  - virtual_members: 仮想小説の [{id, aliases, dynamic_aliases?, sitename?,
+  - virtual_members: バーチャル小説の [{id, aliases, dynamic_aliases?, sitename?,
     file_title?, use_subdirectory?, illustration_index?}]。メンバー順の schema 3
     plan は dynamic_aliases=true とメンバー識別子・挿絵索引を返し、wasm が本文を
     取得しながら `image_key` と同じ規則で初出順にエイリアスを割り当てる。
     独自 EPUB 順など discovery が必要な経路では従来どおり aliases を返す。
-- illustration_sources: 仮想小説でエイリアス (例 挿絵/v1-0.png) -> メンバーの
+- illustration_sources: バーチャル小説でエイリアス (例 挿絵/v1-0.png) -> メンバーの
   元論理キーを引くためのマップ。wasm が画像入力の key 解決に使う。schema 3 の
   dynamic_aliases 経路では plan では空で、wasm 内で割り当て時に構築される。
-- stored_illustrations/cover_image/illustration_index: Worker の既存判定と同じ。
-  source レーンでは stored 一覧に加えて生本文/索引から参照画像を先回り入力し、
-  wasm の probe が S3 に存在する参照画像を出力対象にする。
 
 ### エラー / フォールバック
 
@@ -198,9 +200,9 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
 - TTL 切れや変換中の更新検出時は plan を再取得してよい。再取得 plan が同じ
   novel.revision と入力なら再試行、変わっていれば新しい plan で最初から。
 
-仮想小説のメンバー順 plan は、メタデータのみのマニフェストを S3 の
+バーチャル小説のメンバー順 plan は、メタデータのみのマニフェストを S3 の
 `virtual-cache/<virtual_id>/<fingerprint>/manifest.json` にキャッシュする。
-仮想小説ごとに最新 8 件を残し、保存時に古い指紋を整理する。詳細は
+バーチャル小説ごとに最新 8 件を残し、保存時に古い指紋を整理する。詳細は
 [virtual-manifest-cache.md](virtual-manifest-cache.md) を参照。
 
 ## 4. WASM artifact とビルド
@@ -264,68 +266,68 @@ epub_wasm.js のエクスポート:
 - progress(phase: string, done: number, total: number) -> void (sync)
   phase は "scan" | "stage" | "writing" | "done"。total=0 は不明。
 
-JS 側 staged slot はメモリ上の key -> バイト列/Blob 部品でよい (変換終了時に
-wasm が全 staged key を staged_delete する)。入力 key は staged にせず、
-read_input で処理する。convert_epub は plan.schema_version == 3 を照合し、
-plan.source があれば全セクション入力を読んで本文レンダリング (独自順・仮想
-小説を含む) を wasm 内で行い、生成した converted_text を staged slot に書いて
-から従来の AozoraEpub3_Lite 変換へ渡す。plan.source が無ければ従来の role=text
-入力を読む。Dantalian 側 JS は plan を加工せずそのまま渡し、入力 URL は key ごとに
+JS 側 staged slot はメモリ上の `key` → バイト列/Blob 部品でよい（変換終了時に
+wasm が全 staged key を `staged_delete` する）。入力 `key` は staged にせず、
+`read_input` で処理する。`convert_epub` は `plan.schema_version == 3` を照合し、
+`plan.source` があれば全セクション入力を読んで本文レンダリング（独自順・バーチャル
+小説を含む）を wasm 内で行い、生成した `converted_text` を staged slot に書いて
+から従来の AozoraEpub3_Lite 変換へ渡す。`plan.source` が無ければ従来の `role=text`
+入力を読む。Dantalian 側 JS は plan を加工せずそのまま渡し、入力 URL は `key` ごとに
 一度だけ fetch して保持する。source レーンでは通常の plan 応答が大きくなる
-(本文話数分の section 入力) ため、URL をログ・永続化しないこと。
+（本文話数分の section 入力）ため、URL をログ・永続化しないこと。
 
 ## 6. 実装・検証
 
-- 通常ソース/cached plan builder: worker_entry/src/epub_stream.rs
-  (browser_epub_plan_response, resolve_text_input,
-  resolve_illustration_inputs, probe, options, cached_lane_eligible)。
-  fresh settings read で convert.keep-txt やトグルの変更をキャッシュ越しに読まない。
-- 全ソース plan builder: worker_entry/src/browser_epub_source.rs
-  (source_settings, normal_source_plan, virtual_source_plan, section 入力を
-  transfer/content_objects から S3 presign)。通常は TOC/order 適用、生本文
-  の世代検証/画像参照探索、リスト/索引/生参照の画像候補解決。仮想は
-  core application::virtual_book::load_plan (load と同じ discovery/alias/順序
-  適用) の結果を S3 入力へ写す。
-- WASM ソースレンダリング: epub_wasm/src/lib.rs render_source_text が
-  plan.source を検証・仮想エイリアス書換・章見出し上書き・世代替換を適用し、
-  shared core application::convert::render_epub_source_stream
-  (ConvertService と同じ NovelConverter pipeline) で本文を生成、staged slot
-  経由で AozoraEpub3_Lite の EPUB 構築へ渡す。image 参照は
-  illustration_sources を優先しエイリアスをメンバー論理キーへ解決する。
-- S3 署名: S3Store::presign_storage_key は content/transfer 行の bucket
+- 通常ソース/cached plan builder: `worker_entry/src/epub_stream.rs`
+  （`browser_epub_plan_response`, `resolve_text_input`,
+  `resolve_illustration_inputs`, `probe`, `options`, `cached_lane_eligible`）。
+  fresh settings read で `convert.keep-txt` やトグルの変更をキャッシュ越しに読まない。
+- 全ソース plan builder: `worker_entry/src/browser_epub_source.rs`
+  （`source_settings`, `normal_source_plan`, `virtual_source_plan`、section 入力を
+  `transfer`/`content_objects` から S3 presign）。通常作品は TOC/order 適用、生本文
+  の世代検証/画像参照探索、リスト/索引/生参照の画像候補解決を行う。バーチャル小説は
+  core `application::virtual_book::load_plan`（`load` と同じ discovery/alias/順序
+  適用）の結果を S3 入力へ写す。
+- WASM ソースレンダリング: `epub_wasm/src/lib.rs` の `render_source_text` が
+  `plan.source` の検証・バーチャル小説のエイリアス書換・章見出し上書き・世代検証を適用し、
+  shared core `application::convert::render_epub_source_stream`
+  （`ConvertService` と同じ `NovelConverter` pipeline）で本文を生成して、staged slot
+  経由で AozoraEpub3_Lite の EPUB 構築へ渡す。画像参照は
+  `illustration_sources` を優先し、エイリアスをメンバー論理キーへ解決する。
+- EPUB 画像の内容ハッシュ重複排除と明示表紙の分離（2026-12-23）:
+  `epub_wasm/src/lib.rs`・Worker `worker_entry/src/epub_stream.rs`・Native `src/epub_lite.rs`
+  共通で、`StreamingPreparation::mark_explicit_cover` により明示指定された表紙アセットを
+  先に確定させた上で、`epub_lite::deduplicate_assets_by_content` が同一 SHA-256 を持つ
+  本文挿絵を先頭アセットへ統合する。バーチャル小説の複数メンバー間で別名共有される同一画像
+  なども EPUB 内に 1 つだけ格納される一方、表紙として本文から昇格する明示表紙アセットは
+  同一バイト列の本文挿絵を吸収せず独立して保持する。
+- S3 署名: `S3Store::presign_storage_key` は `content`/`transfer` 行の bucket
   相対 blob キーに deployment prefix を前置して署名する。挿絵は
-  transfer 参照なら presign_storage_key、参照のない通常の挿絵キーは
-  S3Store::stat_with_presigned_get が pool/legacy のメタデータ probe で layout
-  を確定してその URL を署名するので、presign 前の再 probe をしない。
-  挿絵以外の通常アセット (cover 等) は従来どおり
-  presign_get_url_prefer_existing を使う。
-- plan の読み出しバッチ化 (2026-12-24): 通常ソース plan は
-  setting.ini/replace.txt/converter.yaml を `lease.read_small_many` でまとめ、
-  生本文は 64 話・4 MiB の窓で `read_small_many` して既存の 4 並列 S3 GET と
-  lease 検査の共有に載せる (canonical 欠落時だけ legacy filename fallback)。
-  挿絵は `transfer_object_refs` を IN でまとめて参照ありは署名だけ、参照なしは
+  `transfer` 参照なら `presign_storage_key` を使い、参照のない通常の挿絵キーは
+  `S3Store::stat_with_presigned_get` が pool/legacy のメタデータ probe で layout
+  を確定してその URL を署名するため、presign 前の再 probe を行わない。
+  挿絵以外の通常アセット（`cover` 等）は従来どおり
+  `presign_get_url_prefer_existing` を使う。
+- plan の読み出しバッチ化（2026-12-24）: 通常ソース plan は
+  `setting.ini`/`replace.txt`/`converter.yaml` を `lease.read_small_many` でまとめ、
+  生本文は 64 話・4 MiB のウィンドウで `read_small_many` して既存の 4 並列 S3 GET と
+  lease 検査の共有に載せる（canonical 欠落時だけ legacy filename fallback）。
+  挿絵は `transfer_object_refs` を `IN` でまとめて参照ありは署名だけ、参照なしは
   通常アセットを 4 並列 stat/presign、挿絵キーは単一 probe で解決する。
-  cached lane と virtual (metadata/独自順) も同じ `resolve_illustration_inputs`
+  cached レーンとバーチャル小説（metadata/独自順）も同じ `resolve_illustration_inputs`
   を使う。以前は 205 話の通常ソース plan が本文ごとに単独 `read_small`
-  (各 S3 GET の前後で lease 確認) と transfer 参照の単独 SELECT を繰り返し、
+  （各 S3 GET の前後で lease 確認）と `transfer` 参照の単独 `SELECT` を繰り返し、
   挿絵も 1 枚ずつ D1 参照・stat・pool 再 probe を直列に行っていた。
-- 現行 artifact: build_id 7dce7a0cb7cc15b58eb156c6e933de5625e84e4979b166ede0a7b6b80addac84
-  (schema 3 / abi 2、loader / wasm はビルドごとに manifest.json が正)。
-- 検証: cargo test --lib (Native ルート/DTO/settings/virtual/source 純関数)、
-  cargo clippy -p narou_epub_wasm --target wasm32-unknown-unknown -- -D warnings、
-  node scripts/build-epub-wasm.mjs --verify、node epub_wasm/tests/smoke.mjs
-  (cached + source uncached/custom-order/virtual)、
-  Native frontend tests (standard: 欠落/404、--features lite +
-  NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1: manifest/build_id/全 artifact/MIME/CORS 一致)、
-  scripts/package-release.ps1 の GPL manifest 必須/Temp zip 検査、
-  workerd read_worker.mjs: 48/48 checks。read_worker では
-  /api/v1・/api/v2・/api/read/v1 の plan、オリジン拒否、CORS、Web UI
-  convert.browser-epub ON/OFF、brotli converted_text と pool-only 挿絵の
-  presigned 取得、実 wasm 変換、通常 cached/未変換 (keep-txt off)・独自 EPUB
-  順・仮想小説 (メンバー画像エイリアス) のそれぞれで plan→wasm→EPUB を実行し、
-  Worker 生成 EPUB との全 entry 一致 (OPF の dcterms:modified のみ正規化)、
-  staged slot の完全クリーンアップを確認。plan の回帰では S3 遅延下の 205 話
-  通常ソース plan が 29,546 ms (単独 transfer SELECT 211・lease/参照を含む D1
-  呼び出し 856) から 6,885 ms (同 3・48) へ短縮し、24 枚の cached 挿絵 plan は
-  1,378 ms・画像 GET 40 回 (旧 probe 構成なら 56 回)・transfer SELECT 5 回で
-  完了することを固定した。
+- 現行 artifact: `build_id` `7dce7a0cb7cc15b58eb156c6e933de5625e84e4979b166ede0a7b6b80addac84`
+  （schema 3 / abi 2、loader / wasm はビルドごとに `manifest.json` が正）。
+- 検証項目:
+  - `cargo test --lib`: Native ルート・DTO・settings・virtual・source の純関数。
+  - `cargo clippy -p narou_epub_wasm --target wasm32-unknown-unknown -- -D warnings`
+  - `node scripts/build-epub-wasm.mjs --verify`
+  - `node epub_wasm/tests/smoke.mjs`: cached および source（uncached / custom-order / virtual）。
+  - Native frontend tests:
+    - standard: 欠落 / 404 を確認。
+    - `--features lite` + `NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1`: manifest / build_id / 全 artifact / MIME / CORS の一致を確認。
+  - `scripts/package-release.ps1`: GPL manifest 必須チェックと Temp zip 検査。
+  - workerd `read_worker.mjs` (48/48 checks): `/api/v1`・`/api/v2`・`/api/read/v1` の plan、オリジン拒否、CORS、Web UI `convert.browser-epub` ON/OFF、brotli `converted_text` と pool-only 挿絵の presigned 取得、実 wasm 変換を確認。さらに通常 cached・未変換（keep-txt off）・独自 EPUB 順・バーチャル小説（メンバー画像エイリアス）のそれぞれで plan→wasm→EPUB を実行し、Worker 生成 EPUB との全 entry 一致（OPF の `dcterms:modified` のみ正規化）と staged slot の完全クリーンアップを確認。
+  - plan 回帰計測: S3 遅延下の 205 話通常ソース plan が 29,546 ms（単独 transfer SELECT 211・lease/参照を含む D1 呼び出し 856）から 6,885 ms（同 3・48）へ短縮し、24 枚の cached 挿絵 plan は 1,378 ms・画像 GET 40 回（旧 probe 構成なら 56 回）・transfer SELECT 5 回で完了することを固定。

@@ -41,7 +41,7 @@ pub async fn reload_server_security(
             StatusCode::OK,
             Json(serde_json::json!({
                 "success": true,
-                "message": "server-* 設定を再適用しました",
+                "message": "サーバー設定を再適用しました",
             })),
         ),
         Err(message) => (
@@ -106,9 +106,9 @@ pub async fn save_global_settings(
         match state.reload_server_security() {
             Ok(_) => state
                 .push_server
-                .broadcast_echo("server-* 設定を再適用しました", "stdout"),
+                .broadcast_echo("サーバー設定を再適用しました", "stdout"),
             Err(message) => state.push_server.broadcast_echo(
-                &format!("server-* 設定の再適用に失敗しました: {message}"),
+                &format!("サーバー設定の再適用に失敗しました: {message}"),
                 "stdout",
             ),
         }

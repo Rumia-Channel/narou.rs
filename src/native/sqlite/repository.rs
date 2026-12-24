@@ -705,6 +705,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ncode_filter_matches_virtual_parent_through_member_ncode_on_sqlite_and_memory() {
+        use crate::platform::NovelRepository as _;
+        let (sqlite, memory) = seed_both().await;
+        let mut parent = record(10, "合本", "作者合集", "https://narou.rs/virtual/10", &["vs_10"]);
+        parent.ncode = Some("vs_10".into());
+        parent.domain = None;
+        parent.is_narou = false;
+        let parent = NovelMutation::Upsert(parent);
+        sqlite.apply_batch(vec![parent.clone()]).await.unwrap();
+        memory.apply_batch(vec![parent]).await.unwrap();
+
+        let mut groups = crate::virtual_novel::VirtualNovelMembers::default();
+        groups.insert(10, vec![1, 2]).unwrap();
+        let ncodes = groups.member_ncodes(|id| match id {
+            1 => Some("n000001"),
+            2 => Some("n000002"),
+            _ => None,
+        });
+        for (ncode, expected) in [
+            ("n000001", vec![10]),
+            ("N000002", vec![10]),
+            ("vs_10", vec![10]),
+            ("n999999", vec![]),
+        ] {
+            let filter = NovelFilter {
+                ncode: Some(ncode.into()),
+                exclude_ids: vec![1, 2, 3],
+                virtual_member_ncodes: Some(ncodes.clone()),
+                ..Default::default()
+            };
+            let query = NovelQuery::page(filter.clone(), NovelSort::default(), 0, 100);
+            let memory_ids: Vec<i64> = memory.query(&query).await.unwrap().iter().map(|r| r.id).collect();
+            assert_eq!(memory_ids, expected, "in-memory ncode filter {ncode}");
+            assert_eq!(memory.count(&filter).await.unwrap(), expected.len() as u64, "count {ncode}");
+            let page = sqlite.metadata_page_snapshot(&query).await.unwrap().unwrap();
+            let sqlite_ids: Vec<i64> = page.records.iter().map(|r| r.id).collect();
+            assert_eq!(sqlite_ids, expected, "SQLite ncode filter {ncode}");
+            assert_eq!(page.records_filtered, expected.len() as u64, "SQLite filtered count {ncode}");
+            let scanned: Vec<i64> = sqlite
+                .scan_ids(&filter, None, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|id| id.0)
+                .collect();
+            assert_eq!(scanned, expected, "SQLite scan ncode filter {ncode}");
+        }
+    }
+
+    #[tokio::test]
     async fn metadata_page_preserves_filters_counts_pagination_and_freeze_without_writes() {
         let (sqlite, memory) = seed_both().await;
         let freeze = SqliteFreezeStore::new(sqlite.conn.clone());

@@ -189,7 +189,7 @@ fn start_queue_worker_for_lane(
             if let Err(e) = with_database_mut(|db| db.refresh()) {
                 workers
                     .push_server
-                    .broadcast_error(&format!("DB更新エラー: {}", e));
+                    .broadcast_error(&format!("データベースの更新に失敗しました: {}", e));
             }
 
             // Save acquisition observations before exposing completion. A retry

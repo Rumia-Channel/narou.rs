@@ -424,13 +424,13 @@ export class ByteSpool {
   async append(chunk) {
     const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
     if (this.finalized || this.size + bytes.byteLength > LIMITS.manifestBytes) {
-      throw new TransferError('manifest_too_large', 'manifest spool の上限または書込み状態が不正です。');
+      throw new TransferError('manifest_too_large', 'ファイル一覧の一時領域の上限を超えているか、書き込みできません。');
     }
     if (this.access) {
       let written = 0;
       while (written < bytes.byteLength) {
         const count = this.access.write(bytes.subarray(written), { at: this.size + written });
-        if (!count) throw new TransferError('storage_write', 'manifest spool を書き込めません。');
+        if (!count) throw new TransferError('storage_write', 'ファイル一覧の一時領域へ書き込めません。');
         written += count;
       }
     } else if (this.writable) {
@@ -451,14 +451,14 @@ export class ByteSpool {
   async read(offset, length) {
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0
       || offset + length > this.size || !this.finalized) {
-      throw new TransferError('spool_range', 'manifest spool の読出し範囲または状態が不正です。');
+      throw new TransferError('spool_range', 'ファイル一覧の一時領域の読み込み範囲または状態が不正です。');
     }
     if (this.access) {
       const out = new Uint8Array(length);
       let read = 0;
       while (read < length) {
         const count = this.access.read(out.subarray(read), { at: offset + read });
-        if (!count) throw new TransferError('truncated_frame', 'manifest spool が途中で切れています。');
+        if (!count) throw new TransferError('truncated_frame', 'ファイル一覧の一時データが途中で途切れています。');
         read += count;
       }
       return out;
@@ -466,7 +466,7 @@ export class ByteSpool {
     if (this.fileHandle) {
       const file = await this.fileHandle.getFile();
       const out = new Uint8Array(await file.slice(offset, offset + length).arrayBuffer());
-      if (out.byteLength !== length) throw new TransferError('truncated_frame', 'manifest spool が途中で切れています。');
+      if (out.byteLength !== length) throw new TransferError('truncated_frame', 'ファイル一覧の一時データが途中で途切れています。');
       return out;
     }
     const out = new Uint8Array(length);
@@ -482,7 +482,7 @@ export class ByteSpool {
       cursor = end;
       if (written === length) break;
     }
-    if (written !== length) throw new TransferError('truncated_frame', 'manifest spool が途中で切れています。');
+    if (written !== length) throw new TransferError('truncated_frame', 'ファイル一覧の一時データが途中で途切れています。');
     return out;
   }
 
@@ -796,15 +796,15 @@ const REQUIRED_WASM_API = ['codec_info', 'open_archive', 'validate_archive', 'ca
 
 async function initWorker(ctx, manifest, capabilities) {
   if (!manifest || typeof manifest !== 'object') {
-    throw new TransferError('artifact_missing', '転送 artifact manifest が取得できません。');
+    throw new TransferError('artifact_missing', '転送用の構成ファイルを取得できません。');
   }
   if (manifest.protocol_version !== PROTOCOL_VERSION || manifest.abi_version !== ABI_VERSION) {
     throw new TransferError('protocol_mismatch',
-      `転送 artifact の protocol ${String(manifest.protocol_version)}/abi ${String(manifest.abi_version)} は`
-      + ` ${PROTOCOL_VERSION}/${ABI_VERSION} と一致しません。再読み込みしてください。`);
+      `転送機能のバージョン (${String(manifest.protocol_version)}/${String(manifest.abi_version)}) が`
+      + ` ${PROTOCOL_VERSION}/${ABI_VERSION} と一致しません。ページを再読み込みしてください。`);
   }
   if (!manifest.glue_url || !manifest.wasm_url || !manifest.build_id) {
-    throw new TransferError('artifact_missing', '転送 WASM/glue の URL または build_id が artifact manifest にありません。');
+    throw new TransferError('artifact_missing', '転送用の構成ファイルに必須情報（モジュール URL またはビルド ID）がありません。');
   }
   for (const name of ['glue_url', 'wasm_url', 'worker_url']) {
     const url = new URL(manifest[name], self.location.href);
@@ -814,7 +814,7 @@ async function initWorker(ctx, manifest, capabilities) {
   }
   if (capabilities?.protocol_version !== PROTOCOL_VERSION
     || String(capabilities?.build?.abi_version) !== String(ABI_VERSION)) {
-    throw new TransferError('abi_mismatch', 'サーバーの転送 protocol/ABI が一致しません。');
+    throw new TransferError('abi_mismatch', 'サーバーの転送バージョンがこの画面と一致しません。');
   }
   ctx.manifest = manifest;
   ctx.capabilities = capabilities ?? null;
@@ -850,16 +850,16 @@ async function initWorker(ctx, manifest, capabilities) {
   }
   if (codec.build_id !== manifest.build_id) {
     throw new TransferError('abi_mismatch',
-      '転送 WASM build が artifact manifest と一致しません。ページを再読み込みしてください。');
+      '転送モジュールのビルドが構成ファイルと一致しません。ページを再読み込みしてください。');
   }
   const serverBuild = ctx.capabilities?.build?.wasm_build_id ?? '';
   if (!serverBuild) {
     throw new TransferError('wasm_unsupported',
-      'サーバーが転送 WASM の配布をサポートしていません (capabilities build.wasm_build_id がありません)。');
+      'サーバーが転送モジュールの検証情報に対応していません。');
   }
   if (serverBuild !== codec.build_id) {
     throw new TransferError('abi_mismatch',
-      'サーバーが期待する転送 WASM build と一致しません。ページを再読み込みしてください。');
+      'サーバーと転送モジュールのバージョンが一致しません。ページを再読み込みしてください。');
   }
   ctx.wasm = glue;
   ctx.codec = codec;
@@ -1242,7 +1242,7 @@ async function pendingSessions(ctx) {
     if (localIds.has(remote.session_id) || isTerminal(remote.state)) continue;
     sessions.push({ requestId: `admin:${remote.session_id}`, sessionId: remote.session_id, managed: true,
       revision: remote.revision, direction: remote.direction === 'import' ? 'imports' : 'exports',
-      state: remote.state, resumeMode: 'none', fileName: '別のブラウザ・失われた再開情報の転送', updatedAt: 0 });
+      state: remote.state, resumeMode: 'none', fileName: 'このブラウザに再開情報がない転送', updatedAt: 0 });
   }
   return sessions;
 }
@@ -1256,7 +1256,7 @@ async function managedSessions(ctx) {
 
 async function discardManagedSession(ctx, payload) {
   if (typeof payload.sessionId !== 'string' || !payload.sessionId || !/^[0-9]+$/.test(payload.revision || '')) {
-    throw new TransferError('protocol_error', '管理者取消に必要な session identity/revision がありません。');
+    throw new TransferError('protocol_error', '転送の破棄に必要な識別情報またはリビジョン情報がありません。');
   }
   const key = `admin:${payload.sessionId}`;
   let record = await ctx.store.get(key);
@@ -1771,7 +1771,7 @@ async function uploadFiles(ctx, handle, filePages) {
     const remaining = size - confirmed;
     const prefixSha = confirmed > 0n ? String(file.confirmed_prefix_sha256 ?? '') : null;
     if (confirmed > 0n && !prefixSha) {
-      throw new TransferError('protocol_error', `file_id ${fileId} の確定 prefix SHA がサーバーから返っていません。`);
+      throw new TransferError('protocol_error', `ファイル ${fileId} の受信済みデータ検証ハッシュがサーバーから返っていません。`);
     }
     const declaredNext = file.next_chunk_index !== undefined ? Number(file.next_chunk_index) : null;
     let chunkIndex = declaredNext ?? resumeChunkIndex(confirmed, chunkBytes);
@@ -1830,11 +1830,11 @@ async function uploadFiles(ctx, handle, filePages) {
     ));
     const emitted = parseDecimal(streamResult.emitted, -1n);
     if (produced !== size || emitted !== remaining) {
-      throw new TransferError('protocol_error', `file_id ${fileId} の展開サイズが manifest と一致しません。`);
+      throw new TransferError('protocol_error', `ファイル ${fileId} の展開サイズがファイル一覧と一致しません。`);
     }
     if (!/^[a-f0-9]{64}$/.test(file.sha256 || '') || file.sha256 !== streamResult.sha256
       || parseDecimal(streamResult.file_size, -1n) !== size) {
-      throw new TransferError('hash_mismatch', `file_id ${fileId} の SHA がサーバー申告と一致しません。`);
+      throw new TransferError('hash_mismatch', `ファイル ${fileId} の検証ハッシュがサーバー側の情報と一致しません。`);
     }
     await emitRecord(true);
   }
@@ -1925,7 +1925,7 @@ async function runExport(ctx, payload) {
   if (payload.requestId && !resume) throw new TransferError('resume_missing', '再開用の記録がありません。');
   if (resume) {
     restoreSessionRecord(ctx, resume);
-    if (ctx.direction !== 'exports') throw new TransferError('resume_missing', '書き出し session ではありません。');
+    if (ctx.direction !== 'exports') throw new TransferError('resume_missing', '書き出し用の転送データではありません。');
     await recoverCreation(ctx);
     if (ctx.pendingOperation) await recoverPendingOperation(ctx);
     const retained = adoptStatus(ctx, (await apiRequest(ctx, sessionPath(ctx))).body);
@@ -2065,15 +2065,15 @@ async function fetchExportManifest(ctx) {
       await verifyChunkDigest(response);
       const declared = parseDecimal(response.headers.get('x-transfer-manifest-bytes'), -1n);
       if (declared <= 0n || declared > BigInt(ctx.limits.manifestBytes) || (total !== null && total !== declared)) {
-        throw new TransferError('manifest_too_large', 'manifest の全サイズが不正または途中で変化しました。');
+        throw new TransferError('manifest_too_large', 'ファイル一覧の全体サイズが不正、または途中で変化しました。');
       }
       total = declared;
       const remaining = total - BigInt(spool.size);
       const expected = remaining < BigInt(ctx.limits.chunkBytes) ? remaining : BigInt(ctx.limits.chunkBytes);
-      if (expected <= 0n || BigInt(response.bytes.byteLength) !== expected) throw new TransferError('truncated_frame', 'manifest chunk が予定長に一致しません。');
+      if (expected <= 0n || BigInt(response.bytes.byteLength) !== expected) throw new TransferError('truncated_frame', 'ファイル一覧の受信データ長が予定と一致しません。');
       await spool.append(response.bytes);
       const last = binaryLast(response);
-      if (last !== (BigInt(spool.size) === total)) throw new TransferError('truncated_frame', 'manifest の終端と全サイズが一致しません。');
+      if (last !== (BigInt(spool.size) === total)) throw new TransferError('truncated_frame', 'ファイル一覧の終端と全体サイズが一致しません。');
       progress(ctx, { phase: 'manifest', received: String(spool.size), total: total.toString() });
       if (last) { await spool.finalize(); return { spool, size: spool.size }; }
     }
@@ -2103,7 +2103,7 @@ export function createExportReader(ctx, manifestSpool) {
       if ((h.file_id === lastRecordFile && (lastRecordFinal || h.chunk_index !== lastRecordChunk + 1))
         || (h.file_id !== lastRecordFile && (h.file_id !== lastRecordFile + 1 || !lastRecordFinal || h.chunk_index !== 0))
         || (!h.final && record.payload.byteLength !== unit)) {
-        throw new TransferError('invalid_frame', 'snapshot の file/chunk 順またはレコード長が不正です。');
+        throw new TransferError('invalid_frame', '書き出しデータの順序またはレコード長が不正です。');
       }
       if (h.sha256 && await sha256Hex(record.payload) !== h.sha256) throw new TransferError('hash_mismatch', 'export record の SHA が一致しません。');
       lastRecordFile = h.file_id; lastRecordChunk = h.chunk_index; lastRecordFinal = h.final;
@@ -2141,7 +2141,7 @@ export function createExportReader(ctx, manifestSpool) {
       // Empty files have no read callback, but their final records still belong to the batch plan.
       if (head.header.file_id < file && head.header.final && !head.payload.byteLength && head.header.chunk_index === 0) { queue.shift(); continue; }
       if (head.header.file_id !== file || head.header.chunk_index !== index || head.used !== within) {
-        throw new TransferError('invalid_frame', '要求した file/offset と snapshot batch が一致しません。');
+        throw new TransferError('invalid_frame', '要求したファイル位置と受信データが一致しません。');
       }
       const take = Math.min(want, head.payload.byteLength - within);
       if (take <= 0) throw new TransferError('truncated_frame', '空のレコードを本文として受け取りました。');
@@ -2155,7 +2155,7 @@ export function createExportReader(ctx, manifestSpool) {
   return {
     async readManifest(offset, length) {
       throwIfAborted(ctx);
-      if (length > ctx.limits.codecIoBytes) throw new TransferError('protocol_error', 'manifest read が64 KiBを超えました。');
+      if (length > ctx.limits.codecIoBytes) throw new TransferError('protocol_error', 'ファイル一覧の読み込みサイズが 64 KiB を超えました。');
       return manifestSpool.read(offset, length);
     },
     async readChunk(_novel, _path, offset, length, fileId) {
@@ -2187,7 +2187,7 @@ export function createExportReader(ctx, manifestSpool) {
       for (;;) {
         await fillQueue();
         if (queue.some((record) => record.payload.byteLength || !record.header.final)) {
-          throw new TransferError('invalid_frame', 'manifest にない、または未読の export record が残っています。');
+          throw new TransferError('invalid_frame', 'ファイル一覧にない、または未読の書き出しデータが残っています。');
         }
         queue = [];
         if (lastBatch) {

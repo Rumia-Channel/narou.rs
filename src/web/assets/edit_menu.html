@@ -157,8 +157,8 @@
   <div class="container">
     <h1>個別メニューの編集</h1>
     <ul class="instructions">
-      <li>編集内容はブラウザに保存されます。他のPCのブラウザでも同じ内容にしたい場合は下部にあるメモ帳を使ってコピペして下さい。</li>
-      <li>書式は「ラベル&lt;&gt;コマンド」になっています。空行や不正な書式の場合は無視されます。また、ラベル部分は自由に設定出来ます。</li>
+      <li>編集内容はブラウザに保存されます。他のPCのブラウザでも同じ内容にしたい場合は下部にあるメモ帳を使ってコピー＆ペーストしてください。</li>
+      <li>書式は「ラベル&lt;&gt;コマンド」になっています。空行や不正な書式の場合は無視されます。また、ラベル部分は自由に設定できます。</li>
     </ul>
     <div class="edit-row">
       <div class="item-list-col">
@@ -185,13 +185,13 @@
       <div style="flex:2;text-align:center">
         <button class="btn btn-primary" id="btn-save">保存</button>
         <button class="btn" id="btn-clear">消去</button>
-        <button class="btn" id="btn-reset">デフォに戻す</button>
+        <button class="btn" id="btn-reset">既定に戻す</button>
       </div>
       <div style="flex:1"></div>
     </div>
     <div class="notepad-section">
       <span class="panel-label">メモ帳</span>
-      <span class="notepad-hint">※自動でサーバに保存されます</span>
+      <span class="notepad-hint">※自動でサーバーに保存されます</span>
       <span class="notepad-status" id="notepad-status"></span>
       <textarea id="notepad-area"></textarea>
     </div>
@@ -207,6 +207,7 @@
       { label: '小説の変換設定', command: 'setting' },
       { label: '差分を表示', command: 'diff' },
       { label: 'タグを編集', command: 'edit_tag' },
+      { label: '非表示 / 表示に戻す', command: 'hidden_toggle' },
       { label: '凍結 or 解凍', command: 'freeze_toggle' },
       { label: '更新', command: 'update' },
       { label: '凍結済みでも更新', command: 'update_force' },
@@ -223,7 +224,7 @@
     ];
 
     var DEFAULT_COMMANDS = [
-      'setting', 'diff', 'edit_tag', 'divider',
+      'setting', 'diff', 'edit_tag', 'hidden_toggle', 'divider',
       'freeze_toggle', 'update', 'update_force', 'send', 'divider',
       'remove', 'convert', 'epub_order', 'inspect', 'divider', 'folder', 'backup', 'download_force',
       'mail', 'author_comments'
@@ -368,7 +369,7 @@
             if (result.applied) {
               showNotepadStatus('他の画面の変更を反映しました');
             } else if (result.keptLocalEdits) {
-              showNotepadStatus('サーバのメモ帳が更新されました。入力内容は保持しています', true);
+              showNotepadStatus('サーバーのメモ帳が更新されました。入力内容は保持しています', true);
             }
           }
         } catch (_) {}

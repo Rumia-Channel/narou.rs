@@ -112,7 +112,7 @@ impl NovelSettingsSaveResult {
         let mut payload = serde_json::json!({
             "success": self.failure.is_none(),
             "partial": self.failure.is_some() && (!self.settings.is_empty() || self.replace_patterns.is_some()),
-            "message": self.failure.as_ref().map(ToString::to_string).unwrap_or_else(|| "Settings saved".into()),
+            "message": self.failure.as_ref().map(ToString::to_string).unwrap_or_else(|| "設定を保存しました".into()),
             "settings": settings,
         });
         if let Some(patterns) = &self.replace_patterns {
@@ -434,10 +434,10 @@ fn parse_bool_value(value: &serde_json::Value) -> Result<Option<IniValue>, Strin
                 "" => Ok(None),
                 "true" => Ok(Some(IniValue::Boolean(true))),
                 "false" => Ok(Some(IniValue::Boolean(false))),
-                _ => Err("true か false を指定して下さい".to_string()),
+                _ => Err("true か false を指定してください".to_string()),
             }
         }
-        _ => Err("true か false を指定して下さい".to_string()),
+        _ => Err("true か false を指定してください".to_string()),
     }
 }
 
@@ -447,7 +447,7 @@ fn parse_integer_value(value: &serde_json::Value) -> Result<Option<IniValue>, St
         serde_json::Value::Number(raw) => raw
             .as_i64()
             .map(|v| Some(IniValue::Integer(v)))
-            .ok_or_else(|| "整数を指定して下さい".to_string()),
+            .ok_or_else(|| "整数を指定してください".to_string()),
         serde_json::Value::String(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -456,10 +456,10 @@ fn parse_integer_value(value: &serde_json::Value) -> Result<Option<IniValue>, St
                 trimmed
                     .parse::<i64>()
                     .map(|v| Some(IniValue::Integer(v)))
-                    .map_err(|_| "整数を指定して下さい".to_string())
+                    .map_err(|_| "整数を指定してください".to_string())
             }
         }
-        _ => Err("整数を指定して下さい".to_string()),
+        _ => Err("整数を指定してください".to_string()),
     }
 }
 
@@ -469,7 +469,7 @@ fn parse_float_value(value: &serde_json::Value) -> Result<Option<IniValue>, Stri
         serde_json::Value::Number(raw) => raw
             .as_f64()
             .map(|v| Some(IniValue::Float(v)))
-            .ok_or_else(|| "数値を指定して下さい".to_string()),
+            .ok_or_else(|| "数値を指定してください".to_string()),
         serde_json::Value::String(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -478,10 +478,10 @@ fn parse_float_value(value: &serde_json::Value) -> Result<Option<IniValue>, Stri
                 trimmed
                     .parse::<f64>()
                     .map(|v| Some(IniValue::Float(v)))
-                    .map_err(|_| "数値を指定して下さい".to_string())
+                    .map_err(|_| "数値を指定してください".to_string())
             }
         }
-        _ => Err("数値を指定して下さい".to_string()),
+        _ => Err("数値を指定してください".to_string()),
     }
 }
 
@@ -497,7 +497,7 @@ fn parse_string_value(value: &serde_json::Value) -> Result<Option<IniValue>, Str
         }
         serde_json::Value::Number(raw) => Ok(Some(IniValue::String(raw.to_string()))),
         serde_json::Value::Bool(raw) => Ok(Some(IniValue::String(raw.to_string()))),
-        _ => Err("文字列を指定して下さい".to_string()),
+        _ => Err("文字列を指定してください".to_string()),
     }
 }
 
@@ -519,10 +519,10 @@ fn parse_select_value(
             if keys.iter().any(|key| key == trimmed) {
                 Ok(Some(IniValue::String(trimmed.to_string())))
             } else {
-                Err("選択肢の中から指定して下さい".to_string())
+                Err("選択肢の中から指定してください".to_string())
             }
         }
-        _ => Err("選択肢の中から指定して下さい".to_string()),
+        _ => Err("選択肢の中から指定してください".to_string()),
     }
 }
 
@@ -540,10 +540,10 @@ fn parse_multiple_value(
             let mut selected = Vec::new();
             for item in items {
                 let Some(raw) = item.as_str() else {
-                    return Err("選択肢の中から指定して下さい".to_string());
+                    return Err("選択肢の中から指定してください".to_string());
                 };
                 if !keys.iter().any(|key| key == raw) {
-                    return Err("選択肢の中から指定して下さい".to_string());
+                    return Err("選択肢の中から指定してください".to_string());
                 }
                 selected.push(raw.to_string());
             }
@@ -561,7 +561,7 @@ fn parse_multiple_value(
                 Ok(Some(IniValue::String(trimmed.to_string())))
             }
         }
-        _ => Err("選択肢の中から指定して下さい".to_string()),
+        _ => Err("選択肢の中から指定してください".to_string()),
     }
 }
 

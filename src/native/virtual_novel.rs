@@ -27,7 +27,7 @@ use crate::native::object_store::{NativeStore, NativeStores};
 use crate::platform::{NovelId, NovelObjectKeys, NovelRepository};
 use crate::virtual_novel::{self, AttributeComposition, VirtualNovelMembers};
 
-/// 仮想小説の属性分類 (小説 / 漫画)。
+/// バーチャル小説の属性分類 (小説 / 漫画)。
 ///
 /// 分類は通常タグとは別の `attribute_tag` フィールドに保存し、表示機能の
 /// ON / OFF とは独立に保持する。
@@ -39,7 +39,7 @@ pub struct AttributeState {
     pub attribute_tag: &'static str,
 }
 
-/// 仮想小説の登録内容。メンバーは登録順。
+/// バーチャル小説の登録内容。メンバーは登録順。
 #[derive(Debug, Clone)]
 pub struct NewVirtualNovel {
     pub title: String,
@@ -79,7 +79,7 @@ fn composition_in<'a>(
         let record = lookup(*member)
             .ok_or_else(|| NarouError::Database(format!("作品が見つかりません: {member}")))?;
         if record.ncode.as_deref().is_some_and(virtual_novel::is_virtual_ncode) {
-            return Err(NarouError::InvalidTarget(format!("仮想小説をメンバーにはできません: {member}")));
+            return Err(NarouError::InvalidTarget(format!("バーチャル小説をメンバーにはできません: {member}")));
         }
         composition.add(Some(member_attribute_tag(record, sites)));
     }
@@ -95,7 +95,7 @@ fn member_attribute_tag(record: &NovelRecord, sites: &[SiteSetting]) -> &'static
 ///
 /// 単一種別のときはメンバー構成から自動分類し、混在しているときは保存済みの
 /// 値 (利用者の選択) を優先する。保存値が無いときは小説を既定とする。
-/// サイト設定は 1 度だけ読み込む。分類を確定できない仮想小説は省く。
+/// サイト設定は 1 度だけ読み込む。分類を確定できないバーチャル小説は省く。
 pub fn attribute_states_in(members: &VirtualNovelMembers) -> BTreeMap<i64, AttributeState> {
     let sites = crate::downloader::site_setting::effective_site_settings();
     let mut states = BTreeMap::new();
@@ -130,14 +130,14 @@ pub fn set_attribute(id: i64, requested: &str) -> Result<AttributeState> {
     let sites = crate::downloader::site_setting::effective_site_settings();
     mutate(&[id], None, |records, members, _| {
         let ids = members.get(id)
-            .ok_or_else(|| NarouError::Database(format!("仮想小説 vs_{id} は登録されていません")))?;
+            .ok_or_else(|| NarouError::Database(format!("バーチャル小説 vs_{id} は登録されていません")))?;
         let composition = composition_in(ids, &sites, |id| records.get(&id))?;
         if !composition.is_mixed() {
             return Err(NarouError::InvalidTarget("混在していないバーチャル小説の属性タグは変更できません".into()));
         }
         let attribute_tag = composition.resolve(Some(requested), None).map_err(NarouError::InvalidTarget)?;
         let record = records.get_mut(&id)
-            .ok_or_else(|| NarouError::Database(format!("仮想小説 vs_{id} が見つかりません")))?;
+            .ok_or_else(|| NarouError::Database(format!("バーチャル小説 vs_{id} が見つかりません")))?;
         record.set_attribute_tag(attribute_tag);
         Ok(AttributeState { mixed: true, attribute_tag })
     })
@@ -152,9 +152,9 @@ pub fn reconcile_attribute_tags() -> Result<()> {
     let sites = crate::downloader::site_setting::effective_site_settings();
     for id in all.groups.keys().copied() {
         let result = mutate(&[id], None, |records, members, _| {
-            let member_ids = members.get(id).ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id}")))?;
+            let member_ids = members.get(id).ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id}")))?;
             let composition = composition_in(member_ids, &sites, |id| records.get(&id))?;
-            let record = records.get_mut(&id).ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id}")))?;
+            let record = records.get_mut(&id).ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id}")))?;
             let attribute = composition.resolve(None, record.attribute_tag()).map_err(NarouError::InvalidTarget)?;
             record.set_attribute_tag(attribute);
             Ok(())
@@ -167,7 +167,7 @@ pub fn reconcile_attribute_tags() -> Result<()> {
 }
 
 
-/// 仮想小説の行を作り、メンバー構成を保存する。
+/// バーチャル小説の行を作り、メンバー構成を保存する。
 pub fn create(input: NewVirtualNovel) -> Result<NovelRecord> {
     if input.title.trim().is_empty() {
         return Err(NarouError::InvalidTarget("タイトルを指定してください".into()));
@@ -361,7 +361,7 @@ pub fn replace_imported_parent(
     member_ids: Vec<i64>,
 ) -> Result<()> {
     let sites = crate::downloader::site_setting::effective_site_settings();
-    let expected = load()?.get(id).ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id}")))?.to_vec();
+    let expected = load()?.get(id).ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id}")))?.to_vec();
     with_member_inputs(write, &member_ids, Some((id, expected)), |inputs| inputs.commit(|records, members, _| {
         virtual_novel::validate_members(&member_ids).map_err(NarouError::InvalidTarget)?;
         if !members.groups.contains_key(&id) {
@@ -431,7 +431,7 @@ fn summarize_members(
             .is_some_and(virtual_novel::is_virtual_ncode)
         {
             return Err(NarouError::InvalidTarget(format!(
-                "仮想小説をメンバーにはできません: {member}"
+                "バーチャル小説をメンバーにはできません: {member}"
             )));
         }
         let count = *counts.get(member).ok_or_else(|| NarouError::Platform("virtual member inputs changed during metadata commit".into()))?;
@@ -440,33 +440,33 @@ fn summarize_members(
     Ok(summary)
 }
 
-/// 既存の仮想小説へメンバーを追加する。メンバー行は一覧から隠れ、EPUB は
-/// 登録順の末尾へ結合される。仮想小説のタグ・話数・最新話掲載日も更新する。
+/// 既存のバーチャル小説へメンバーを追加する。メンバー行は一覧から隠れ、EPUB は
+/// 登録順の末尾へ結合される。バーチャル小説のタグ・話数・最新話掲載日も更新する。
 pub fn add_members(id: i64, new_members: Vec<i64>) -> Result<()> {
     let sites = crate::downloader::site_setting::effective_site_settings();
     let write = write_for_id(id)?;
-    let expected = load()?.get(id).ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id}")))?.to_vec();
+    let expected = load()?.get(id).ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id}")))?.to_vec();
     let mut requested = expected.clone();
     requested.extend(new_members.iter().copied());
     with_member_inputs(&write, &requested, Some((id, expected)), |inputs| inputs.commit(|records, members, _| {
         members.append(id, new_members).map_err(NarouError::InvalidTarget)?;
         let summary = summarize_members(members.get(id).expect("validated virtual novel"), records, &inputs.counts, &sites)?;
         let record = records.get_mut(&id)
-            .ok_or_else(|| NarouError::Database(format!("仮想小説 vs_{id} が見つかりません")))?;
+            .ok_or_else(|| NarouError::Database(format!("バーチャル小説 vs_{id} が見つかりません")))?;
         summary.refresh(record).map_err(NarouError::InvalidTarget)
     }))
 }
 
-/// 仮想小説の行とメンバー構成を削除する。実小説は残す。
+/// バーチャル小説の行とメンバー構成を削除する。実小説は残す。
 pub fn remove(id: i64) -> Result<()> {
     use crate::platform::{GateState, NovelAccessFence};
     let write = write_for_id(id)?;
     let store = NativeStore::for_current_root()?;
     store.with_open_write(write.fence(), || {
         let record = NativeNovelRepository::new().get_current_sync(NovelId(id))?
-            .ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id}")))?;
+            .ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id}")))?;
         if record.ncode.as_deref() != Some(virtual_novel::ncode(id).as_str()) || load()?.get(id).is_none() {
-            return Err(NarouError::Database(format!("仮想小説 vs_{id} は登録されていません")));
+            return Err(NarouError::Database(format!("バーチャル小説 vs_{id} は登録されていません")));
         }
         Ok(())
     })?;
@@ -494,7 +494,7 @@ pub fn reorder_by_ids(id: i64, ordered: Vec<i64>) -> Result<()> {
 pub fn reorder_by_positions(id: i64, positions: &[usize]) -> Result<()> {
     update_members(id, |all| {
         let members = all.get(id)
-            .ok_or_else(|| NarouError::Database(format!("仮想小説 vs_{id} がありません")))?;
+            .ok_or_else(|| NarouError::Database(format!("バーチャル小説 vs_{id} がありません")))?;
         if positions.len() != members.len() {
             return Err(NarouError::InvalidTarget("現在のメンバーを全件指定してください".into()));
         }
@@ -605,9 +605,9 @@ fn mutate_with_fences<T>(
 /// メンバーを登録順に 1 つの EPUB へ結合する。
 ///
 /// 各メンバーの `toc.yaml` / `本文/*.yaml` を一時ディレクトリへ連結し、
-/// 通常の [`NovelConverter`] に仮想小説のレコードとして渡す。メンバーの
+/// 通常の [`NovelConverter`] にバーチャル小説のレコードとして渡す。メンバーの
 /// 先頭セクションにはメンバータイトルを章見出しとして設定する。完成した
-/// 出力は仮想小説の保存フォルダへコピーし、そのパスを返す。
+/// 出力はバーチャル小説の保存フォルダへコピーし、そのパスを返す。
 pub fn convert_virtual(
     write: &crate::application::novel_access::NovelWriteGuard,
     id: i64,

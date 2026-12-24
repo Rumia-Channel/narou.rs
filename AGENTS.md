@@ -4,12 +4,12 @@
 narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウェア）の互換実装をRustで作るプロジェクト。CLI・Web UI・変換出力など、外部から観測できる挙動の narou.rb 互換を目指す。
 
 ## 実装状況
-`COMMANDS.md` が narou.rb 全24コマンドと Rust 拡張 (`db`/`illust`/`login`/`author`) 計28コマンドのオプション・挙動・実装状況を管理するマスタードキュメントである。最新の実装状況はそこを参照すること。
+`COMMANDS.md` が narou.rb 全24コマンドと Rust 拡張 10 コマンド (`db`/`illust`/`login`/`author`/`hidden`/`virtual`/`export`/`import`/`api`/`epub-order`) 計34コマンドのオプション・挙動・実装状況を管理するマスタードキュメントである。最新の実装状況はそこを参照すること。
 
 | 完了度 | コマンド数 | 内訳 |
 |:------:|:---------:|------|
-| ✅ 完了 | 24 | init, list, tag, freeze, remove, setting, diff, send, mail, backup, clean, illust, author, help, version, log, folder, browser, alias, inspect, csv, trace, db, login |
-| 🟡 部分 | 4 | download, update, convert, web |
+| ✅ 完了 | 29 | init, list, tag, freeze, remove, setting, diff, send, mail, backup, clean, illust, author, hidden, export, import, login, api, db, help, version, log, folder, browser, alias, inspect, csv, trace, epub-order |
+| 🟡 部分 | 5 | download, update, convert, web, virtual |
 | ❌ 未実装 | 0 | — (全コマンド実装済み) |
 
 ## Porting Policy
@@ -22,7 +22,7 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 ## 互換性の要件レベル
 - 外部から観測できる挙動の互換性は**妥協せず完璧に**追求する。これには以下が含まれる:
   - **設定ファイルの位置**: `.narou/local_setting.yaml`、`~/.narousetting/global_setting.yaml` など、Ruby 版と同一パスに配置する。
-  - **設定ファイルの読み書き互換**: Rust が書いた YAML を Ruby が読め、Ruby が書いた YAML を Rust が読めること。`---` ヘッダの有無など形式の差は許容されるが、意味論（キー名・値の型・構造）は一致させる。
+  - **設定ファイルの読み書き互換**: Rust が書いた YAML を Ruby が読め、Ruby が書いた YAML を Rust が読めること。`---` ヘッダーの有無など形式の差は許容されるが、意味論（キー名・値の型・構造）は一致させる。
   - **全設定項目の読み書き**: Rust 側に未実装の機能（send、mail、device 変更自動調整等）の設定項目であっても、`narou setting` コマンドで読み取り・設定・削除が可能であること。`default.*`、`force.*`、`default_args.*` 系の動的変数名もすべて受け付けること。
   - **CLI の引数・戻り値・エラーメッセージ・終了コード**: Ruby 版と同一であること。
   - **`webnovel/*.yaml` や `.narou/` 配下のデータ構造**: Ruby 版が読める形式を維持すること。
@@ -98,14 +98,14 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 - **Workers の継続追跡**: 一括更新 (`/api/update` の update-all と対象なしの汎用 Update ジョブ) と定期更新の最終ページから、登録作者ごとの `author_check` ジョブを投入する。個別更新では投入しない。小説 0 件でも確認し、`update.disabled-author-tracking` は自動確認だけを止める。実効 YAML・Cookie・待機ポリシーは既存 `DownloadTargetExpander::author_works` を共有し、`NovelRepository::contains_toc_urls` で管理済み作品を除外して通常 Download ジョブへ流す。D1 は primary の URL 索引を 100 URL ずつ検索し、作品レコード全件を読み込まない。実行時と一覧取得後に追跡登録を再確認し、解除済みの古い確認ジョブはスキップする。すでに投入済みの通常 Download ジョブは作者解除では取り消さない。
 - **作者の CLI / Web**: CLI は Native のローカルライブラリだけを操作する (`narou author add|list|remove|check`)。Workers 向けの CLI・Native CLI から Workers へのリモート接続機能は提供しない。番号は 1 始まりで 0 を拒否する。Native・Workers 共通の設定「作者」タブと `GET/POST/DELETE /api/authors`、`POST /api/authors/check` を提供し、Workers の作者操作はこの Web UI と API を使う。解除は追跡だけを消して作品を保持し、単発の作者 URL ダウンロードを継続登録へ変えない。
 - **セッション ID と小説の対応**: 保存したログインには UUID を振り (`LoginGroup.id`)、小説レコードは「どのセッションで成功したか」を `login_session` に持つ (SQLite `novels.login_session` / `*.yaml` の `login_session:`)。`requires_login` は「Cookie が要る」、`login_session` は「どれを使うか」を表す。フラグ付きの小説は次回以降、その ID の資格情報を最初のリクエストから送るので、一覧を毎回総当たりしない。ID が無い旧データはストア読み込み時に採番して書き戻す (小説側が覚える値なので不変)。採用した資格情報が消えていた場合は先頭にフォールバックし、次の成功で ID を書き直す。
-- **複数ログインと試行順**: 保存は 1 サイトにつき **順序つきのログインリスト**（`LoginGroup`）で、並び順がそのまま試行順になる。ダウンロード時は保存済みを順に試し、ログイン壁は成功した時点で、部分一覧は「欠けが消えた／話数が増えた」時点で打ち切る。採用したログインはその後の本文取得にも使う。送るヘッダは `merged_cookie()` が各ホストの Cookie を 1 本に畳んで作り、名前が衝突したときは具体的なホストを優先する。`Set-Cookie` の書き戻しは「その応答で実際に送ったログイン」だけを更新する（同じサイトの別アカウントのセッションを壊さないため）。
-- **CLI / Web**: `narou login list` はサイトごとに番号・名前・短縮 ID・ホスト数を表示する。`import <file> --name <名前>`（そのファイルが持ち込むログインに名前を付ける）、`rename <site> <番号> <名前>`（空文字で名前を消す）、`order <site> 2,1,3`（1 始まりの番号で試行順を指定。全件指定が必要）、`clear [<site>] [--index N]`（サイト内の 1 件、またはサイトごと削除）、`clear`（全削除）を備える。Cookie の直接登録は廃止し、取り込みとブラウザ取得 (`narou_rs_login`) だけが登録経路。Web UI の設定ページ「ログイン」タブも同じ操作（取り込み・名前変更・上下ボタンでの並べ替え・1 件削除・サイト削除・全削除）ができる。API は `GET /api/login`、`POST /api/login/import|rename|order`、`DELETE /api/login`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}`。
+- **複数ログインと試行順**: 保存は 1 サイトにつき **順序つきのログインリスト**（`LoginGroup`）で、並び順がそのまま試行順になる。ダウンロード時は保存済みを順に試し、ログイン壁は成功した時点で、部分一覧は「欠けが消えた／話数が増えた」時点で打ち切る。採用したログインはその後の本文取得にも使う。送るヘッダーは `merged_cookie()` が各ホストの Cookie を 1 本に畳んで作り、名前が衝突したときは具体的なホストを優先する。`Set-Cookie` の書き戻しは「その応答で実際に送ったログイン」だけを更新する（同じサイトの別アカウントのセッションを壊さないため）。
+- **CLI / Web**: `narou login list` はサイトごとに番号・名前・短縮 ID・ホスト数を表示する。`import <file> --name <名前>`（そのファイルが持ち込むログインに名前を付ける）、`rename <site> <番号> <名前>`（空文字で名前を消す）、`order <site> 2,1,3`（1 始まりの番号で試行順を指定。全件指定が必要）、`clear [<site>] [--index N]`（サイト内の 1 件、またはサイトごと削除）、`clear`（全削除）を備える。CLI の Cookie 直接登録サブコマンドは廃止しており、登録経路はエクスポートの取り込み (`narou login import`)、ブラウザ取得 (`narou_rs_login`)、および Web UI の Cookie ヘッダー貼り付け登録 (`POST /api/login/cookie`)。Web UI の設定ページ「ログイン」タブでも同じ操作（取り込み・Cookie 貼り付け登録・名前変更・上下ボタンでの並べ替え・1 件削除・サイト削除・全削除）ができる。API は `GET /api/login`、`POST /api/login/import|cookie|rename|order`、`DELETE /api/login`、`DELETE /api/login/{site}`、`DELETE /api/login/{site}/{index}`。
 - **書き出し形式**: `narou_login_export.yaml` は version 3（`sites:` にサイト → ログインの並び）。version 2（`credentials:` にホストごとの 1 本、同じ位置が同じアカウント）と version 1（`cookies:` の host→cookie マップ）も読める。サイト定義が読めない環境では、まとめ先が分からない旧データはホスト単位のまま残す。
 - **取り込み単位で名前をつける**: `narou login import <file> --name 本垢`（Web UI は取り込み欄の名前入力。空欄なら選択したファイル名から拡張子を除いた名前）で、そのファイルが持ち込むログインに名前が付く。ホストごとに分かれて書かれた旧形式（版 1 / 版 2）は読み込み時にホストごとに並べ直して 1 ログインへ畳むので、**1 ファイル = 1 セッション = 1 名前**になる（1 ファイルに複数セッションがあるときだけ `名前 1`, `名前 2` と番号が付く）。取得時に付けたければ `narou_rs_login --name 本垢`。
 - **過去に分解されたデータの修復**: 保存済みのログインが「ホストが重ならず Cookie 名も衝突しない」組み合わせなら、読み込み時に 1 ログインへ畳んで書き戻す（別アカウントは Cookie 名が衝突するので分かれたまま残る）。
 - **Cookie の取得範囲**: 取得側はサイトのドメインファミリー（サイト自身・親ドメイン・兄弟サブドメイン）を **1 つのログインにまとめて** 保存する。Pixiv のように `.pixiv.net` にセッションを置くサイトで `www.pixiv.net` だけを見るとセッションを取り落とす。まとめ先のサイト名はサイト定義のドメインで決め、定義が無ければホストをそのまま使う（親ドメインのキーは配下の定義があればそこへ寄せる）。`Set-Cookie` の書き戻しも同じログインへ行う。
 - **ブラウザプロファイル**: `narou_rs_login` は**毎回まっさらな一時プロファイル**（`%TEMP%/narou-rs-login-<pid>`）でブラウザを開く。前回のログインを持ち越すと、別アカウントで入るためにログアウト→ログインを挟むことになり、その途中でセッションが切れやすい。Cookie を保存・書き出ししたあとプロファイルは削除する（取得に失敗したときは残すので、原因を見たり再試行に使える）。使い回したい場合だけ `--profile <DIR>` を指定する（ブラウザの保存ログインや拡張を使いたいとき）。取得後は対象 URL を 1 回取得し、サイト定義の `error_message` / `login_pattern` に当たる場合は「ログインできていない」と警告する（Python ブリッジの `/dashboard` リダイレクト判定に相当）。
-- 配布物: `narou_rs_login` もリリース zip に同梱する（`scripts/package-release.ps1` の `-LoginBinaryPath`、`.github/workflows/release.yml` の helper build / sign / package、`cargo local-build` のすべてに対応済み）。Windows では他のサブ実行ファイルと同じく署名対象に含める。`narou_rs_mcp` (MCP の stdIO 版) も同じ形で同梱する（`-McpBinaryPath`、未指定なら同梱しない）。`scripts/package-release.ps1` は `-Platform win` のとき本体・updater・backup・login の Authenticode 署名を梱包前に検証し、未署名なら失敗する（`-SkipSignatureCheck` は署名できないローカル確認専用で、リリース CI からは指定しない）。
+- 配布物: `narou_rs_login` もリリース zip に同梱する（`scripts/package-release.ps1` の `-LoginBinaryPath`、`.github/workflows/release.yml` の helper build / sign / package、`cargo local-build` のすべてに対応済み）。Windows では他のサブ実行ファイルと同じく署名対象に含める。`narou_rs_mcp` (MCP の stdio 版) も同じ形で同梱する（`-McpBinaryPath`、未指定なら同梱しない）。`scripts/package-release.ps1` は `-Platform win` のとき本体・updater・backup・login の Authenticode 署名を梱包前に検証し、未署名なら失敗する（`-SkipSignatureCheck` は署名できないローカル確認専用で、リリース CI からは指定しない）。
 
 ## セキュリティ境界 (2026-10 強化)
 - **Native Web UI の loopback 認証**: `127.0.0.1` / `localhost` / `::1` bind かつ Basic 認証なしのとき、`narou web` は起動ごとの一度きりチケットを URL に付けてブラウザへ渡し、`/` で HttpOnly / SameSite=Strict / 30 日有効の `narou_ui_token` Cookie に交換する。`/api/*`・`/ws`・`/novels/{id}/download` はこの Cookie または `x-narou-internal-token`（`.narou/server.pid` の制御トークン）を要求する。静的なページと `/assets/*` は公開のまま。トークン本体は `.narou/ui_token`（0600）に永続化し、再起動・セルフアップデート後もブラウザのセッションを維持する。`local_ui_auth_required()` は固定フラグではなく現在の `ServerSecurity` から毎回判定する。**reverse proxy モードでも loopback ならトークンを要求する**（2026-10 修正）：同じ端末の別プロセスは `Host` / `Origin` を自由に書けるため、これらは認証の代替にならない。チケットは使う origin（Host）ごとに 1 回だけ有効で、reverse proxy 経由の公開ホストと直接アクセスの双方を開ける。詳細は `WEBUI.md` §8.1.1。
@@ -117,18 +117,18 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
   - **並べ替え** (issue #46, 2026-10-28): お気に入り一覧はドラッグ＆ドロップで並べ替えられる。`reorder` は `order` に載ったタグだけを元の位置同士で並べ替え、載っていないタグは位置を保つ (未知のタグは無視)。
 - **タグ一覧の並び順** (issue #46, 2026-10-28): メインメニューの「タグ」の並び順は `webui.tag-sort-order` (既定 `favorites_first`) で決める。値は `favorites_first` / `alphabetical` / `count` / `registered`。並び替えの共通実装は `src/application/webui/tag_order.rs` (`TagSortOrder` / `sort_tags`)、native / Worker 共通。「登録順」の連番表は `src/application/tag_sequence.rs` (`TagSequence` / `library_tags` / `registered_ranks`) が持ち、native と Worker が同じ規則を使う。設定ページは `setting_info.rs` の `webui` タブに選択項目として出る。
 - **タグの登録順** (issue #46, 2026-10-29): 「登録順」は各タグが付いた小説のうち ID が最小のものを登録順としており、古い小説へ後からタグを付けたときや ID の小さいほうへ後からタグを追加したときには「タグがライブラリへ入った順」と食い違っていた。タグごとにグローバルな連番を振り、在庫の `tag_sequence` キー (Native は `.narou/tag_sequence.yaml` / SQLite・Worker は `app_state('inv','tag_sequence')`) へ保存する。native のストアは `src/native/tag_sequence.rs`、Worker の D1 ストアは `worker_entry/src/tag_sequence.rs` (スナップショット CAS)。**連番表の更新は作品と同じ直列化境界の中で行う**: 別の境界にすると「作品を保存した順」と「連番を振った順」がずれ、片方だけ確定した状態になる。native は SQLite なら同じトランザクション (`state::read_state_row_conn` / `write_state_row_conn`)、YAML なら `tag_sequence.yaml` のファイルロック (`database.yaml` のロックより先に取る) の中で更新し、Worker は作品と同じ D1 batch (1 トランザクション) の中に入れる。Worker の batch は CAS が外れると guard 文が一意制約違反を起こして batch 全体を中断し、作品をロールバックしてから読み直して再試行する。既存ライブラリには連番が無いので、最初の書き込みで最小小説 ID → タグ名の順にバックフィルし、以後の新しいタグは登録順の末尾に足す。内部タグ (`vs_<ID>`) は連番表に含めない。
-- **外部公開 API (`/api/v1`) と MCP (2026-11 追加)**: 読み取り専用の外部 API を `/api/v1` に置く。認証の連鎖は「外部 → Cloudflare Zero Trust (Workers のみ) → Bearer トークン → API」。native は Bearer トークン (`Authorization: Bearer` / `x-narou-api-token`)、Worker は Cloudflare Access の Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`、secret は `NAROU_CF_ACCESS_CLIENT_ID` / `NAROU_CF_ACCESS_CLIENT_SECRET`) を優先し、Access を設定していない Worker では narou の Bearer トークンを要求する。`external-api.require-token` (既定 true) が false のときは Bearer 検査を省く。`/api/v1` は UI トークン・Basic 認証・CSRF 検査の対象外 (トークンはヘッダで届くため CORS 事前承認が要り、ブラウザ外的の偽造ができない)。仕様は `docs/external-api.md`。
-  - **実装の置き場所**: 仕様と描画は可搬層の `src/application/external_api.rs` (一覧・目次・本文・JSON/JSONL/XML)、MCP は `src/application/mcp.rs` (JSON-RPC 2.0 と工具)、トークンは `src/application/api_tokens.rs` (保存は `ApiTokenStore` ポート、native は在庫 `api_tokens`、Worker は D1 `app_state`)。HTTP 層は native の `src/web/external.rs` と Worker の `worker_entry/src/webui/external.rs`、stdIO 版は `src/bin/mcp.rs` (`narou_rs_mcp`)。native と Worker で同じ JSON 形を返すこと。
-  - **API v2 と MCP (2026-12)**: v2 は v1 の読み取りに加えて `POST /api/v2/jobs` / `GET /api/v2/jobs/{id}` (取得・更新ジョブ) を公開する。ジョブ系の実装は application 層の `ExternalJobService` ポート (`src/application/job_status.rs`) に集約し、native のアダプタ (`src/native/external_jobs.rs`) と Worker のアダプタ (`worker_entry/src/external_jobs.rs`) が HTTP ハンドラと MCP ツール (`create_job` / `get_job_status`) の両方から使われる — **MCP と HTTP は必ず同じアダプタを通し、同じ要求に同じ結果を返すこと**。MCP は v2 と同じ面 (読み取り + ジョブ) を公開し、`/api/v1/mcp` と `/api/v2/mcp` は同じサーバーの入口。**reader/writer 分割配備では MCP の POST はすべて writer へ転送する** (`worker_role::owns_request`): reader はキュー binding を持たないため `create_job` が必ず失敗し、1 エンドポイントを read/write で分割できないため読み取りツールも含めて writer で処理する。stdIO 版 (`narou_rs_mcp`) は観察者モードのアダプタ (読み出しごとに永続化キューを再読込) を使い、投入したジョブは `narou web` のキューワーカーが実行する (未起動なら待機のまま残る)。実行を stdio 側で行わないのは投入→状態確認の v2 モデルに合わせるため。
+- **外部公開 API (`/api/v1`) と MCP (2026-11 追加)**: 読み取り専用の外部 API を `/api/v1` に置く。認証の連鎖は「外部 → Cloudflare Zero Trust (Workers のみ) → Bearer トークン → API」。native は Bearer トークン (`Authorization: Bearer` / `x-narou-api-token`)、Worker は Cloudflare Access の Service Token (`CF-Access-Client-Id` / `CF-Access-Client-Secret`、secret は `NAROU_CF_ACCESS_CLIENT_ID` / `NAROU_CF_ACCESS_CLIENT_SECRET`) を優先し、Access を設定していない Worker では narou の Bearer トークンを要求する。`external-api.require-token` (既定 true) が false のときは Bearer 検査を省く。`/api/v1` は UI トークン・Basic 認証・CSRF 検査の対象外 (トークンはヘッダーで届くため CORS 事前承認が要り、ブラウザからの偽造（CSRF）ができない)。仕様は `docs/external-api.md`。
+  - **実装の置き場所**: 仕様と描画は可搬層の `src/application/external_api.rs` (一覧・目次・本文・JSON/JSONL/XML)、MCP は `src/application/mcp.rs` (JSON-RPC 2.0 とツール)、トークンは `src/application/api_tokens.rs` (保存は `ApiTokenStore` ポート、native は在庫 `api_tokens`、Worker は D1 `app_state`)。HTTP 層は native の `src/web/external.rs` と Worker の `worker_entry/src/webui/external.rs`、stdio 版は `src/bin/mcp.rs` (`narou_rs_mcp`)。native と Worker で同じ JSON 形を返すこと。
+  - **API v2 と MCP (2026-12)**: v2 は v1 の読み取りに加えて `POST /api/v2/jobs` / `GET /api/v2/jobs/{id}` (取得・更新ジョブ) を公開する。ジョブ系の実装は application 層の `ExternalJobService` ポート (`src/application/job_status.rs`) に集約し、native のアダプタ (`src/native/external_jobs.rs`) と Worker のアダプタ (`worker_entry/src/external_jobs.rs`) が HTTP ハンドラと MCP ツール (`create_job` / `get_job_status`) の両方から使われる — **MCP と HTTP は必ず同じアダプタを通し、同じ要求に同じ結果を返すこと**。MCP は v2 と同じ面 (読み取り + ジョブ) を公開し、`/api/v1/mcp` と `/api/v2/mcp` は同じサーバーの入口。**reader/writer 分割配備では MCP の POST はすべて writer へ転送する** (`worker_role::owns_request`): reader はキュー binding を持たないため `create_job` が必ず失敗し、1 エンドポイントを read/write で分割できないため読み取りツールも含めて writer で処理する。stdio 版 (`narou_rs_mcp`) は観察者モードのアダプタ (読み出しごとに永続化キューを再読込) を使い、投入したジョブは `narou web` のキューワーカーが実行する (未起動なら待機のまま残る)。実行を stdio 側で行わないのは投入→状態確認の v2 モデルに合わせるため。
   - **バーチャル小説**: 一覧は `virtual=group` (既定。Web UI と同じ 1 行にまとめる) / `expand` (メンバーを個別に出す) / `exclude` (どのバーチャル小説にも入っていない元の小説だけ) を選べる。目次と本文はバーチャル小説の ID でも取れる (member の目次を連結し、識別子は `メンバーID:話番号`)。
   - **Zero Trust の Service Token は手動で用意する**: CI は Cloudflare の token を作らない (Accounts 全体の権限で資格情報を自動発行させない。発行権限は運用者に限る)。運用者が Zero Trust ダッシュボードで Service Token を作り、`CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` としてリポジトリの secret に登録する。CI (`worker_entry/ci/deploy_worker.py` の `secret_file`) が同じ値を Worker secret (`NAROU_CF_ACCESS_CLIENT_ID` / `NAROU_CF_ACCESS_CLIENT_SECRET`) として投入するので、Worker 側の検査と設定ページの「外部API」タブでの表示が使える。手順は [`docs/zero-trust-service-token.md`](docs/zero-trust-service-token.md) を参照。
   - **トークンは平文保存**: 「あとから確認できる」ことを優先し、設定の `server-basic-auth.password` と同じ扱いにした。失うと再作成が必要。
-  - **回帰テスト**: native の HTTP 面は `src/web/external.rs` の単体テスト (Bearer 必須・JSON/JSONL/XML・バーチャル小説のまとめ方・目次/本文・MCP)、CLI と stdIO MCP は `tests/external_api_cli.rs`、Worker は `worker_entry/tests/contract.mjs` の「GET /api/v1/novels refuses a request without a valid Bearer token」「a token from /api/external_api/token opens the external API」で確認する。Worker の契約テストは `node worker_entry/tests/run.mjs` (workerd 必須) で回す。
+  - **回帰テスト**: native の HTTP 面は `src/web/external.rs` の単体テスト (Bearer 必須・JSON/JSONL/XML・バーチャル小説のまとめ方・目次/本文・MCP)、CLI と stdio MCP は `tests/external_api_cli.rs`、Worker は `worker_entry/tests/contract.mjs` の「GET /api/v1/novels refuses a request without a valid Bearer token」「a token from /api/external_api/token opens the external API」で確認する。Worker の契約テストは `node worker_entry/tests/run.mjs` (workerd 必須) で回す。
   - **既存ユーザー認証のブラウザ連携**: `/api/read/v1` は一覧・作品・EPUB・お気に入りタグだけを返し、既存 UI / Access 認証を使う。`external-api.allowed-origins` の完全一致 Origin のみ credentialed CORS を許可（空・wildcard は拒否）。共通ポリシーは `src/application/read_api.rs`、HTTP 面は Native / Worker の `read_api.rs`。Worker の許可元設定は primary の fresh read で失効を反映する。新しい認証発行や Service Token のブラウザ配布を追加しない。デプロイ CI も Access 設定を変更しない。
 
 - **Worker / relay**: `NAROU_RELAY_ENDPOINT` は https 必須（ループバックのみ http 可）。スキーム省略の暗黙 `http://` 補完はしない（`platform::relay::normalize_relay_base`、違反は fail closed でリレー無効）。deploy CI の wrangler は固定バージョン (`NAROU_WRANGLER_VERSION`、既定 `4.151.3`) を使い、`NAROU_ADMIN_TOKEN` は CI で 32 文字以上を要求する。
-- **Workers の取得リレー (フォールバックとサイト選択, 2026-11)**: `WorkerHttpClient` は GET 取得が **403 に限らずトランスポート失敗** (Fetch が応答を返せない) したときも、生ソケット → 外部リレーの順で再試行する (socket が成功・redirect・ブラウザ確認を返したときは採用、それ以外で relay を試す。どちらも駄目なら元の失敗を保つ)。対象サイトは local 設定 **`download.relay-sites`** で制御する: 空/`auto` は全サイト (既定)、`none` は無効、カンマ区切りのホスト名は「そのサイト (サブドメイン含む) だけ失敗時にリレー」、`force:<ホスト名>` は「そのサイトだけ最初からリレー経由にする」検証用の一時切替。`narou setting` / Web UI の設定 (詳細タブ) から切り替えられる。設定値の解釈は core の `platform::relay::RelaySitePolicy` が担い、Worker は `with_relay_sites` で注入する。`RelayRequest` は RFC トークンでない名前・制御文字を含む値のヘッダを 1 件だけ落として組み立てる (全体を中止しない)。
-- **上流コンテンツ**: うごイラのフレーム ZIP は宣言サイズと読み出し上限（16 MiB/フレーム）およびヘッダ寸法で復号前に検証する。EPUB に取り込む非リモート `<img src>` は novel ディレクトリ内の相対パスだけを許可する。
+- **Workers の取得リレー (フォールバックとサイト選択, 2026-11)**: `WorkerHttpClient` は GET 取得が **403 に限らずトランスポート失敗** (Fetch が応答を返せない) したときも、生ソケット → 外部リレーの順で再試行する (socket が成功・redirect・ブラウザ確認を返したときは採用、それ以外で relay を試す。どちらも駄目なら元の失敗を保つ)。対象サイトは local 設定 **`download.relay-sites`** で制御する: 空/`auto` は全サイト (既定)、`none` は無効、カンマ区切りのホスト名は「そのサイト (サブドメイン含む) だけ失敗時にリレー」、`force:<ホスト名>` は「そのサイトだけ最初からリレー経由にする」検証用の一時切替。`narou setting` / Web UI の設定 (詳細タブ) から切り替えられる。設定値の解釈は core の `platform::relay::RelaySitePolicy` が担い、Worker は `with_relay_sites` で注入する。`RelayRequest` は RFC トークンでない名前・制御文字を含む値のヘッダーを 1 件だけ落として組み立てる (全体を中止しない)。
+- **上流コンテンツ**: うごイラのフレーム ZIP は宣言サイズと読み出し上限（16 MiB/フレーム）およびヘッダー寸法で復号前に検証する。EPUB に取り込む非リモート `<img src>` は novel ディレクトリ内の相対パスだけを許可する。
 - **外部応答の Brotli 展開**: reqwest の `brotli` feature は有効にしない (CVE-2026-111497 は Google Brotli の C 実装 1.0.3〜1.2.0 が対象で C 版はリンクしていないが、pure Rust 実装も修正前と同じデコーダ経路を持つため、外部サイトの応答を展開する経路を落とす)。HTTP 取得は gzip / deflate / identity を使う。保存オブジェクト (`objects` / `section_bodies` など) の brotli 圧縮・伸長は自前データのみなので継続する (内部経路は `brotli` 9.1.0 / `brotli-decompressor` 6.2.0 を使う。これは CVE-2026-111497 対応版で、該当しうる入力に正しいエラーコードを返す。壊れた brotli ペイロードが panic ではなくエラーになることは `src/platform/object_store.rs` の単体テストで固定する)。外部取得リレーも `curl --compressed` を使わず、`Accept-Encoding: gzip, deflate` を明示して gzip / deflate を Rust (`flate2`) で展開し、`br` は fail closed する (`relay/src/transport/curl.rs`)。2026-10。
 
 ## 非表示・並列DL・転送 (v0.5.0)
@@ -137,7 +137,7 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 - **属性タグ**: 作品の `小説` / `漫画` 分類は通常タグ配列・`novel_tags` と別の `attribute_tag` に保持する (YAML は作品項目、SQLite / D1 は `novels.attribute_tag`)。既存の埋込みタグは初期化時に移行する。`tag.attributes-enabled` は既定 false で、OFF 中は分類を保持しながらタグ表示・検索・非表示照合を無効化する。ON 時の個別表示は `tag.show-novel` (既定 false) / `tag.show-manga` (既定 true)。サイト固有の判定は `work_type_rules` と `preprocess` DSL に置く。
 - **並列DLの系列**: `SiteSetting.site_family`（YAML）を第一優先し、未指定時は `platform::site_family` がドメインから自動判定する。なろう系は `syosetu.com`、Pixiv は `pixiv.net` を同梱定義に明記。Native `update` の domain groups、Worker の D1 admission `site_key`、Native Web のキュー worker が同じ系列で直列化する。異なる系列は並列。
 - **小説データ転送**: 形式と検証は wasm-safe な `src/transfer`（manifest + `novels/<i>/...`、決定論的 ZIP、パス/サイズ/zip bomb/SHA-256 検証、`plan_import`）。Native は `src/native/transfer`、CLI は `narou export/import`、Native Web は `/api/transfer/*`、Worker は ObjectStore 経由の同 API、ブラウザは `transfer_wasm`。競合は `toc_url`、既定 Skip / `--overwrite` で置換。作品種別 (属性タグ) は manifest の `attribute_tag` に通常タグと別に持ち、旧形式 (`tags` 埋込み) は読み取り時に移行する。上書きはアーカイブにあるファイルだけを置換し、既存の余分なファイルを削らない。**ZIP の中身 (manifest スキーマ・検証ルール・衝突規則・同梱対象・挿絵の扱い) は `docs/transfer-archive-format.md` にまとめる** (形式を変えるときはここを先に更新する)。
-- **バーチャル小説**: `vs_<ID>` の通常 `novels` 行として登録し、`ncode=vs_<ID>` / タグ `vs_<ID>` を持つ。メンバー順は在庫 `virtual_novel_members`、ダウンロード・更新の対象外。表示一覧ではメンバー行を除外する。`convert vs_<ID>` はメンバーの toc/本文を一時ディレクトリで連結し、各メンバータイトルを章見出しとして 1 EPUB に結合する。CLI は `narou virtual add/append/list/order/remove/attribute`、Web API は `/api/virtual_novels` と `POST /api/virtual_novels/{id}/members`。`append` はメンバーを末尾へ追加し、仮想小説のタグ・話数・最新話掲載日を再計算する (native `native::virtual_novel::add_members` / Worker `worker_entry/src/virtual_novels.rs` の `add_members`、検証は core `virtual_novel::VirtualNovelMembers::append`)。Web UI はバーチャル小説を 1 件だけ選択していれば ncode を求めずその作品を対象にし、そうでなければ一覧から選ぶダイアログを出す (`selectedVirtualNovel`)。 属性タグ (小説 / 漫画) はメンバーの属性から自動分類し、混在時だけ利用者が選ぶ (core `virtual_novel::AttributeComposition`、保存先は通常タグと別の `attribute_tag`、表示機能の ON / OFF と独立)。
+- **バーチャル小説**: `vs_<ID>` の通常 `novels` 行として登録し、`ncode=vs_<ID>` / タグ `vs_<ID>` を持つ。メンバー順は在庫 `virtual_novel_members`、ダウンロード・更新の対象外。表示一覧ではメンバー行を除外する。`convert vs_<ID>` はメンバーの toc/本文を一時ディレクトリで連結し、各メンバータイトルを章見出しとして 1 EPUB に結合する。CLI は `narou virtual add/append/list/order/remove/attribute`、Web API は `/api/virtual_novels` と `POST /api/virtual_novels/{id}/members`。`append` はメンバーを末尾へ追加し、バーチャル小説のタグ・話数・最新話掲載日を再計算する (native `native::virtual_novel::add_members` / Worker `worker_entry/src/virtual_novels.rs` の `add_members`、検証は core `virtual_novel::VirtualNovelMembers::append`)。Web UI はバーチャル小説を 1 件だけ選択していれば ncode を求めずその作品を対象にし、そうでなければ一覧から選ぶダイアログを出す (`selectedVirtualNovel`)。 属性タグ (小説 / 漫画) はメンバーの属性から自動分類し、混在時だけ利用者が選ぶ (core `virtual_novel::AttributeComposition`、保存先は通常タグと別の `attribute_tag`、表示機能の ON / OFF と独立)。
 - 設計の全体像は `docs/v0.5.0-architecture.md`。
 
 ## 機能追加・修正時の動作テスト
@@ -268,7 +268,7 @@ src/
   lib.rs                           - クレートルート (pub mod定義)
   application/                     - Web/Worker 共通の use-case 層 (jobs/novel_actions/settings/scheduler/self_update 等)
     external_api.rs                - 外部公開 API の仕様 (一覧/目次/本文 + JSON/JSONL/XML 描画)
-    mcp.rs                         - MCP (JSON-RPC 2.0) と工具定義
+    mcp.rs                         - MCP (JSON-RPC 2.0) とツール定義
     api_tokens.rs                  - 外部 API の Bearer トークン (保存は ApiTokenStore ポート)
   login/                           - ログイン Cookie 保存・暗号化・export/import (crypto/mod/transfer)
   platform/
@@ -299,8 +299,15 @@ src/
     log.rs, trace.rs               - log / trace
     alias.rs, folder.rs, browser.rs - alias / folder / browser
     inspect.rs, csv.rs             - inspect / csv
-    db.rs                          - narou db (verify / export-yaml / vacuum)
-    login.rs                       - narou login (list/import/export/set/add/order/clear)
+    api.rs                         - narou api (外部 API Bearer トークン管理)
+    author.rs                      - narou author (作者追跡)
+    db.rs                          - narou db (verify / export-yaml / vacuum / repair-freeze / repair-sections)
+    epub_order.rs                  - narou epub-order (EPUB 話順)
+    hidden.rs                      - narou hidden (非表示設定)
+    illust.rs                      - narou illust (orphan/migrate/fix-ext/rebuild/s3-push/s3-verify/s3-dedup)
+    login.rs                       - narou login (list/import/export/rename/order/clear)
+    transfer_archive.rs            - narou export / narou import (小説データ転送アーカイブ)
+    virtual_novel.rs               - narou virtual (バーチャル小説)
     web_tray.rs                    - Windows タスクトレイ
   db/
     mod.rs                         - シングルトン (DATABASE static, init_database, with_database/mut)
@@ -396,7 +403,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - P1 `src/native/sqlite/` エンジン + dual-run テスト、P2 メタデータ全面移行 (database/freeze/alias/tag_colors/local_setting/queue/notepad/latest_convert → `.narou/db.sqlite`)、レガシー自動import(元ファイルは *.imported-* 退避)、`narou db verify|export-yaml|vacuum`。`global_setting` は 2026-09 修正で移行対象から外れファイル管理のまま (前節「グローバル設定の保存先」参照)
 - P3 デュアルモード化: **既定は従来どおり YAML 管理**。`.narou/storage-backend` マーカー(`sqlite`)または Web UI ツアーの選択で Lite(SQLite) へ切替。`NAROU_RS_LEGACY_YAML=1` は強制レガシー。API: `GET/POST /api/storage/mode`
 - **設定ページからの切替**: 設定 → WEB UI タブの「データ管理方式」から現在のモード表示・SQLite への移行・YAML への復帰ができる (`GET/POST /api/storage/mode`、実装は `src/web/storage.rs`)。YAML へ戻すときは `narou db export-yaml --in-place` 相当 (実位置への書き出し + マーカー切替) を先に実行するので、切替で作品データは失われない。`NAROU_RS_LEGACY_YAML=1` のときは固定 (API が `locked_by_env` を返す)。
-- **アップデート版 (Lite / 通常)**: `self-update.variant` は設定ページの Global タブで選べる (`gpl` = AozoraEpub3_Lite 組込み / `standard` = 外部 AozoraEpub3)。更新時の版選択モーダルと同じ設定を書き換える。
+- **アップデート版 (Lite / 通常)**: `self-update.variant` は設定ページの Global タブで選べる (`gpl` = AozoraEpub3_Lite 組み込み / `standard` = 外部 AozoraEpub3)。更新時の版選択モーダルと同じ設定を書き換える。
 - P4a コンテンツミラー (novel_sections/novel_outputs) — convert時に書込み、Web DL時EPUBはDB優先
 - P4b バージョン履歴 (novel_versions/_sections/_diffs) + `narou diff --history|--show|--restore|--merge-from`。update時自動snapshotはconvertフック経由
 - P4c オブジェクト格納: `objects`/`object_chunks` (BLOB + brotli + crc32) に小説データ・生成物を格納。native は FS ミラー + 読みフォールバックを維持。Worker は管理・目次を D1 に残し、本文・履歴は独立した S3 移行に対応する（後節参照）
@@ -439,7 +446,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
   - `src/native/converter.rs` / `src/native/downloader.rs` にzero-argument native constructorsを隔離し、coreからNativeHttpClient / NativeObjectStore / NativeNovelRepositoryを直接参照しない。
 - **対象の形ごとの取得先**: `toc_url` は文字列のほか `by_target:` (ターゲット URL に一致する `match:` 正規表現 → `url:` テンプレートのリスト) を取れる。Pixiv のように 1 ドメインで複数の対象形 (小説 / 小説シリーズ / イラスト / 漫画シリーズ) を扱うサイトは、これで形ごとに別 API を指せる。`novel_info_url: \k<toc_url>` も対象ごとに解決されるので、形ごとの API URL を二重管理しなくてよい。
 - DSL は取得元 URL を `${url}` で参照できる (ページ番号の繰り上げなどに使う)。
-- **サイト取得の出口は 1 つ**: `http_policy::FetchPolicy` が Cookie とサイト定義の `headers:` を持ち、`fetch_bytes`/`fetch_text`/`resolve_final_url(_with_body)` がそれを受け取る。挿絵の取得も同じ policy を通る (以前は cookie 無し・ヘッダ無しで素の GET だった)。サイト定義の `headers:` は `\k<...>` 補間され、名前・値が不正なヘッダは policy 構築時に落とす。
+- **サイト取得の出口は 1 つ**: `http_policy::FetchPolicy` が Cookie とサイト定義の `headers:` を持ち、`fetch_bytes`/`fetch_text`/`resolve_final_url(_with_body)` がそれを受け取る。挿絵の取得も同じ policy を通る (以前は cookie 無し・ヘッダー無しで素の GET だった)。サイト定義の `headers:` は `\k<...>` 補間され、名前・値が不正なヘッダーは policy 構築時に落とす。
   - `MemoryObjectStore` async/paged/chunked fake、PersistenceService fixed-clock、NativeObjectStore layout/existing-data compatibility testsを追加。
 - **Phase 5 remaining native boundary**: Inventory/settings、site definition loader、downloader info cache、Web固有FS、converter/settings/ini/inspector/user-converter/section-convert-cache、converter/deviceのsubprocess/tempdirはnative-only capabilityとして残る。content blobをLISTでmetadata DB化しない。
 
@@ -487,7 +494,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **共有ヘルパ**: Web UI の入力検証・上限値・ソート状態・HTML ヘルパは core の `application::webui` が唯一の定義で、native の `src/web/**` と `worker_entry/src/webui/**` はそれを再エクスポートして使う。
 - **ローカル検証**: `worker_entry` で `npx wrangler dev --config wrangler.toml` を起動し、`POST /api/download` → `POST /api/convert` を流せば DL から変換まで通る。fetch は手元のマシンから出るため、本番で 403 になるサイトもここでは取得できる (実測: なろう / カクヨム / syosetu.org)。ジョブのコンソール行は `ws://127.0.0.1:8787/ws` に `Authorization: Bearer <NAROU_ADMIN_TOKEN>` で接続すると `echo` イベント (`{"type":"echo","target_console":"stdout","body":"…"}`) として見える。ブラウザは `/login` で管理トークンを Cookie (`narou_api_token`、HttpOnly / SameSite=Lax) に入れれば Bearer 無しで UI 全体を操作できる (fetch / EPUB リンク / WebSocket すべて Cookie が付く)。`.dev.vars` に `NAROU_AUTH_REQUIRED=false` を足すのは、Cookie を経由せず素通しさせたい場合だけ (本番は Access を境界にするときだけ false)。
 - **注意**: ソースを変更すると `wrangler dev` は資産ディレクトリ `public/` の削除に失敗して (Windows の EBUSY) 無言で停止する。変更後は起動し直すこと。
-- **ホットリロード (native)**: `narou web` は設定変更を再起動なしで反映する。`server-*`（Host 許可リスト / WS Origin / reverse proxy / Basic 認証）は `src/web/server_security.rs` の `ServerSecurity` を `RwLock` で持ち、保存 API が `SettingsEffect::ServerSecurityChanged` で即時再適用、外部からの変更（CLI・手編集）は `commands/web.rs` の 30 秒 watcher が拾う。watcher は `update.auto-schedule(.timezone)` でスケジューラを再起動し、`webui.*` を `webui.config.reload` で再配信、`logging*` でロガーを再 init する。**CLI (`narou setting`) からの `server-*` の変更は watcher を待たずに即座に反映する**（issue #46, 2026-10-28）：`cmd_setting` が `SERVER_SECURITY_NAMES` (`application::settings`) に含まれる値が変わったとき `commands::web::notify_running_server_to_reload_security` が内部 API (`POST /api/server_security/reload`) を呼ぶ。サーバは待ち受けポートとホストを PID ファイル (`.narou/server.pid`) に書くので、`--port` で起動した場合も CLI が対象を見つけられる。PID ファイルは narou ルート基準で解決する（カレントディレクトリ基準だと別の場所から実行した CLI が見つける）。回帰テストは `tests/cli_server_security_reload.rs`。`webnovel/*.yaml` は `EFFECTIVE_SITE_SETTINGS`（差し替え可能・fingerprint で再コンパイル抑制）を sites API の保存後に更新＋30 秒ポーリングで外部編集を拾い、`site_timezone` は毎呼び出しで現スナップショットを参照する。再起動が要るのは `server-port` / `server-bind`（リスナー再バインド）、`server-basic-auth.require-for-external-bind`（起動時ガード）、`no-color`（tracing subscriber）、`concurrency` のレーン数、`.narou/storage-backend` の切替（DB 層の差し替えで、切替時に明示的に再起動）だけ。
+- **ホットリロード (native)**: `narou web` は設定変更を再起動なしで反映する。`server-*`（Host 許可リスト / WS Origin / reverse proxy / Basic 認証）は `src/web/server_security.rs` の `ServerSecurity` を `RwLock` で持ち、保存 API が `SettingsEffect::ServerSecurityChanged` で即時再適用、外部からの変更（CLI・手編集）は `commands/web.rs` の 30 秒 watcher が拾う。watcher は `update.auto-schedule(.timezone)` でスケジューラを再起動し、`webui.*` を `webui.config.reload` で再配信、`logging*` でロガーを再 init する。**CLI (`narou setting`) からの `server-*` の変更は watcher を待たずに即座に反映する**（issue #46, 2026-10-28）：`cmd_setting` が `SERVER_SECURITY_NAMES` (`application::settings`) に含まれる値が変わったとき `commands::web::notify_running_server_to_reload_security` が内部 API (`POST /api/server_security/reload`) を呼ぶ。サーバーは待ち受けポートとホストを PID ファイル (`.narou/server.pid`) に書くので、`--port` で起動した場合も CLI が対象を見つけられる。PID ファイルは narou ルート基準で解決する（カレントディレクトリ基準だと別の場所から実行した CLI が見つける）。回帰テストは `tests/cli_server_security_reload.rs`。`webnovel/*.yaml` は `EFFECTIVE_SITE_SETTINGS`（差し替え可能・fingerprint で再コンパイル抑制）を sites API の保存後に更新＋30 秒ポーリングで外部編集を拾い、`site_timezone` は毎呼び出しで現スナップショットを参照する。再起動が要るのは `server-port` / `server-bind`（リスナー再バインド）、`server-basic-auth.require-for-external-bind`（起動時ガード）、`no-color`（tracing subscriber）、`concurrency` のレーン数、`.narou/storage-backend` の切替（DB 層の差し替えで、切替時に明示的に再起動）だけ。
 - **ホットリロード**: Worker は再起動・再デプロイを前提にしない。サイト定義 / 設定 / `asset_backend` / section hash / 凍結 ID / タグ色 / secret はすべて isolate 内キャッシュ (`isolate_cache::TtlMap`) で、TTL (既定 30 秒) か書き込み時の無効化で反映する。**設定変更・secret ローテーション・`webnovel/*.yaml` の差し替えに再デプロイは不要** (反映は最大 30 秒、書き込んだ isolate では即時)。キャッシュを足すときは同じ規則に従うこと。
 - **D1 read replication**: `deploy_worker.py` が `ci/enable_read_replication.py` で有効化する (REST API のみ、`wrangler d1` に該当コマンド無し)。Cloudflare の仕様上 **Sessions API を使わない限り全クエリは primary に行く** ため、UI の読み取りは `build_ui` の `first-unconstrained` セッション、ジョブ実行系は primary 固定という分担にしている。
 - **デプロイ**: `worker_entry/ci/deploy_worker.py` が `NAROU_DEPLOY_TARGET=develop|production` で D1 / Queue を用意し `wrangler.ci.toml` を描画してデプロイし、契約テストを流す。`CLOUDFLARE_API_TOKEN` が必要 (無い環境では手元からデプロイできない)。
@@ -500,7 +507,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **reverse proxy Host 許可リスト拡張** (I-3): `server-add-accepted-hosts` 設定で許可 Host を後から追加できるようにし、リバースプロキシ越しのアクセス制御を強化
 - **list / update の型付きソート** (I-1): ソートキーを型付きで実装し、`new_arrivals_date` / `general_lastup` など拡張キーをバリデーション込みで受理
 - **self-update の Unix デタッチ** (D): Linux/macOS で self-update 中も本体が生存できるよう、updater を `setsid` で切り離して起動
-- **self-update の variant 選択** (2026-09): GPL版(Lite組込み)/通常版 の選択は global 設定 `self-update.variant` (`gpl` / `standard`) が唯一の保存先で、Web UI の環境設定 Global タブのセレクトと `narou setting self-update.variant=...` の両方から設定でき、`narou setting` の一覧にも表示される。0.4.0 以下からの更新時は未設定なら Web UI が選択モーダルを表示して保存し、設定済みならモーダルを出さず保存値で更新する。更新は 保存値 → ビルド variant の順で解決し (リクエストの明示指定が最優先)、GPL版は `narou_rs_*-GPL.zip` を取得する。未設定へ戻すと実行中のビルドと同じ variant になる
+- **self-update の variant 選択** (2026-09): GPL 版（Lite 組み込み）/ 通常版 の選択は global 設定 `self-update.variant` (`gpl` / `standard`) が唯一の保存先で、Web UI の環境設定 Global タブのセレクトと `narou setting self-update.variant=...` の両方から設定でき、`narou setting` の一覧にも表示される。0.4.0 以下からの更新時は未設定なら Web UI が選択モーダルを表示して保存し、設定済みならモーダルを出さず保存値で更新する。更新は 保存値 → ビルド variant の順で解決し (リクエストの明示指定が最優先)、GPL版は `narou_rs_*-GPL.zip` を取得する。未設定へ戻すと実行中のビルドと同じ variant になる
 - **ruby タグ除去** (I-4): サブタイトルとファイル名からルビ注記（`《…》` 形式）を除去し、Ruby版と表示を揃える
 - **小説単位の queue lane 跨ぎ exclusion** (C): 同じ小説が primary / secondary lane の両方で同時に走らないよう、novel 単位の排他を queue worker に追加。判定は**実行中の子プロセスが今まさに触っている小説**（`.narou/lock.yaml`、`NovelLockGuard`。convert / download / update が取得し、終了で消える。30 分を超えた残骸は無視）で行うので、全作品更新の最中でも別の小説の変換は並行できる（当初は「対象一覧」で判定していたため、全作品更新の間はどの変換も待機になっていた）
 
@@ -523,7 +530,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - 同梱 `replace.txt` は読み込まない (削除済み)。Java は narou.rb 構成では `replace.txt` を持たない (配布物は `replace_sample.txt`) ため、読み込むと `－`→`―` など不要な文字置換が入り Java とずれる。
 - ~~残差: 外字フォント~~ (v0.2.0 で解消): 以前は `aozoraepub3dir` が無いと濁点外字が `<span class="glyph …">` にならず素の文字に落ちていたが、v0.2.0 の内蔵フォントで資産無しでも Java と同じく glyph span + フォント埋め込みになる (`src/epub_lite.rs` の `dakuten_gaiji_embedded_without_assets_dir` テストで固定)。narou の DMincho (`<span class="dakuten">` + `fonts/DMincho.ttf`、カスタム注記 `※［＃濁点］` 系) とは別系統で、上流の glyph 機構は `※［＃U+XXXX］` 系の外字と `DakutenType=2` の合成不能な濁点を担当する。
 - **フォント (濁点フォント / 本文フォント)**: 外部ツールには `DakutenFontGuard` が `aozoraepub3dir/template/OPS/fonts/DMincho.ttf` と `css_custom/vertical_font.css` を流し込んで効かせる。組み込み (Lite) にはその経路が無いので、narou は同じ内容を `EpubBuildOptions::extra_assets` の `style/vertical_font.css` + `fonts/DMincho.ttf` として渡し、crate 側が本文 (`item/xhtml/*.xhtml`) からその CSS をリンクする (組み込み CSS より後ろに置くので同じ詳細度ならこちらが勝つ)。設定 `convert.epub-font` (`auto` / `always`) で選び、`always` は本文全体を `DakutenAokinMincho` で組む — U+3000 (全角スペース) を描けない Reader (超縦書き など) 向けの回避策で、`auto` は従来どおり濁点注記のある小説だけ。
-- **挿絵の JPEG 圧縮 (Lite v0.1.7 由来, 2026-11)**: 設定 `convert.image-compress` (既定 OFF) で透過の無い静止画の PNG / BMP / WebP を JPEG へ変換し、JPEG は元より小さい場合だけ再圧縮する。`convert.image-jpeg-quality` (既定 80) / `convert.image-max-width` / `convert.image-max-height` (縮小上限、圧縮と独立) も同じ解決系で読む。解決は `epub_lite::image_compress_options_from` (local → global) が唯一の実装で、INI への写像は `image_compress_ini_pairs` / `ini_with_overrides`、外部 Lite exe への INI 差し替えは `device.rs::prepare_rotate_image_ini` (RotateImage と共用に一般化済み)。アニメーションと透過画像は形式を変えない (うごイラは従来どおり APNG)。Lite 上流が JPEG エンコーダを `jpeg-encoder` クレート (pure Rust, 4:2:0) へ切り替えたため、narou も streaming 経路の JPEG は同じクレートでエンコードする (バイト一致のため)。streaming 経路 (Worker) では透過判定は `compress_probe` (PNG color type 0/2/3 は tRNS のヘッダ走査、4/6 と BMP / WebP は 1 回デコードしてピクセル走査、アニメーション検出で除外)、JPEG 変換は `prepare_image` 内の `jpeg_still`、EPUB 内パスの `.jpg` リネームは `apply_jpeg_renames` (Lite `collect_assets` と同じ規則。cover の参照も追従する) が core にあり、`worker_entry/src/epub_stream.rs` がそれらを配線する。**デコード後の画像の透過判定は変換後のピクセルに対して行う Lite 上流と違い、streaming ではプローブ時の入力ピクセルで判定する** (実用上は同一。変換で透過が増減しないため)。JPEG 再圧縮の「変わったか」判定は Lite の幾何フラグの代わりに変換前後のピクセルバイト列ハッシュの比較で行う。`narou setting` / Web UI 設定ページ「一般」タブから切替できる。Java 版 AozoraEpub3.jar にはこの機能が無いので対象外。
+- **挿絵の JPEG 圧縮 (Lite v0.1.7 由来, 2026-11)**: 設定 `convert.image-compress` (既定 OFF) で透過の無い静止画の PNG / BMP / WebP を JPEG へ変換し、JPEG は元より小さい場合だけ再圧縮する。`convert.image-jpeg-quality` (既定 80) / `convert.image-max-width` / `convert.image-max-height` (縮小上限、圧縮と独立) も同じ解決系で読む。解決は `epub_lite::image_compress_options_from` (local → global) が唯一の実装で、INI への写像は `image_compress_ini_pairs` / `ini_with_overrides`、外部 Lite exe への INI 差し替えは `device.rs::prepare_rotate_image_ini` (RotateImage と共用に一般化済み)。アニメーションと透過画像は形式を変えない (うごイラは従来どおり APNG)。Lite 上流が JPEG エンコーダを `jpeg-encoder` クレート (pure Rust, 4:2:0) へ切り替えたため、narou も streaming 経路の JPEG は同じクレートでエンコードする (バイト一致のため)。streaming 経路 (Worker) では透過判定は `compress_probe` (PNG color type 0/2/3 は tRNS のヘッダー走査、4/6 と BMP / WebP は 1 回デコードしてピクセル走査、アニメーション検出で除外)、JPEG 変換は `prepare_image` 内の `jpeg_still`、EPUB 内パスの `.jpg` リネームは `apply_jpeg_renames` (Lite `collect_assets` と同じ規則。cover の参照も追従する) が core にあり、`worker_entry/src/epub_stream.rs` がそれらを配線する。**デコード後の画像の透過判定は変換後のピクセルに対して行う Lite 上流と違い、streaming ではプローブ時の入力ピクセルで判定する** (実用上は同一。変換で透過が増減しないため)。JPEG 再圧縮の「変わったか」判定は Lite の幾何フラグの代わりに変換前後のピクセルバイト列ハッシュの比較で行う。`narou setting` / Web UI 設定ページ「一般」タブから切替できる。Java 版 AozoraEpub3.jar にはこの機能が無いので対象外。
 - **注意**: `aozoraepub3dir` を設定すると CLI は外部ツール (jar / Lite exe) を優先する (narou.rb と同じ)。エンジンは設定 `convert.epub-engine` (値: `auto` / `lite` / `external`) で選ぶ。解決順は環境変数 → ローカル設定 → グローバル設定で、ローカルの `lite` はグローバルの `aozoraepub3dir` より優先する (issue #42 追記)。未設定 = `auto` は従来どおり外部があれば外部・無ければ組み込み、`lite` は組み込みを強制 (組み込み入りでビルドされていなければエラー)、`external` は外部を強制する。設定ページの「一般」タブからも切り替えられ、Web UI の変換は子プロセスで走るためその設定がそのまま効く。1 回だけ試すときは環境変数 `NAROU_RS_EPUB_ENGINE=lite|external` (`builtin` / `java` も可) で上書きできる。
 - 実データ検証 (2026-09-15, v0.1.3): `WebNovel` の n0421du (401 セクション) で Java 版と **422/423 ファイルがバイト完全一致**、挿絵入りでも **425/426 がバイト完全一致**（単ページ画像化・連番・表紙処理を含む）。残差は `dcterms:modified` のみ（Java はローカル時刻に `Z`、Lite は UTC。Lite 側の意図的な非再現）。
 - 検証手順は `docs/aozora_lite_evaluation_2026-08-23.md` の「更新 (2026-09-15)」節。
@@ -539,7 +546,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **資格情報**: `D1CookieStore` (`worker_entry/src/d1_cookie_store.rs`) が native と同じ
   `app_state(scope='inv', key='login_cookie')` を読み書きする (at-rest 暗号化、鍵は secret
   `NAROU_RS_LOGIN_KEY`)。`Set-Cookie` の書き戻しは `WorkerHttpClient`、管理は
-  `GET /api/login` / `POST /api/login/set` / `DELETE /api/login/{host}`。
+  `GET /api/login` / `POST /api/login/import|cookie|rename|order` / `DELETE /api/login` / `DELETE /api/login/{site}` / `DELETE /api/login/{site}/{index}`。
   保存形式の互換は `src/platform/cookie_store.rs` の固定ベクタテストで担保する。
 - **wasm の乱数**: `getrandom` の `wasm_js` を**ターゲット限定の依存**
   (`[target.'cfg(target_arch = "wasm32")'.dependencies]`) で有効にしている。native の依存グラフに
@@ -583,7 +590,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - `.github/workflows/platform.yml` の `worker-deploy-{develop,production}` は、`develop` push で
   develop へ、`main` push で production へ配備する。手動で production を選ぶ場合も `main` に限る。
   いずれも同じ run の必須検査が通ってから配備し、リリースタグは検証だけを走らせる。
-  staging は持たず、GitHub Environments は `Cloudflare`（Workers）と `CodeSining`（署名）を用途別に使う。
+  staging は持たず、GitHub Environments は `Cloudflare`（Workers）と `CodeSining`（署名。workflow 定義上の実名）を用途別に使う。
   target は `NAROU_DEPLOY_TARGET` で切り替える（`docs/cloudflare-workers-migration-plan.md` §2.2.8）。
 - 実体は `worker_entry/ci/deploy_worker.py`（provision → render → migrate → secret 投入 → deploy → smoke）。
   D1/Queue は環境名から導出して冪等に作るので、初回デプロイでも手作業が要らない。
@@ -694,8 +701,9 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
   `objects` で完結し、変換が要求するファイル (`toc.yaml` / `本文/*.yaml` /
   `setting.ini` / `replace.txt`) は `NativeStore::materialize_novel_files` が
   スコープの間だけ実体化し、抜けると自分が書いた分だけ消す
-  (`MaterializedNovelFiles`)。実ファイル前提の補助 (`narou illust` の
-  orphan/rebuild/fix-ext、`narou clean`) は対象が無いため実質何もしない。
+  (`MaterializedNovelFiles`)。補助コマンド (`narou illust` の orphan/rebuild/fix-ext、`narou clean`) も
+  ObjectStore (`NativeStores` / `NativeMutationSnapshot`) 経由で動作し、
+  DB-only 構成でも ObjectStore 上のデータや残留ミラーを対象に処理する。
   `narou backup` / `narou db export-yaml --in-place` は従来どおり動く。
 - **生データ (raw HTML) を保存しない構成**:
   - `DownloaderSettings::save_raw_html()` が唯一の判定。native は `economy` に `nosave_raw` が
@@ -718,13 +726,13 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **話ごとの変換キャッシュは容量の厳しい環境で切れる**: `convert.section-cache`
   (local 設定、既定 true、環境変数 `NAROU_RS_SECTION_CACHE=0` で無効)。無効時は読み書きせず、flush 時に既存の
   `section_convert_cache/<id>.yaml` を削除する (再有効化しても壊れない)。既定では
-  brotli 圧縮 + 1 行ヘッダ (`narou-section-cache:v1 <encoding>`) で保存し、ヘッダの無い
+  brotli 圧縮 + 1 行ヘッダー (`narou-section-cache:v1 <encoding>`) で保存し、ヘッダーの無い
   旧形式 (生 YAML) は読み込み時に dirty 扱いにして次の flush で圧縮し直す。
   Worker (`worker-runtime`) はこのキャッシュ自体を持たない (該当コードが
   `native-runtime` 限定で no-op)。
 - HTTP 層に `HttpMethod::{Put, Delete}` と `HttpRequest::trusted_endpoint` を追加した。後者は
   保存先が利用者自身の設定値であることを示し、公開アドレス判定を掛けず (ローカル MinIO を許可)、
-  応答ヘッダを全部返す (`ETag` / `Content-Range` が保存先の契約)。
+  応答ヘッダーを全部返す (`ETag` / `Content-Range` が保存先の契約)。
 
 ### 外部リレーの独立運用
 
@@ -736,11 +744,11 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - 応答は `{status, contentType, location?, setCookie, via, body(base64)}`、エラーは `{"error": "..."}`。`/health` は認証不要で `{"ok":true,"fetch":"<実際の取得順>"}` を返し、起動ログは `narou relay listening on <host>:<port> (fetch: curl:path, wget:path)`。
 - サーバーは認証を本文読み取りより先に行い、未認証・`/proxy` 以外・不正メソッドは本文を読まずに 4xx で閉じる。同時接続数上限 (128) と完了タスクの回収で、未認証クライアントによるソケット/タスク保持・`JoinSet` の無制限増加を防ぐ。wget 経路は CONNECT トンネルの確立を確認してから応答を採用する。`NAROU_RELAY_CACERT` 未設定時は起動時に警告する。
 - リレーの環境変数: `NAROU_RELAY_KEY` (必須)、`NAROU_RELAY_ALLOWED_HOSTS`、`PORT` / `SERVER_PORT`、`NAROU_RELAY_HOST`、`NAROU_RELAY_FETCH`、`NAROU_RELAY_CURL` / `NAROU_RELAY_WGET`、`NAROU_RELAY_CACERT`、`NAROU_RELAY_ENV_FILE`。鍵・値はログへ出さない。
-- Worker とリレーに同じ `NAROU_RELAY_KEY`、Worker に `NAROU_RELAY_ENDPOINT` を設定する。GitHub Environment `CloudFlare` の Secret `RELAY_DOMAIN` (例 `relay.example.com`) を置いた場合は、`worker_entry/ci/deploy_worker.py` が `NAROU_RELAY_ENDPOINT` より優先して `https://<RELAY_DOMAIN>` を Worker secret に入れる (名前付きトンネル等で URL を固定するとき用。`.github/workflows/platform.yml` の develop / production 両ジョブが `RELAY_DOMAIN` を渡す)。旧 `SORAHOST_PROXY_*` の別名は受け付けない。公開運用では HTTPS を使い、リレーの既定待受 `127.0.0.1:3000` はリバースプロキシまたはトンネルで公開する。
+- Worker とリレーに同じ `NAROU_RELAY_KEY`、Worker に `NAROU_RELAY_ENDPOINT` を設定する。GitHub Environment `Cloudflare` の Secret `RELAY_DOMAIN` (例 `relay.example.com`) を置いた場合は、`worker_entry/ci/deploy_worker.py` が `NAROU_RELAY_ENDPOINT` より優先して `https://<RELAY_DOMAIN>` を Worker secret に入れる (名前付きトンネル等で URL を固定するとき用。`.github/workflows/platform.yml` の develop / production 両ジョブが `RELAY_DOMAIN` を渡す)。旧 `SORAHOST_PROXY_*` の別名は受け付けない。公開運用では HTTPS を使い、リレーの既定待受 `127.0.0.1:3000` はリバースプロキシまたはトンネルで公開する。
 - 本体 CI はホストのプロビジョニングやリレーの配備を行わない。配置後の確認は `python3 scripts/relay/verify_auth.py`（fail closed: 到達不能・想定外ステータスは exit 1、公開先は https 必須、3xx 非追跡）、リレーの契約・ポリシーの回帰は `cargo test -p narou_relay` (ワークスペース CI は `cargo test --workspace`) を使う。詳細は `docs/platform-abstraction.md`。
-- **Cloudflare 保護サイト（ハーメルン等）はデータセンター回線のリレーでは取得できない (2026-10-20 実測)。** GitHub Actions (Azure のデータセンター) から `https://syosetu.org/` は curl (HTTP/2)・wget・Node HTTP/1.1・Node HTTP/2 のすべてで 403 `cf-mitigated: challenge`、対照の `ncode.syosetu.com` は 302。同じリレーを自宅回線で動かすと curl と Node HTTP/2 は 200 になる (当時のリレーは Node 版で、Node の HTTP クライアントも候補だった。現在の Rust 版の経路は curl / wget のみ)。クライアント変更 (curl→wget 等) では解決しないため、この用途に VPS リレーは使えない。自宅回線リレーは `scripts/relay/home-relay.ps1` (リレー + cloudflared クイックトンネル) と `docs/home-relay.md` の手順で動かし、設定は `scripts/relay/.env` (gitignore 済み、`.env.example` を複製) に置く。Worker の `NAROU_RELAY_ENDPOINT` を表示されたトンネル URL、`NAROU_RELAY_KEY` を `.env` と同一にする。Pixiv などデータセンター回線でも取得できるサイトは VPS のリレー (`relay.md` / `docs/vps-relay.md`) で取得できる。ただし共有 NAT でも wget が通るホストがある (2026-10-20: 格安 IPv6-only VPS の AS2514 共有 IPv4 から curl 403 / wget + ブラウザ UA + サイトヘッダ 200)。そのため `NAROU_RELAY_FETCH` (取得順、既定 `curl,wget`) と wget トランスポートを持つ。wget は `--resolve` 相当が無いので、検証済み IP へ接続する使い捨て CONNECT プロキシを 127.0.0.1 に立て、TLS の SNI・証明書検証は wget に任せる。HTTP 対象は wget では扱わない。レスポンスの `via` は `curl` / `wget`。`/health` は実際の取得順を `fetch` で返す。
-- **リレーへ渡す JSON のヘッダ名は大文字小文字の綴りを保持する (2026-10-21 修正)。** HTTP/1.1 の wget / curl は与えられた綴りをそのまま送るため、`platform::relay::RelayRequest` で小文字へ正規化すると Cloudflare が `Sec-Fetch-*` 等をブラウザ相当と見なさず 403 `cf-mitigated: challenge` を返す。同名は大文字小文字を区別せず束ね、最初に現れた綴りを JSON のキーにする (値を配列にして順序を保つ既存規則は維持)。ハーメルン (`syosetu.org`) の VPS リレーで実測: 直接 wget + サイトヘッダは 200、小文字化した JSON 経由は 403、修正後の JSON は 200 `via=wget`。回帰は `src/platform/relay.rs` のユニットテスト。
-- **リレーの転送ヘッダは LF 終端で curl へ渡す (2026-10-29 修正)。** `relay/src/transport/curl.rs` は `--header @-` へ `Name: value\r\n` の形でヘッダを渡していたが、curl 8.13 以降の `--header @-` は入力行から `\n` だけを取り除き `\r` を残すため、転送する全ヘッダ値の末尾に CR が残っていた (実測: `Cookie: sid=1\r` / `x-multi: first\r`)。Cookie の照合が外れて上流が 401 を返す等の症状になる。curl 8.12 以前 (`strtok` ベース) と Windows のテキストモードは CR を落とすため、CI ランナーが ubuntu-26.04 (curl 8.18.0) へ移るまで再現せず、`relay/tests/relay_contract.rs` の 3 件が赤くなった。入力側の行終端を LF にする (CRLF の行区切りは curl 自身が送信時に付ける)。回帰は同契約テスト 3 件と `relay/src/transport/curl.rs` の単体テスト。
+- **Cloudflare 保護サイト（ハーメルン等）はデータセンター回線のリレーでは取得できない (2026-10-20 実測)。** GitHub Actions (Azure のデータセンター) から `https://syosetu.org/` は curl (HTTP/2)・wget・Node HTTP/1.1・Node HTTP/2 のすべてで 403 `cf-mitigated: challenge`、対照の `ncode.syosetu.com` は 302。同じリレーを自宅回線で動かすと curl と Node HTTP/2 は 200 になる (当時のリレーは Node 版で、Node の HTTP クライアントも候補だった。現在の Rust 版の経路は curl / wget のみ)。クライアント変更 (curl→wget 等) では解決しないため、この用途に VPS リレーは使えない。自宅回線リレーは `scripts/relay/home-relay.ps1` (リレー + cloudflared クイックトンネル) と `docs/home-relay.md` の手順で動かし、設定は `scripts/relay/.env` (gitignore 済み、`.env.example` を複製) に置く。Worker の `NAROU_RELAY_ENDPOINT` を表示されたトンネル URL、`NAROU_RELAY_KEY` を `.env` と同一にする。Pixiv などデータセンター回線でも取得できるサイトは VPS のリレー (`relay.md` / `docs/vps-relay.md`) で取得できる。ただし共有 NAT でも wget が通るホストがある (2026-10-20: 格安 IPv6-only VPS の AS2514 共有 IPv4 から curl 403 / wget + ブラウザ UA + サイトヘッダー 200)。そのため `NAROU_RELAY_FETCH` (取得順、既定 `curl,wget`) と wget トランスポートを持つ。wget は `--resolve` 相当が無いので、検証済み IP へ接続する使い捨て CONNECT プロキシを 127.0.0.1 に立て、TLS の SNI・証明書検証は wget に任せる。HTTP 対象は wget では扱わない。レスポンスの `via` は `curl` / `wget`。`/health` は実際の取得順を `fetch` で返す。
+- **リレーへ渡す JSON のヘッダー名は大文字小文字の綴りを保持する (2026-10-21 修正)。** HTTP/1.1 の wget / curl は与えられた綴りをそのまま送るため、`platform::relay::RelayRequest` で小文字へ正規化すると Cloudflare が `Sec-Fetch-*` 等をブラウザ相当と見なさず 403 `cf-mitigated: challenge` を返す。同名は大文字小文字を区別せず束ね、最初に現れた綴りを JSON のキーにする (値を配列にして順序を保つ既存規則は維持)。ハーメルン (`syosetu.org`) の VPS リレーで実測: 直接 wget + サイトヘッダーは 200、小文字化した JSON 経由は 403、修正後の JSON は 200 `via=wget`。回帰は `src/platform/relay.rs` のユニットテスト。
+- **リレーの転送ヘッダーは LF 終端で curl へ渡す (2026-10-29 修正)。** `relay/src/transport/curl.rs` は `--header @-` へ `Name: value\r\n` の形でヘッダーを渡していたが、curl 8.13 以降の `--header @-` は入力行から `\n` だけを取り除き `\r` を残すため、転送する全ヘッダー値の末尾に CR が残っていた (実測: `Cookie: sid=1\r` / `x-multi: first\r`)。Cookie の照合が外れて上流が 401 を返す等の症状になる。curl 8.12 以前 (`strtok` ベース) と Windows のテキストモードは CR を落とすため、CI ランナーが ubuntu-26.04 (curl 8.18.0) へ移るまで再現せず、`relay/tests/relay_contract.rs` の 3 件が赤くなった。入力側の行終端を LF にする (CRLF の行区切りは curl 自身が送信時に付ける)。回帰は同契約テスト 3 件と `relay/src/transport/curl.rs` の単体テスト。
 - **CA バンドルは侵害されたルート CA を拒否する (2026-10-21、eMudhra 中間 CA 侵害 2026-10-20 対応)。** eMudhra の 8 つの中間 CA は秘密鍵が復元可能だったため、失効情報を扱わないクライアントは `AAA Certificate Services` / `emSign ECC Root CA - G3` 等へ連鎖する偽造証明書を受け入れる。リレーは TLS を curl / wget に委ねるため、`NAROU_RELAY_CACERT` を渡す前に `relay/src/ca.rs` が SHA-256 指紋デナイリストで侵害ルートを検査し、含まれていれば `narou relay startup failed: CA バンドルを検証できません: ...` で起動を中止する (fail closed)。未指定なら各クライアントの既定ストアを使い、起動時に検査が無効である旨の警告を出す。VPS は `ca-certificates` 更新 + `NAROU_RELAY_CACERT=/etc/ssl/certs/ca-certificates.crt`、Native は OS ストア依存のため OS 更新が必要。Cargo.lock の Rust TLS 依存も更新: `rustls-webpki` 0.103.16（失効した中間 CA の SPKI を拒否する）、`rustls` 0.23.46。`webpki-roots` / `webpki-root-certs` は本リポジトリの依存に無い（native は native-tls/OS ストア）。回帰は `cargo test -p narou_relay` の CA 検証・起動テスト。
 - 既存のサービス・Secret・保存済み資格情報はコード変更だけで削除しない。新しい設定を用意する前に、旧設定を勝手に消したり本番の取得を無効化したりしない。旧ホストの手動 native 配置資料は `sorahost/README.md` に残すが、CI とは接続しない。
 
@@ -787,7 +795,7 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **Pixiv の欠けの見分け方**: 匿名でも `/ajax/novel/series_content/{id}` の `page.seriesContents` には全話の id と話数が入っており、中身を伏せられている話だけ `series.viewableType` が 0 以外になる (ログイン時は全部 0)。見える話だけを持つ `thumbnails.novel` との差が「空のデータ + 実データ」の実データ側なので、これを欠けの判定に使う (0 件 / 1 話目から始まらない、は viewableType が無い応答向けの保険)。漫画シリーズの `/ajax/series/{id}` は匿名だと R-18 の id 自体を落とすため、そちらは 1 ページ目の最新 order と `series.total` で判定する。
 - **一覧が欠けたまま成功する応答**: サイト定義に `login_partial_pattern` を置き、DSL が `login_partial::1` を emit すると「未ログインで一部の作品が落ちている」とみなす。保存済み Cookie で 1 回だけ再取得し、**欠けが解消したときだけ**採用する (解消しなければ匿名の結果をそのまま使うので 404 化しない)。Pixiv の漫画シリーズは未ログインだと R-18 が落ちて 16/21 件しか返らないため、1 ページ目の最新 order と `series.total` を比べてこの目印を出す。小説シリーズは本文一覧のページが未ログインで 0 件になるので、そこでも目印を出す (目次は複数ページに分かれるため、検知は `parse_subtitles_multipage` が全ページを見て行い、話数が増えたときだけ Cookie 付きの結果を採用する)。
 - **うごイラ**: `illustType == 2` の作品はフレーム集約 zip と各フレームの表示時間 (`/ajax/illust/{id}/ugoira_meta`) で配られる。DSL が `zip の URL + "?ugoira=" + 遅延ms のカンマ区切り` を `<img src>` として出し、`src/illustration_animation.rs` が APNG に組み立てる (ブリッジの Pillow 実装と同じ出力形式)。フレームは JPEG/PNG をデコードするので `image` クレート (jpeg, png のみ) を使う。両クレートは `illustration-animation` feature (`dep:image` + `dep:zip`) にまとめ、native と Worker (`worker-runtime` 経由) の両方で有効。`zip` は wasm でも動くよう `default-features = false` + `deflate-flate2-zlib-rs` (純 Rust の flate2) に絞ってある (既定 feature は bzip2/zstd/lzma 等の C 実装系を取り込むため wasm32-unknown-unknown に載らない)。feature を外したビルドでは `assemble_animation` が未対応エラーを返し、呼び出し側は落としたアーカイブをそのまま保持する。全フレームを RGBA で揃える (半透明を含む作品があるため、サイズより忠実さを優先)。単一フレームなら通常の PNG、遅延やアーカイブが無ければ呼び出し側の通常経路 (静止画) にフォールバックする。実機確認: `a69642452` (19 フレーム, 1077x690, 21.3MB の APNG、Chromium がフレーム 0 を正しく描画)。
-- 画像ホスト用ヘッダ: `i.pximg.net` は `Referer` 無しだと 403 を返すため、サイト定義の `headers:` キーで `Referer: \k<top_url>/` を宣言する (値は `\k<...>` 補間される)。
+- 画像ホスト用ヘッダー: `i.pximg.net` は `Referer` 無しだと 403 を返すため、サイト定義の `headers:` キーで `Referer: \k<top_url>/` を宣言する (値は `\k<...>` 補間される)。
 - 実機確認 (2026-09-23): 単体作品 (短編, `n26352975`/`n29204764`)、シリーズ 6 話 (`s16299140`)、シリーズ 42 話 (`s16305923`, 目次 2 ページ)、シリーズの 1 話 (`n29205030`, 前書き/改ページ/章見出し/ルビ)、挿絵付き作品 (`n29198933`, `[pixivimage:]` → `挿絵/` へローカライズ) で DL・変換・再更新 (差分なし) を確認。ログイン限定作品は Cookie 無しで 404 判定になることも確認。
 - 追加確認 (2026-09-23): イラスト `a141939696` (1 枚) / 漫画 25 ページ `a143868144` (**挿絵 25 枚**) / 漫画シリーズ `c311834` (5 話・挿絵 16 枚) / 漫画シリーズ `c205917` (16 話を 2 ページに跨って取得・R18 の 5 作品は非ログインのため一覧から除外) で DL・変換・再更新 (差分なし) を確認。
 
@@ -815,13 +823,13 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - **ブラウザ標準の `prompt` / `confirm` / `alert` は使わない**。`src/web/assets/js/ui/dialog.js` の `confirmDialog` / `alertDialog` / `promptDialog` / `formDialog` / `selectDialog` (すべて Promise) を使う。markup は初回表示時に JS が組み立てるので、`index.html` と `settings.html` のどちらからでも import できる。新しい JS モジュールを足したら `src/web/frontend.rs` の asset 配信表 (match arm) にも必ず追加する (Worker は `worker_entry/build_assets.mjs` が `src/web/assets` を丸ごと写すため追加作業は不要)。
 
 ### コマンド実装状況 (詳細は `COMMANDS.md`)
-- ✅ 完了 (24): init, list, tag, freeze, remove, setting, diff, send, mail, backup, clean, illust, author, help, version, log, folder, browser, alias, inspect, csv, trace, db, login
-- 🟡 部分 (4): download, update, convert, web
+- ✅ 完了 (29): init, list, tag, freeze, remove, setting, diff, send, mail, backup, clean, illust, author, hidden, export, import, login, api, db, help, version, log, folder, browser, alias, inspect, csv, trace, epub-order
+- 🟡 部分 (5): download, update, convert, web, virtual
 - ❌ 未実装 (0): 全コマンド何らかの実装あり
 
-## 未解決の既知課題
+## 解決済みの過去課題メモ
 
-### 2026-04: WEB UI の自動更新ボタンが出ない件
+### 2026-04: WEB UI の自動更新ボタンが出ない件（2026-09 対応済み）
 - 現象: v0.1.32 で `latest_version != current_version` にも関わらず `update_available: false`
 - 該当コード: `src/web/misc.rs::version_latest`
 - 仮説: 不可視文字混入、キャッシュ不整合、v0.1.32 固有のコードバグ
@@ -829,10 +837,6 @@ sample/  (gitignore 済みのローカル用ディレクトリ)
 - `841bec5` で `NAROU_RS_RELEASE_BUILD` フラグ焼き込み済み
 - 対応指針: `version_latest` 防御的書き直し、JS 側フォールバック判定、生バイト列検査
 - **2026-09 対応済み**: `version_latest` を書き直し、`version_core`（数字と `.` のみ抽出）+ `version_is_newer`（数値タプル比較、パース不能時は不一致フォールバック）で不可視文字・表記揺れを吸収するようにした
-
-### YAML駆動サイト定義
-- 2026-05: 完了。`kakuyomu_preprocess` ハードコードは除去され、YAML の `preprocess:` DSL ブロック + pest 文法 + セーフインタプリタで駆動される。
-- 新サイト追加やサイト構造変更は `webnovel/*.yaml` の編集だけで対応可能。
 
 ## Converter Pipeline (Ruby準拠)
 
@@ -900,7 +904,7 @@ For each section:
 - **Web framework**: Axum 0.8
 - **Async runtime**: Tokio (full features)
 - **Serialization**: serde + serde_yaml + serde_json
-- **HTTP client**: reqwest (blocking + async, cookies, gzip/brotli/deflate, native-tls via `native-tls-vendored`) + curl crate。`default-features = false` で rustls を避けている (Windows で aws-lc-rs の NASM 依存を踏まないため)
+- **HTTP client**: reqwest (blocking + async, cookies, gzip/deflate, native-tls via `native-tls-vendored`) + curl crate。`default-features = false` で rustls を避けている (Windows で aws-lc-rs の NASM 依存を踏まないため)
 - **CLI**: clap 4
 - **Date/time**: chrono + chrono-tz
 - **Regex**: regex
@@ -909,9 +913,9 @@ For each section:
 - **Logging**: tracing + tracing-subscriber
 - **Sync**: parking_lot, dashmap, tokio::sync
 - **Browser open**: open
-- **WebSocket**: tokio-tungstenite
+- **WebSocket**: `tungstenite` + `axum` (`ws`)
 - **HTTP client (low-level)**: curl crate
 - **Random UA**: ua_generator
 - **管理DB**: SQLite (`rusqlite` bundled, optional dep / native-runtime)。**既定は従来の YAML 管理**で、`.narou/storage-backend` マーカー (`sqlite`) または Web UI ツアーでの選択で `.narou/db.sqlite` 管理へ切り替えるオプトイン方式。`NAROU_RS_LEGACY_YAML=1` は SQLite を完全に無効化する
 - **EPUB エンジン (オプション)**: `aozora_epub3_lite` (git 依存, rev pin) — cargo feature `lite` で有効化。`worker-runtime` は自動的に `lite` を含む。`lite` ビルドは GPL-3.0-only (assets/aozora_lite/LICENSE.md)、無しは従来どおり BSD-2-Clause + 外部 AozoraEpub3 プロセス。
-- **サードパーティライセンス**: `cargo-about` で 2 種類生成する。GPL 側は `about.toml` + `--workspace --features narou_rs/lite` → `Third-Party-License.md`（Native Lite と wasm32 Worker を走査し、`aozora_epub3_lite` と `narou_worker` に限り GPL-3.0-only を crate 単位で許可）。非 GPL 側は `about-non-gpl.toml` + `about-probe/`（`lite` 無しの `narou_rs` に依存する切り離し manifest）→ `Third-Party-License-non-GPL.md` で、GPL を一切許可しないゲートを兼ねる。Worker の実行時依存は wasm32 限定のため、Native の `lite` は GPL 側の走査やテストで明示する。生成コマンドは `about.hbs` の冒頭に記載。CI (`platform.yml` の `license` job) が両方を再生成して差分ゼロを検証するため、依存を変更したらノーティスも再生成して同時にコミットすること（生成器は `cargo-about` 0.9.2 に固定）。第 3 節の直接依存テーブルは手書きなので、`scripts/check-license-table.py` が `Cargo.toml` と突き合わせる（同じく CI で実行）。依存の追加・削除・要求バージョン変更時は `about.hbs` のテーブルも直すこと。
+- **サードパーティライセンス**: `cargo-about` で 2 種類生成する。GPL 側は `about.toml` + `--workspace --features narou_rs/lite` → `Third-Party-License.md`（Native Lite と wasm32 Worker を走査し、`aozora_epub3_lite` と `narou_worker` に限り GPL-3.0-only を crate 単位で許可）。非 GPL 側は `about-non-gpl.toml` + `about-probe/`（`lite` 無しの `narou_rs` に依存する切り離し manifest）→ `Third-Party-License-non-GPL.md` で、GPL を一切許可しないゲートを兼ねる。Worker の実行時依存は wasm32 限定のため、Native の `lite` は GPL 側の走査やテストで明示する。生成コマンドは `about.hbs` の冒頭に記載。CI (`platform.yml` の `license` job) が両方を再生成して差分ゼロを検証するため、依存を変更したらノーティスも再生成して同時にコミットすること（生成器は `cargo-about` 0.9.3 に固定）。第 3 節の直接依存テーブルは手書きなので、`scripts/check-license-table.py` が `Cargo.toml` と突き合わせる（同じく CI で実行）。依存の追加・削除・要求バージョン変更時は `about.hbs` のテーブルも直すこと。

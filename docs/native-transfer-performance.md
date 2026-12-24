@@ -18,7 +18,7 @@
   共有ブロブを参照する論理ファイルへ `StagedAsset` を複製して割り当てる。cleanup 登録も 1 回。
 - `src/native/transfer.rs`:
   - `write_novel_files` のインストールループを 1 回の `block_on` にまとめた。
-  - overwrite 予定の作品 URL に対する writer guard だけを取り込むよう変更。
+  - overwrite 予定の作品 URL に対する writer guard だけを取得するよう変更。
   - 重複確認を `Database::get_by_toc_url` (インメモリ索引) に変更。
   - サイト定義を import 開始時に 1 回だけ読み、新規作品へ渡す。
 - `src/native/object_store.rs`: `stage_stream` からの自動期限切れスキャンをプロセス単位で
@@ -33,7 +33,7 @@
 
 ## 残っている大きなコスト (今後の候補)
 
-取り込みは 1 ファイルごとに stage → インストール時に再 stage → proof/gate fsync を行う。
+取り込みは 1 ファイルごとに stage → インストール時に再 stage → 証跡（proof）と gate の fsync を行う。
 さらに 1 作品ごとに全ライブラリの record スナップショットを保存する。
 これらをバッチ化するにはストアの複数ファイル原子的インストール API と、作品登録の
-バッチ確定 (ID 予約・タグ連番・仮想小説の原子性を保ったまま) が必要で、今回は安全な範囲に留めた。
+バッチ確定 (ID 予約・タグ連番・バーチャル小説の原子性を保ったまま) が必要で、今回は安全な範囲に留めた。

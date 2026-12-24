@@ -15,11 +15,11 @@ pub enum IllustSubcommand {
     Migrate,
     FixExt,
     Rebuild,
-    /// 挿絵をローカルから S3 互換ストレージへ写す (既定 dry-run)。
+    /// 挿絵をローカルから S3 互換ストレージへ転送する (既定 dry-run)。
     S3Push,
-    /// ローカルと S3 の挿絵を突き合わせる。
+    /// ローカルと S3 の挿絵を照合する。
     S3Verify,
-    /// 旧 `挿絵/` 配置の S3 オブジェクトを dedup プールへ移し、残ったものを消す。
+    /// 旧 `挿絵/` 配置の S3 オブジェクトを重複排除プールへ移行し、旧配置を整理する。
     S3Dedup,
 }
 
@@ -102,15 +102,15 @@ fn report_migration_failures(state: &StoreMigrationState) {
     }
 }
 
-/// 挿絵をローカルから S3 へ写す。既定は数えるだけで、`--force` で実行する。
+/// 挿絵をローカルから S3 へ転送する。既定は数えるだけで、`--force` で実行する。
 async fn run_s3_push(force: bool) -> Result<(), String> {
     let action = if force { "copy" } else { "plan" };
     let state = narou_rs::native::illustrations::migrate_illustrations(action).await.map_err(|error| error.to_string())?;
     if force {
-        println!("S3 へ写しました: {} 件", state.copied);
+        println!("S3 へ転送しました: {} 件", state.copied);
     } else {
         println!(
-            "移行対象: {} 件 / {} バイト (実行するには --force)",
+            "S3 転送予定: {} 件 / {} バイト (--force で実行します)",
             state.planned, state.planned_bytes
         );
     }
@@ -118,30 +118,30 @@ async fn run_s3_push(force: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// ローカルと S3 の挿絵をバイト単位で突き合わせる (書き込みはしない)。
+/// ローカルと S3 の挿絵をバイト単位で照合する (書き込みはしない)。
 async fn run_s3_verify() -> Result<(), String> {
     let state = narou_rs::native::illustrations::migrate_illustrations("verify").await.map_err(|error| error.to_string())?;
-    println!("一致: {} 件", state.verified);
+    println!("照合一致: {} 件", state.verified);
     report_migration_failures(&state);
     Ok(())
 }
-/// 旧 `挿絵/` 配置の S3 オブジェクトを dedup プールへ寄せる。
+/// 旧 `挿絵/` 配置の S3 オブジェクトを重複排除プールへ寄せる。
 ///
 /// 手順: 全小説の `挿絵/` を LIST → hex 名のものを pool へ `copy` →
 /// `pool_exists` で確認後、legacy の実オブジェクトを `delete`。
-/// 既定は dry-run (pool へ写さず件数だけ数える)。
+/// 既定は dry-run (pool へ転送せず件数だけ数える)。
 async fn run_s3_dedup(force: bool) -> Result<(), String> {
     let action = if force { "copy" } else { "plan" };
     let state = narou_rs::native::illustrations::deduplicate_illustrations(action).await.map_err(|error| error.to_string())?;
 
     if !force {
         println!(
-            "dedup 予定: {} 件 / 非hexスキップ {} 件 (実行するには --force)",
+            "S3 挿絵の重複統合予定: 統合対象 {} 件 / 対象外(旧形式名) {} 件 (--force で実行します)",
             state.planned, state.skipped_non_hex
         );
     } else {
         println!(
-            "dedup 完了: 移行 {} 件 / 既に pool {} 件 / 非hexスキップ {} 件 / 失敗 {} 件",
+            "S3 挿絵の重複統合が完了しました: 統合 {} 件 / 統合済み {} 件 / 対象外(旧形式名) {} 件 / 失敗 {} 件",
             state.migrated,
             state.already_pooled,
             state.skipped_non_hex,
@@ -195,10 +195,10 @@ fn run_orphan(archive_path: &Path, force: bool) -> Result<(), String> {
     let orphans =
         illustration_store::find_orphan_illustrations(archive_path).map_err(|e| e.to_string())?;
     if orphans.is_empty() {
-        println!("  孤児挿絵はありません。");
+        println!("  どの作品からも参照されていない未使用の挿絵はありません。");
         return Ok(());
     }
-    println!("  孤児挿絵: {} 件", orphans.len());
+    println!("  未使用の挿絵: {} 件", orphans.len());
     for path in &orphans {
         if force {
             match std::fs::remove_file(path).map_err(|error| error.to_string()) {
@@ -223,20 +223,20 @@ fn run_migrate(archive_path: &Path, force: bool) -> Result<(), String> {
     let plans = illustration_store::plan_legacy_illustration_migrations(archive_path)
         .map_err(|e| e.to_string())?;
     if plans.is_empty() {
-        println!("  移行対象の legacy ファイルはありません。");
+        println!("  移行対象の旧形式ファイルはありません。");
         return Ok(());
     }
     println!("  移行対象: {} 件", plans.len());
     for plan in &plans {
         if force {
             println!(
-                "  [予定] {} -> {}",
+                "  [変更] {} -> {}",
                 plan.old_path.display(),
                 plan.new_path.display()
             );
         } else {
             println!(
-                "  [dry-run] {} -> {}",
+                "  [予定] {} -> {}",
                 plan.old_path.display(),
                 plan.new_path.display()
             );
@@ -262,10 +262,10 @@ fn run_fix_ext(archive_path: &Path, force: bool) -> Result<(), String> {
     println!("  拡張子の修正対象: {} 件", plans.len());
     for (old_path, new_path) in &plans {
         if force {
-            println!("  [予定] {} -> {}", old_path.display(), new_path.display());
+            println!("  [変更] {} -> {}", old_path.display(), new_path.display());
         } else {
             println!(
-                "  [dry-run] {} -> {}",
+                "  [予定] {} -> {}",
                 old_path.display(),
                 new_path.display()
             );
@@ -285,7 +285,7 @@ fn run_fix_ext(archive_path: &Path, force: bool) -> Result<(), String> {
 fn run_rebuild(archive_path: &Path) -> Result<(), String> {
     let count =
         illustration_store::rebuild_illustration_cache(archive_path).map_err(|e| e.to_string())?;
-    println!("  cache 再構築完了: {} エントリ", count);
+    println!("  挿絵キャッシュの再構築が完了しました ({} 件)", count);
     Ok(())
 }
 

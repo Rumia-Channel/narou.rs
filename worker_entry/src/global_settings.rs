@@ -179,8 +179,8 @@ fn mark_worker_ineffective(view: &mut serde_json::Value) {
         let hidden_secret_namespace = name.starts_with("s3.");
         let (default_value, note, maximum) = match name {
             "concurrency" => (Some(serde_json::json!(true)), Some("Worker のジョブ実行レーン数は変わりません。有効にするとダウンロードと変換のコンソールを分離します。"), None),
-            "convert.keep-txt" => (Some(serde_json::json!(crate::convert::KEEP_CONVERTED_TEXT_DEFAULT)), Some("Worker の既定は保存しないです。EPUB ダウンロード時は保存済み本文から生成します。"), None),
-            "economy" => (None, Some("Worker では nosave_diff が差分キャッシュの保存を制御します。raw データは常に保存せず、cleanup_temp / send_delete は native 専用です。"), None),
+            "convert.keep-txt" => (Some(serde_json::json!(crate::convert::KEEP_CONVERTED_TEXT_DEFAULT)), Some("Cloudflare Workers 版では既定で保存しません。EPUB ダウンロード時は保存済み本文から生成します。"), None),
+            "economy" => (None, Some("Cloudflare Workers 版では nosave_diff が差分キャッシュの保存を制御します。取得時のページデータは常に保存せず、cleanup_temp / send_delete はネイティブ版専用です。"), None),
             "queue.max-retries" => (None, Some("この Worker の再試行回数は配備上限以下です。"), Some(crate::consumer::CF_CONSUMER_MAX_RETRIES)),
             _ => (None, None, None),
         };

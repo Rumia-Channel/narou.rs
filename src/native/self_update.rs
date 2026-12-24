@@ -50,7 +50,7 @@ fn persist_variant_preference(variant: SelfUpdateVariant) -> Result<()> {
         );
         Ok(())
     })
-    .map_err(|e| platform_error(format!("{VARIANT_SETTING_KEY} の保存失敗: {e}")))
+    .map_err(|e| platform_error(format!("{VARIANT_SETTING_KEY} の保存に失敗しました: {e}")))
 }
 
 /// Whether the update flow must ask the user which variant to install.
@@ -100,7 +100,7 @@ async fn start_native_update(
     let updater_path = updater_binary_path(&install_dir);
     if !updater_path.exists() {
         return Err(platform_error(format!(
-            "updater が見つかりません: {} — 手動でリリース zip を取得してください",
+            "アップデーターが見つかりません: {} — 手動でリリース zip を取得してください",
             updater_path.display()
         )));
     }
@@ -144,7 +144,7 @@ async fn start_native_update(
                 serde_json::json!({ "topic": PROGRESS_TOPIC }),
             )
             .await;
-            return Err(platform_error(format!("リリース取得失敗: {error}")));
+            return Err(platform_error(format!("リリース情報の取得に失敗しました: {error}")));
         }
     };
 
@@ -167,7 +167,7 @@ async fn start_native_update(
         )
         .await;
         let _ = tokio::fs::remove_file(&zip_path).await;
-        return Err(platform_error(format!("ダウンロード失敗: {error}")));
+        return Err(platform_error(format!("更新アーカイブのダウンロードに失敗しました: {error}")));
     }
     emit(
         &events,
@@ -182,11 +182,11 @@ async fn start_native_update(
         .map_err(|error| platform_error(format!("zip validation task failed: {error}")))?;
     if let Err(error) = validation_result {
         let _ = tokio::fs::remove_file(&zip_path).await;
-        return Err(platform_error(format!("zip 検証失敗: {error}")));
+        return Err(platform_error(format!("ダウンロードした zip の検証に失敗しました: {error}")));
     }
 
     let pid = std::process::id();
-    let exe_path = std::env::current_exe().map_err(|error| platform_error(format!("current_exe 取得失敗: {error}")))?;
+    let exe_path = std::env::current_exe().map_err(|error| platform_error(format!("実行ファイルのパスを取得できませんでした: {error}")))?;
     let exe_name = exe_path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
@@ -241,13 +241,13 @@ async fn start_native_update(
             .output()
             .await
             .map_err(|error| platform_error(format!(
-                "systemd-run 起動失敗: {error}。サービスの更新権限を確認してください"
+                "systemd-run の起動に失敗しました: {error}。サービスの更新権限を確認してください"
             )))?;
         if !output.status.success() {
             let detail = String::from_utf8_lossy(&output.stderr);
             let _ = tokio::fs::remove_file(&zip_path).await;
             return Err(platform_error(format!(
-                "systemd-run によるアップデートの引き渡し失敗: {}。systemd の権限と journalctl を確認してください",
+                "systemd-run によるアップデートの引き渡しに失敗しました: {}。systemd の権限と journalctl を確認してください",
                 detail.trim()
             )));
         }
@@ -294,7 +294,7 @@ fn spawn_detached_updater(
     crate::compat::configure_process_group_command(&mut command);
     command
         .spawn()
-        .map_err(|error| platform_error(format!("updater spawn 失敗: {error}")))?;
+        .map_err(|error| platform_error(format!("アップデーターの起動に失敗しました: {error}")))?;
     Ok(())
 }
 
@@ -481,7 +481,7 @@ async fn fetch_asset_info(asset_name: &str) -> std::result::Result<ReleaseAsset,
 fn parse_release_asset(asset: &Value) -> std::result::Result<ReleaseAsset, String> {
     let url = asset["browser_download_url"]
         .as_str()
-        .ok_or_else(|| "browser_download_url がありません".to_string())?;
+        .ok_or_else(|| "リリースのダウンロード URL が見つかりません".to_string())?;
     let parsed = url::Url::parse(url).map_err(|error| format!("更新 URL が不正です: {error}"))?;
     if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
         return Err(format!(

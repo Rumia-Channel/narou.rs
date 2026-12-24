@@ -1,11 +1,11 @@
 //! バーチャル小説 (v0.5.0)。
 //!
 //! 「XXX その1」「XXX その2」のように分かれた実小説を 1 作品として一覧に
-//! 表示し、EPUB だけを登録順に結合する。仮想小説自体も `novels` テーブルの
+//! 表示し、EPUB だけを登録順に結合する。バーチャル小説自体も `novels` テーブルの
 //! 通常行で、`ncode = vs_<ID>` を持つ。実体 (本文・挿絵) は各メンバーのまま。
 //!
 //! メンバー構成と順序は在庫 `virtual_novel_members` に
-//! `{ virtual_id: [member_id, ...] }` で保存する。仮想小説のタグには
+//! `{ virtual_id: [member_id, ...] }` で保存する。バーチャル小説のタグには
 //! `vs_<ID>` を必ず含めるので、既存の hidden tag 機構で非表示にできる。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -27,7 +27,7 @@ pub fn new_toc_url() -> crate::error::Result<String> {
     url.push_str(std::str::from_utf8(&encoded).expect("hex is ASCII"));
     Ok(url)
 }
-/// 仮想小説 ID から ncode を作る。
+/// バーチャル小説 ID から ncode を作る。
 pub fn ncode(id: i64) -> String {
     format!("{VIRTUAL_NCODE_PREFIX}{id}")
 }
@@ -46,12 +46,12 @@ pub fn id_from_ncode(ncode: &str) -> Option<i64> {
         .filter(|id| *id >= 0)
 }
 
-/// 仮想小説に必ず付与するタグ。
+/// バーチャル小説に必ず付与するタグ。
 pub fn tag(id: i64) -> String {
     ncode(id)
 }
 
-/// 仮想小説 ID → 登録順のメンバー ID。
+/// バーチャル小説 ID → 登録順のメンバー ID。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct VirtualNovelMembers {
@@ -76,8 +76,9 @@ impl VirtualNovelMembers {
     }
 
     /// Virtual id -> folded member ncodes, using the caller's current record
-    /// lookup. Missing members and empty ncodes are skipped. Used by search so
-    /// an Any term can match a virtual parent through its members' ncodes.
+    /// lookup. Missing members and empty ncodes are skipped. Used by the
+    /// typed ncode filter and Any search so a virtual parent also matches
+    /// through its members' ncodes.
     pub fn member_ncodes<'a>(
         &self,
         lookup: impl Fn(i64) -> Option<&'a str>,
@@ -96,24 +97,24 @@ impl VirtualNovelMembers {
             .collect()
     }
 
-    /// 仮想小説に既に属しているメンバー ID。
+    /// バーチャル小説に既に属しているメンバー ID。
     pub fn owner_of(&self, member_id: i64) -> Option<i64> {
         self.groups.iter().find_map(|(virtual_id, members)| {
             members.contains(&member_id).then_some(*virtual_id)
         })
     }
 
-    /// 1 つの仮想小説を登録する。メンバーは空でない・重複なし・実小説のみ。
+    /// 1 つのバーチャル小説を登録する。メンバーは空でない・重複なし・実小説のみ。
     pub fn insert(&mut self, virtual_id: i64, members: Vec<i64>) -> Result<(), String> {
         validate_members(&members)?;
         if self.groups.contains_key(&virtual_id) {
-            return Err(format!("仮想小説 vs_{virtual_id} は既に登録されています"));
+            return Err(format!("バーチャル小説 vs_{virtual_id} は既に登録されています"));
         }
         if let Some((owner, member)) = members.iter().find_map(|member| {
             self.owner_of(*member).map(|owner| (owner, *member))
         }) {
             return Err(format!(
-                "小説 {member} は既に仮想小説 vs_{owner} に属しています"
+                "小説 {member} は既にバーチャル小説 vs_{owner} に属しています"
             ));
         }
         self.groups.insert(virtual_id, members);
@@ -124,7 +125,7 @@ impl VirtualNovelMembers {
     pub fn reorder(&mut self, virtual_id: i64, ordered: Vec<i64>) -> Result<(), String> {
         validate_members(&ordered)?;
         let Some(current) = self.groups.get(&virtual_id) else {
-            return Err(format!("仮想小説 vs_{virtual_id} は登録されていません"));
+            return Err(format!("バーチャル小説 vs_{virtual_id} は登録されていません"));
         };
         let current_set: BTreeSet<i64> = current.iter().copied().collect();
         let ordered_set: BTreeSet<i64> = ordered.iter().copied().collect();
@@ -135,19 +136,19 @@ impl VirtualNovelMembers {
         Ok(())
     }
 
-    /// 既存の仮想小説の末尾へメンバーを追加する。
+    /// 既存のバーチャル小説の末尾へメンバーを追加する。
     ///
-    /// 追加できるのは、まだどの仮想小説にも属していない小説だけ。仮想小説
+    /// 追加できるのは、まだどのバーチャル小説にも属していない小説だけ。バーチャル小説
     /// 自身がメンバーにならないことはレコード側の検査で弾く。
     pub fn append(&mut self, virtual_id: i64, new_members: Vec<i64>) -> Result<(), String> {
         validate_members(&new_members)?;
         if !self.groups.contains_key(&virtual_id) {
-            return Err(format!("仮想小説 vs_{virtual_id} は登録されていません"));
+            return Err(format!("バーチャル小説 vs_{virtual_id} は登録されていません"));
         }
         for member in &new_members {
             if let Some(owner) = self.owner_of(*member) {
                 return Err(format!(
-                    "小説 {member} は既に仮想小説 vs_{owner} に属しています"
+                    "小説 {member} は既にバーチャル小説 vs_{owner} に属しています"
                 ));
             }
         }
@@ -476,15 +477,15 @@ mod tests {
         members.insert(2, vec![20]).unwrap();
         assert!(
             members.append(99, vec![30]).is_err(),
-            "未登録の仮想小説へは追加できない"
+            "未登録のバーチャル小説へは追加できない"
         );
         assert!(
             members.append(1, vec![11]).is_err(),
-            "同じ仮想小説のメンバーは追加できない"
+            "同じバーチャル小説のメンバーは追加できない"
         );
         assert!(
             members.append(1, vec![20]).is_err(),
-            "別の仮想小説のメンバーは追加できない"
+            "別のバーチャル小説のメンバーは追加できない"
         );
         assert!(members.append(1, vec![]).is_err(), "空の追加はできない");
         assert!(members.append(1, vec![12, 12]).is_err(), "重複はできない");

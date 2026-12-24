@@ -1,6 +1,6 @@
 //! バーチャル小説の Worker API。
 //!
-//! 仮想小説も `novels` の通常行で、`ncode=vs_<ID>`。メンバー順は native と
+//! バーチャル小説も `novels` の通常行で、`ncode=vs_<ID>`。メンバー順は native と
 //! 同じ `app_state(scope='inv', key='virtual_novel_members')` に保存する。
 //! `POST /api/virtual_novels` の body は `action: create|order|remove`。
 
@@ -217,7 +217,7 @@ async fn mutate_membership_at_origins(
                 let member_ids = members.get(id).expect("validated virtual novel");
                 let summary = summarize_members(runtime, member_ids).await?;
                 let parent = parent_snapshot(db, id).await?
-                    .ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id} が見つかりません")))?;
+                    .ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id} が見つかりません")))?;
                 let existing: Vec<String> = serde_json::from_str(&parent.tags_json).map_err(db_error)?;
                 let tags = summary.merged_tags(id, &existing);
                 let attribute = summary.composition.resolve(None, parent.attribute_tag.as_deref())
@@ -252,7 +252,7 @@ AND EXISTS(SELECT 1 FROM json_each(?10) m CROSS JOIN novels n ON n.id=m.value WH
             }
             MembershipMutation::Remove(id) => {
                 if members.remove(id).is_none() {
-                    return Err(NarouError::NotFound(format!("仮想小説 vs_{id} は登録されていません")));
+                    return Err(NarouError::NotFound(format!("バーチャル小説 vs_{id} は登録されていません")));
                 }
                 statements.push(db.prepare(narou_rs::db::novel_query::DELETE_NOVEL_SQL)
                     .bind(&[(id as f64).into()]).map_err(db_error)?);
@@ -454,7 +454,7 @@ pub async fn handle_attribute(mut req: Request, env: Env, id: i64) -> worker::Re
     let repository = crate::d1_repository::D1NovelRepository::new(db.clone()).with_objects(runtime.write_objects());
     let result = async {
         let parent = repository.get(narou_rs::platform::NovelId(id)).await.map_err(db_error)?
-            .ok_or_else(|| db_error("小説レコードがありません"))?;
+            .ok_or_else(|| db_error("対象の作品レコードが見つかりません"))?;
         repository.bind_record_origin(&parent).await.map_err(db_error)?;
         let keys = NovelObjectKeys::new(&parent.sitename, &parent.file_title, parent.use_subdirectory)?;
         let guard = NovelWriteGuard::capture_for(&runtime.write_objects(), None, &keys).await.map_err(db_error)?;
@@ -462,7 +462,7 @@ pub async fn handle_attribute(mut req: Request, env: Env, id: i64) -> worker::Re
         let snapshot = db.prepare(SELECT_SQL).first::<Row>(None).await.map_err(db_error)?
             .ok_or_else(|| db_error("バーチャル小説は登録されていません"))?.value_json;
         let groups: VirtualNovelMembers = serde_json::from_str(&snapshot).map_err(db_error)?;
-        let ids = groups.get(id).ok_or_else(|| NarouError::NotFound(format!("仮想小説 vs_{id} は登録されていません")))?;
+        let ids = groups.get(id).ok_or_else(|| NarouError::NotFound(format!("バーチャル小説 vs_{id} は登録されていません")))?;
         let mut origins = vec![origin];
         for member in ids {
             let record = repository.get((*member).into()).await?
@@ -686,7 +686,7 @@ pub(crate) async fn summarize_members(runtime: &WorkerRuntime, members: &[i64]) 
     Ok(summary)
 }
 
-/// 既存の仮想小説へメンバーを追加する (native の `add_members` と同じ規則)。
+/// 既存のバーチャル小説へメンバーを追加する (native の `add_members` と同じ規則)。
 async fn add_members(runtime: &WorkerRuntime, id: i64, new_members: Vec<i64>) -> Result<()> {
     mutate_membership(runtime, MembershipMutation::Append { id, members: &new_members }).await
 }
@@ -849,7 +849,7 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
                 "order" => {
                     let Some(id) = body.id else {
                         return Ok(Response::from_json(
-                            &json!({"success":false,"message":"id が必要です"}),
+                            &json!({"success":false,"message":"バーチャル小説の ID を指定してください"}),
                         )?
                         .with_status(400));
                     };
@@ -869,7 +869,7 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
                 "remove" => {
                     let Some(id) = body.id else {
                         return Ok(Response::from_json(
-                            &json!({"success":false,"message":"id が必要です"}),
+                            &json!({"success":false,"message":"バーチャル小説の ID を指定してください"}),
                         )?
                         .with_status(400));
                     };
@@ -878,7 +878,7 @@ pub async fn handle(mut req: Request, env: Env) -> worker::Result<Response> {
                         .map(|()| json!({"success":true}))
                 }
                 _ => Err(NarouError::InvalidTarget(
-                    "未知の action です".to_string(),
+                    "指定された操作 (action) には対応していません".to_string(),
                 )),
             };
             match result {

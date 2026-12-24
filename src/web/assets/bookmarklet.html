@@ -39,7 +39,7 @@
 </nav>
 <div class="bookmarklet-container">
   <h1>ブックマークレット</h1>
-  <p>下のリンクをブックマークバーへドラッグして登録します。なろう・カクヨム・小説家等のページでブックマークレットを開くと、表示中の小説 URL をこの WEB UI に持ち帰り、登録確認のダイアログを出します。</p>
+  <p>下のリンクをブックマークバーへドラッグして登録します。小説家になろう・カクヨム等の作品ページでブックマークレットを開くと、表示中の小説 URL をこの WEB UI に持ち帰り、登録確認のダイアログを出します。</p>
   <p><a id="bookmarklet-link" class="bookmarklet" href="#">Narou.rs に登録</a></p>
   <p>ブックマークレットは現在のタブから <code id="bookmarklet-origin">narou.rs</code> を別ウィンドウで開き、表示中のページ URL を <code>?register=...</code> パラメータとして渡します。承認時に既存の <code>/api/download</code> を same-origin で呼び出すため、クロスオリジン CSRF ガードの影響を受けません。</p>
   <div class="note">
@@ -52,7 +52,7 @@
     </ul>
   </div>
   <p>古いブックマークレット（クロスオリジン POST 用）をお使いの場合は、WEB API の CSRF ガードにより動作しないため、上記のリンクから再登録してください。</p>
-  <p><a href="/about">About</a> / <a href="/help">Help</a></p>
+  <p><a href="/about">narou.rs について</a> / <a href="/help">ヘルプ</a> / <a href="/">メインへ戻る</a></p>
 </div>
 <script>
 (function() {

@@ -305,7 +305,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "title": { "type": "string", "description": "題名の部分一致" },
                     "author": { "type": "string", "description": "作者名の部分一致" },
                     "site": { "type": "string", "description": "サイト名 (完全一致)" },
-                    "ncode": { "type": "string", "description": "ncode (完全一致)" },
+                    "ncode": { "type": "string", "description": "ncode (完全一致。バーチャル小説は所属メンバーの ncode にも一致する)" },
                     "attribute": { "type": "string", "enum": ["小説", "漫画"], "description": "属性タグ" },
                     "novel_type": { "type": "integer", "description": "種別 (0 / 1 = 連載、2 = 短編)" },
                     "end": { "type": "boolean", "description": "完結かどうか" },

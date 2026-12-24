@@ -26,7 +26,7 @@ Workers の同時接続枠とサブリクエスト予算の内側で重ねる**�
 
 追加の接続枠・サブリクエストを増やさず、他経路 (D1 等) と 6 枠を共有するため
 **ウィンドウは 4** に抑える。対象は既知の小さい S3 オブジェクトだけで、
-1 オブジェクトにつき従来どおり GET 1 回。将来の完了順に依存せず、必ず入力順で
+1 オブジェクトにつき従来どおり GET 1 回。各 Future の完了順に依存せず、必ず入力順で
 結果を返す。メモリは保持ウィンドウ分だけ上界を持つ。
 
 ### 1. Worker writer のまとめ読み (`worker_entry/src/content_store.rs`)
@@ -71,6 +71,21 @@ Workers の同時接続枠とサブリクエスト予算の内側で重ねる**�
 これまでは stat 8 並列が Workers の同時ヘッダ待ち 6 を超えていた。stat は
 メタデータのみで本文を保持しないため、4 並列でも十分に効く。
 
+### 5. ブラウザ EPUB plan のまとめ読みと挿絵単一プローブ (2026-12-24)
+
+`worker_entry/src/browser_epub_source.rs` および `worker_entry/src/epub_stream.rs` の
+ブラウザ EPUB `plan` 組み立てでも同じ 4 並列ウィンドウと一括照会を使う:
+
+- 通常ソース plan は `setting.ini` / `replace.txt` / `converter.yaml` を
+  `lease.read_small_many` で一括取得し、生本文セクションも 64 話・4 MiB のウィンドウ単位で
+  `read_small_many` に載せて 4 並列 S3 GET とバッチ単位の lease 検査を共有する
+  （canonical キー欠落時のみ legacy ファイル名へフォールバック）。
+- 挿絵入力 (`resolve_illustration_inputs`) は `transfer_object_refs` を `IN` で一括照会し、
+  参照ヒット時は `presign_storage_key` の署名のみで完結させる。参照がない通常の挿絵キーは
+  `S3Store::stat_with_presigned_get` により pool / legacy 配置のメタデータ確認と presigned GET
+  生成を 1 回のプローブで行い（presign 前の再プローブを省略）、通常アセット (`cover` 等) は
+  4 並列で `stat` + presign する。詳細は [browser-epub-api.md](browser-epub-api.md) §6 を参照。
+
 ## 採用しなかった案: 1 本の S3 GET を複数 Range GET に分割
 
 `S3Store::stream_range` の内部を分割すると、1 論理読み出しのサブリクエスト数が
@@ -84,7 +99,7 @@ Workers の同時接続枠とサブリクエスト予算の内側で重ねる**�
 
 - `cargo test --lib -- transfer::`: 169 passed (export_batch の順序・同時数≤4・
   先頭エラー・フレーミング・予算テストを含む)
-- `cargo test --test reader_storage`: 10 passed (小オブジェクト窓の予算テスト)
+- `cargo test --test reader_storage`: 10 passed (小オブジェクトのウィンドウの予算テスト)
 - `cargo clippy --lib -- -D warnings` / Worker wasm check: 成功
 - workerd `worker_entry/tests/transfer.mjs`: 全ケース成功
 - workerd `worker_entry/tests/read_worker.mjs`: **44/44 checks 成功**。

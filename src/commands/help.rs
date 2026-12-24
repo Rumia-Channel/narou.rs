@@ -108,7 +108,7 @@ const COMMANDS: &[CmdInfo] = &[
     },
     CmdInfo {
         name: "illust",
-        oneline: "挿絵ハッシュストアの運用補助 (orphan/migrate/fix-ext/rebuild/s3-push/s3-verify)",
+        oneline: "挿絵ストアの運用補助 (orphan/migrate/fix-ext/rebuild/s3-push/s3-verify/s3-dedup)",
     },
     CmdInfo {
         name: "author",
@@ -116,7 +116,7 @@ const COMMANDS: &[CmdInfo] = &[
     },
     CmdInfo {
         name: "login",
-        oneline: "ログイン情報の取り込み・書き出し・管理 (import/export/list/set/add/order/clear)",
+        oneline: "ログイン情報の取り込み・書き出し・管理 (list/import/export/rename/order/clear)",
     },
     CmdInfo {
         name: "api",
@@ -125,6 +125,26 @@ const COMMANDS: &[CmdInfo] = &[
     CmdInfo {
         name: "epub-order",
         oneline: "EPUB 出力時の話順を保存・表示・解除します",
+    },
+    CmdInfo {
+        name: "db",
+        oneline: "SQLite 管理データベースの保守・検証 (verify/export-yaml/vacuum/repair-freeze/repair-sections)",
+    },
+    CmdInfo {
+        name: "hidden",
+        oneline: "作品・タグ・作者・サイトの非表示設定を管理します (add/remove/list/clear)",
+    },
+    CmdInfo {
+        name: "virtual",
+        oneline: "複数作品をまとめたバーチャル小説を管理します (add/list/order/append/attribute/remove)",
+    },
+    CmdInfo {
+        name: "export",
+        oneline: "指定した小説を移植用 ZIP アーカイブへ書き出します",
+    },
+    CmdInfo {
+        name: "import",
+        oneline: "移植用 ZIP アーカイブから小説を取り込みます",
     },
 ];
 
@@ -884,23 +904,23 @@ const CLEAN_HELP: CmdHelp = CmdHelp {
 const ILLUST_HELP: CmdHelp = CmdHelp {
     banner: "<sub> [<target> ...] [options]",
     description: "\
-  ・挿絵ハッシュストア (.illustration_cache.yaml) の運用補助コマンドです。
+  ・挿絵ストア (.illustration_cache.yaml) の運用補助コマンドです。
   ・<sub> に次のいずれかを指定します。サブコマンド省略時はこの help を表示します。
-      orphan   到達不能な 挿絵/* を列挙する。-f で実際に削除。
-      migrate  legacy なファイル名 (<話数>-<連番>.ext や URL basename) を
-               ハッシュ名 / ソースマップへ一括移行。
-      fix-ext  マジックバイト判定で .jpg/.png 等を実体に合わせて改名。
-      rebuild  挿絵/ と raw/*.html から .illustration_cache.yaml を再構築。
-      s3-push  挿絵を S3 互換ストレージ (Wasabi など) へ写す。既定は件数と
-               容量を数えるだけで、-f で実行。
-      s3-verify ローカルの挿絵と S3 の内容をバイト単位で突き合わせる。
-      s3-dedup  旧 挿絵/ 配置の S3 オブジェクトを dedup プールへ移し、
-               残ったものを消す。既定は件数だけ数える dry-run。
+      orphan    どの作品からも参照されていない未使用の 挿絵/* を列挙します。-f で実際に削除します。
+      migrate   旧形式のファイル名 (<話数>-<連番>.ext や URL 末尾名) を
+                ハッシュ名とソースマップへ一括移行します。
+      fix-ext   マジックバイト判定で .jpg / .png 等を実体に合わせて改名します。
+      rebuild   挿絵/ と raw/*.html から .illustration_cache.yaml を再構築します。
+      s3-push   挿絵を S3 互換ストレージ (Wasabi など) へ転送します。既定は件数と
+                容量を確認するのみで、-f で実行します。
+      s3-verify ローカルの挿絵と S3 の内容をバイト単位で照合します。
+      s3-dedup  旧 挿絵/ 配置の S3 オブジェクトを重複排除プールへ移行し、
+                残った旧配置を整理します。既定は件数を確認するのみの dry-run です。
   ・s3-push / s3-verify / s3-dedup はライブラリ全体が対象です (s3.asset-backend=s3 と
     S3 の接続情報が必要。<target> は使いません)。
   ・<target> を省略した場合、直前に変換した小説が対象になります。
   ・全小説を対象にしたい場合は --all を使います。
-  ・削除・改名・移行はいずれも既定で dry-run (-f を付けると実行)。
+  ・削除・改名・移行はいずれも既定で dry-run です (-f を付けると実行します)。
 
   Examples:
     narou illust orphan
@@ -909,19 +929,157 @@ const ILLUST_HELP: CmdHelp = CmdHelp {
     narou illust migrate 1
     narou illust fix-ext --all -f
     narou illust rebuild --all
-    narou illust s3-push              # 移行対象の件数と容量を確認
-    narou illust s3-push -f           # S3 へ写す
-    narou illust s3-verify            # 突き合わせ
-    narou illust s3-dedup             # プール移行対象の件数を確認
-    narou illust s3-dedup -f          # 移行して旧 挿絵/ を掃除",
+    narou illust s3-push           # 転送対象の件数と容量を確認
+    narou illust s3-push -f        # S3 へ転送
+    narou illust s3-verify         # ローカルと S3 を照合
+    narou illust s3-dedup          # 重複排除プールへの移行対象件数を確認
+    narou illust s3-dedup -f       # 移行して旧 挿絵/ 配置を整理",
     options: &[
         opt(
             Some("-f"),
             "--force",
             None,
-            "実際に変更する (削除/改名/移行)",
+            "実際に変更する (削除/改名/移行/転送)",
         ),
         opt(Some("-a"), "--all", None, "全小説を対象にする"),
+    ],
+};
+
+const AUTHOR_HELP: CmdHelp = CmdHelp {
+    banner: "<sub> [options]",
+    description: "\
+  ・追跡する作者ページを管理し、新規作品をまとめて取得します。
+  ・登録した作者は `narou update` のたびに確認され、未登録の作品があれば追加されます。
+  ・<sub> に次のいずれかを指定します。
+      add <URL>            作者ページの URL を追跡対象に追加する
+      list                 追跡中の作者を一覧表示する
+      remove <URL|番号>    指定した作者の追跡を解除する (URL または list の番号)
+      check                登録済みの全作者を今すぐ確認し、新規作品を取得する
+
+  Examples:
+    narou author add https://mypage.syosetu.com/2842627/
+    narou author list
+    narou author check --dry-run   # 追加対象 URL のみ確認
+    narou author check
+    narou author remove 1",
+    options: &[opt(
+        None,
+        "--dry-run",
+        None,
+        "追加対象の作品 URL を表示するのみで取得しない (check 用)",
+    )],
+};
+
+const DB_HELP: CmdHelp = CmdHelp {
+    banner: "<sub> [options]",
+    description: "\
+  ・SQLite 管理データベースの検証・保守コマンドです。
+  ・<sub> に次のいずれかを指定します。
+      verify           データベースの整合性 (SQLite 構造・CRC-32) を検証する
+      export-yaml      現在の管理状態を従来互換の YAML / TXT 形式で書き出す
+      vacuum           不要な内部データを回収し、データベースファイルを最適化する
+      repair-freeze    旧ビルドが残した freeze.yaml.imported-* から凍結状態を復旧する (解除はしない)
+      repair-sections  残存する本文ファイルから目次・本文の世代不整合を修復する (対象省略時は全通常作品)
+
+  Examples:
+    narou db verify
+    narou db vacuum
+    narou db export-yaml --out ./backup-yaml
+    narou db export-yaml --in-place
+    narou db repair-freeze --dry-run
+    narou db repair-sections 1 --dry-run",
+    options: &[
+        opt(
+            None,
+            "--out",
+            Some("DIR"),
+            "export-yaml の出力先フォルダ (既定: narou-yaml-export)",
+        ),
+        opt(
+            None,
+            "--in-place",
+            None,
+            "export-yaml を実配置へ書き戻し、YAML モードへ切り替える",
+        ),
+        opt(
+            None,
+            "--dry-run",
+            None,
+            "変更予定の内容のみ表示する (repair-freeze / repair-sections 用)",
+        ),
+    ],
+};
+
+const HIDDEN_HELP: CmdHelp = CmdHelp {
+    banner: "<sub> [<target> ...] [options]",
+    description: "\
+  ・作品・タグ・作者・サイトを通常の一覧表示から隠します。
+  ・更新・変換・バックアップなどの内部処理では非表示作品も対象になります。
+  ・非表示にした作品は `narou list --show-hidden` で確認できます。
+  ・<sub> に次のいずれかを指定します。
+      add     指定した対象を非表示にする
+      remove  指定した対象の非表示を解除して表示に戻す
+      list    現在の非表示設定を一覧表示する
+      clear   すべての非表示設定を解除する
+
+  Examples:
+    narou hidden add 123 --tag 秘密
+    narou hidden add --site kakuyomu.jp
+    narou hidden remove --tag 秘密
+    narou hidden list
+    narou hidden clear
+    narou list --show-hidden",
+    options: &[
+        opt(None, "--tag", Some("TAG"), "対象のタグ名 (複数指定可)"),
+        opt(None, "--author", Some("AUTHOR"), "対象の作者名 (複数指定可)"),
+        opt(
+            None,
+            "--site",
+            Some("SITE"),
+            "対象のサイトドメインまたはサイト名 (複数指定可)",
+        ),
+    ],
+};
+
+const VIRTUAL_HELP: CmdHelp = CmdHelp {
+    banner: "<sub> [options]",
+    description: "\
+  ・複数の実小説を 1 つのバーチャル小説 (ncode: vs_<ID>) としてまとめます。
+  ・メンバー作品は通常の一覧から隠れ、変換時に登録順で結合されます。
+  ・バーチャル小説にはタグ vs_<ID> が自動付与されるため、`narou hidden` で非表示にもできます。
+  ・バーチャル小説を削除してもメンバー作品自体は残ります。
+  ・<sub> に次のいずれかを指定します。
+      add --title <題名> <member> ...  既存作品をまとめてバーチャル小説を登録する
+      list                             登録済みのバーチャル小説とメンバー一覧を表示する
+      order <target> <order>           メンバーの並び順を変更する (1 始まり、全件カンマ区切り)
+      append <target> <member> ...     既存のバーチャル小説の末尾にメンバーを追加する
+      attribute <target> <小説|漫画>   混在するバーチャル小説の属性タグを変更する
+      remove <target>                  バーチャル小説の登録を解除する (メンバーは残る)
+
+  Examples:
+    narou virtual add --title \"まとめ本\" --author \"作者\" --site カクヨム 1 2 3
+    narou virtual list
+    narou virtual order vs_1 2,1,3
+    narou virtual append vs_1 4
+    narou virtual attribute vs_1 漫画
+    narou virtual remove vs_1",
+    options: &[
+        opt(
+            None,
+            "--title",
+            Some("TITLE"),
+            "バーチャル小説のタイトル (add 必須)",
+        ),
+        opt(None, "--author", Some("AUTHOR"), "作者名 (add 用)"),
+        opt(None, "--site", Some("SITE"), "表示サイト名 (add 用)"),
+        opt(None, "--domain", Some("DOMAIN"), "ドメイン名 (add 用)"),
+        opt(None, "--tag", Some("TAG"), "付与するタグ (add 用、複数指定可)"),
+        opt(
+            None,
+            "--attribute",
+            Some("ATTR"),
+            "混在時の属性タグ: 小説 または 漫画 (add 用)",
+        ),
     ],
 };
 
@@ -934,32 +1092,32 @@ const LOGIN_HELP: CmdHelp = CmdHelp {
       narou_rs_login <サイト> --list         # 保存済みの確認
       narou_rs_login <サイト> --export FILE  # 別端末へ持ち込む書き出し (YAML)
       narou_rs_login <サイト> --clear        # 削除
-  ・このコマンドは取得済みの Cookie を本ライブラリへ取り込みます。
-      保存は暗号化され (.narou/login.key または NAROU_RS_LOGIN_KEY の鍵)、
-      取り込みファイルも --passphrase 指定時は暗号化されます。
+  ・このコマンドは取得済みの Cookie を本ライブラリへ取り込み・管理します。
+      保存時は暗号化され (.narou/login.key または NAROU_RS_LOGIN_KEY の鍵)、
+      書き出しファイルも --passphrase 指定時は暗号化されます。
+      Web UI の「環境設定」→「ログイン」タブからも取り込みや Cookie ヘッダーの貼り付け登録が行えます。
   ・<sub> に次のいずれかを指定します。
-      list     保存済みのサイト一覧 (値は伏せて表示)
-      import   書き出しファイル (YAML) を取り込む
-      export   保存済みの情報を書き出しファイルへ出力
-      set      1 サイト分の Cookie を置き換える (--cookie 省略時は標準入力)
-      add      1 サイト分の Cookie を末尾に追加する (--cookie 省略時は標準入力)
-      order    1 サイト分の試行順を変更する (現在の位置を 1 始まりでカンマ区切り)
-      clear    1 サイト分、--index で 1 件だけ、引数なしですべて削除
+      list                                   保存済みのサイトとログイン一覧 (値は伏せて表示)
+      import <ファイル>                      書き出しファイル (YAML) を取り込む
+      export <ファイル>                      保存済みの情報を書き出しファイルへ出力
+      rename <サイト> <番号> <新しい名前>    保存済みログインの表示名を変更する (空文字で解除)
+      order <サイト> <並び順>                1 サイト分の試行順を変更する (1 始まり・カンマ区切り)
+      clear [<サイト>] [--index <番号>]      1 サイト分、--index で 1 件だけ、引数なしですべて削除
 
   Examples:
+    narou login list
     narou login import login.yaml --passphrase correct-horse-battery
+    narou login import login.yaml --name サブ垢
     narou login import login.yaml --replace
     narou login export login.yaml --passphrase correct-horse-battery
-
-  Notes:
-    書き出し時の --passphrase は 8 文字以上 (空文字・短い値は拒否)。
-    narou login list
-    narou login set ncode.syosetu.com --cookie \"over18=yes; ses=...\"
-    narou login add ncode.syosetu.com --cookie \"over18=yes; ses=...\" --label R18用
+    narou login rename www.pixiv.net 2 サブ垢
     narou login order ncode.syosetu.com 2,1
     narou login clear ncode.syosetu.com --index 2
     narou login clear ncode.syosetu.com
-    narou login clear",
+    narou login clear
+
+  Notes:
+    書き出し時の --passphrase は 8 文字以上にしてください (空文字・短い値は拒否されます)。",
     options: &[
         opt(
             None,
@@ -971,31 +1129,25 @@ const LOGIN_HELP: CmdHelp = CmdHelp {
             None,
             "--replace",
             None,
-            "取り込みに含まれないサイトの情報を削除する",
+            "取り込みに含まれないサイトの情報を削除する (import 用)",
+        ),
+        opt(
+            None,
+            "--name",
+            Some("<name>"),
+            "取り込むログインに付ける表示名 (import 用)",
         ),
         opt(
             None,
             "--clear-text",
             None,
-            "パスフレーズ指定時でも平文で書き出す",
-        ),
-        opt(
-            None,
-            "--cookie",
-            Some("<value>"),
-            "set / add で保存する Cookie 文字列",
-        ),
-        opt(
-            None,
-            "--label",
-            Some("<name>"),
-            "set / add で一覧に表示するラベル",
+            "パスフレーズ指定時でも平文で書き出す (export 用)",
         ),
         opt(
             None,
             "--index",
             Some("<n>"),
-            "clear で削除する 1 始まりの位置",
+            "削除する 1 始まりの位置 (clear 用)",
         ),
     ],
 };
@@ -1003,10 +1155,10 @@ const LOGIN_HELP: CmdHelp = CmdHelp {
 const API_HELP: CmdHelp = CmdHelp {
     banner: "<sub> [options]",
     description: "\
-  ・外部公開 API (/api/v1) に入るための Bearer トークンを管理します
-  ・トークンは「Authorization: Bearer <トークン>」または「x-narou-api-token」ヘッダで送ります
-  ・作成・確認・削除は設定ページの「外部API」タブからも行えます
-  ・仕様は docs/external-api.md を参照してください
+  ・外部公開 API (/api/v1 および /api/v2) に入るための Bearer トークンを管理します。
+  ・トークンは「Authorization: Bearer <トークン>」または「x-narou-api-token」ヘッダーで送ります。
+  ・作成・確認・削除は設定ページの「外部API」タブからも行えます。
+  ・仕様は docs/external-api.md を参照してください。
 
   Examples:
     narou api create 表生成
@@ -1014,6 +1166,49 @@ const API_HELP: CmdHelp = CmdHelp {
     narou api delete <ID>
     narou api info",
     options: &[],
+};
+
+const EXPORT_HELP: CmdHelp = CmdHelp {
+    banner: "<target> [<target2> ...] [options]",
+    description: "\
+  ・指定した小説を別のライブラリへ移行できる ZIP アーカイブに書き出します。
+  ・<target> には ID、URL、タイトル、Nコード、別名、またはバーチャル小説 (vs_<ID>) を指定できます。
+  ・本文セクションの世代に不整合がある場合は警告を表示しますが、書き出し自体は続行します。
+
+  Examples:
+    narou export 1 2 -o novels.zip
+    narou export n9669bk",
+    options: &[opt(
+        Some("-o"),
+        "--output",
+        Some("FILE"),
+        "出力 ZIP パス (既定: カレントフォルダに narou-export-<日時>.zip)",
+    )],
+};
+
+const IMPORT_HELP: CmdHelp = CmdHelp {
+    banner: "<archive> [options]",
+    description: "\
+  ・`narou export` で作成した ZIP アーカイブから小説を取り込みます。
+  ・同じ小説が既に存在する場合は、既定でスキップします。
+
+  Examples:
+    narou import novels.zip
+    narou import novels.zip --overwrite",
+    options: &[
+        opt(
+            None,
+            "--overwrite",
+            None,
+            "既存の小説を上書きする (--skip とは併用不可)",
+        ),
+        opt(
+            None,
+            "--skip",
+            None,
+            "既存の小説をスキップして残す (既定、--overwrite とは併用不可)",
+        ),
+    ],
 };
 
 const EPUB_ORDER_HELP: CmdHelp = CmdHelp {
@@ -1028,11 +1223,11 @@ const EPUB_ORDER_HELP: CmdHelp = CmdHelp {
 
   Examples:
     narou epub-order 1             # 現在の並びを表示
-    narou epub-order 1 3,1,2       # 元の3話→1話→2話の順に並べ替え
-    narou epub-order 1 --reset     # カスタム順を捨てて取得順に戻す
+    narou epub-order 1 3,1,2       # 元の 3 話→1 話→2 話の順に並べ替え
+    narou epub-order 1 --reset     # カスタム順を解除して取得順に戻す
     narou epub-order vs_1 4,1,2,3  # バーチャル小説を並べ替え",
     options: &[
-        opt(None, "--reset", None, "カスタム順を捨てて取得順に戻す"),
+        opt(None, "--reset", None, "カスタム順を解除して取得順に戻す"),
     ],
 };
 
@@ -1175,12 +1370,36 @@ const ALL_COMMAND_HELP: &[CommandHelpEntry] = &[
         help: &ILLUST_HELP,
     },
     CommandHelpEntry {
+        name: "author",
+        help: &AUTHOR_HELP,
+    },
+    CommandHelpEntry {
+        name: "db",
+        help: &DB_HELP,
+    },
+    CommandHelpEntry {
+        name: "hidden",
+        help: &HIDDEN_HELP,
+    },
+    CommandHelpEntry {
+        name: "virtual",
+        help: &VIRTUAL_HELP,
+    },
+    CommandHelpEntry {
         name: "login",
         help: &LOGIN_HELP,
     },
     CommandHelpEntry {
         name: "api",
         help: &API_HELP,
+    },
+    CommandHelpEntry {
+        name: "export",
+        help: &EXPORT_HELP,
+    },
+    CommandHelpEntry {
+        name: "import",
+        help: &IMPORT_HELP,
     },
     CommandHelpEntry {
         name: "epub-order",

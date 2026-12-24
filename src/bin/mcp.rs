@@ -1,11 +1,11 @@
-//! `narou_rs_mcp` — 外部公開 API と同じ MCP サーバーを stdIO で動かす。
+//! `narou_rs_mcp` — 外部公開 API と同じ MCP サーバーを標準入出力 (stdio) で動かす。
 //!
 //! MCP (Model Context Protocol) のクライアント (Claude Desktop など) から
 //! `narou_rs_mcp` を起動すると、ライブラリの読み取り専用 API をそのまま
 //! 工具として使える。外部公開 API (`/api/v1`) と同じ条件・同じ出力形式
 //! (JSON / JSON Lines / XML) を返す。
 //!
-//! 通信は 1 行 1 JSON の JSON-RPC 2.0 (stdIO 伝送)。応答が要らない通知
+//! 通信は 1 行 1 JSON の JSON-RPC 2.0 (標準入出力 / stdio 伝送)。応答が要らない通知
 //! (id なし) には答えない。
 //!
 //! Usage:
@@ -60,7 +60,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 println!("narou_rs_mcp [--root <LIBRARY_DIR>]");
-                println!("  外部公開 API と同じ MCP サーバーを stdIO で起動します。");
+                println!("  外部公開 API と同じ MCP サーバーを標準入出力 (stdio) で起動します。");
                 std::process::exit(0);
             }
             other => return Err(format!("未知の引数です: {other}")),

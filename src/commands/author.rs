@@ -101,7 +101,7 @@ fn remove(target: &str) -> Result<()> {
         target.to_string()
     };
     if author::remove_author(&url)? {
-        println!("{url} の追跡をやめました。");
+        println!("作者の追跡を解除しました: {url}");
     } else {
         println!("{url} は登録されていません。");
     }
