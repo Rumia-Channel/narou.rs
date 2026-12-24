@@ -8,16 +8,17 @@
 
 | やりたいこと | 使う機能・コマンド | 主な利用場所 |
 |---|---|---|
-| Windows で黒い画面を出さずに常駐させたい | `narou_rs web --hide-console` | CLI (Windows) |
-| Claude などの LLM から蔵書を検索・閲覧したい | `narou_rs_mcp` / `POST /api/v1/mcp` | MCP / CLI / Web |
-| 外部スクリプトや自作リーダーから蔵書を読みたい | `/api/v1` / `/api/read/v1` (`narou_rs api`) | HTTP API |
-| 複数の短編・シリーズを 1 冊の EPUB にまとめたい | バーチャル小説 (`narou_rs virtual`) | CLI / Web UI |
-| 好きな作者の新作を自動で追いかけたい | 作者トラッキング (`narou_rs author`) | CLI / Web UI |
-| 特定の作品・タグ・作者・サイトを一覧から隠したい | 非表示管理 (`narou_rs hidden`) | CLI / Web UI |
-| ブラウザで開いている小説をすぐ登録したい | ブックマークレット (`/bookmarklet`) | Web UI |
+| Windows で黒い画面を出さずに常駐させたい | `narou_rs web --hide-console` | CLI（Windows） |
+| Claude などの LLM から蔵書を検索・閲覧したい | `narou_rs_mcp` / `POST /api/v1/mcp`・`POST /api/v2/mcp` | MCP / CLI / Web |
+| 外部スクリプトや自作リーダーから蔵書を読みたい | `/api/v1`・`/api/v2`・`/api/read/v1`（`narou_rs api`） | HTTP API |
+| 複数の短編・シリーズを 1 冊の EPUB にまとめたい | バーチャル小説（`narou_rs virtual`） | CLI / Web UI |
+| EPUB 出力時の話順だけを変更したい | EPUB 話順変更（`narou_rs epub-order`） | CLI / Web UI |
+| 好きな作者の新作を自動で追いかけたい | 作者トラッキング（`narou_rs author`） | CLI / Web UI |
+| 特定の作品・タグ・作者・サイトを一覧から隠したい | 非表示管理（`narou_rs hidden`） | CLI / Web UI |
+| ブラウザで開いている小説をすぐ登録したい | ブックマークレット（`/bookmarklet`） | Web UI |
 | 増えすぎたタグを整理・固定したい | お気に入りタグ / 並び順 / 属性タグ | Web UI / 設定 |
-| 作品を別の PC や環境へ丸ごと移したい | `narou_rs export` / `narou_rs import` | CLI |
-| 過去バージョンの本文に戻したい・一部だけ戻したい | `narou_rs diff --history` / `--restore` / `--merge-from` | CLI / Web UI (SQLite) |
+| 作品を別の PC や環境へ丸ごと移したい | `narou_rs export` / `narou_rs import` | CLI / Web UI |
+| 過去バージョンの本文に戻したい・一部だけ戻したい | `narou_rs diff --history` / `--restore` / `--merge-from` | CLI / Web UI（SQLite） |
 | ブラウザのないサーバーでログイン限定作品を取りたい | `narou_rs_login --export` + `narou_rs login import` | CLI / Web UI |
 
 ## Windows での常駐・運用を快適にする機能
@@ -46,8 +47,8 @@ narou_rs web --hide-console --no-browser
 # 異なるドメインの並列更新数を調整
 narou_rs setting update.max-parallel-domains=3
 
-# 失敗したジョブの自動リトライ間隔を設定
-narou_rs setting queue.retry-backoff=...
+# 失敗したジョブの自動リトライ間隔を設定（カンマ区切り、s/m/h 単位可）
+narou_rs setting queue.retry-backoff=1m,5m,15m
 ```
 
 - 同一サイトへの連続アクセス負荷はサイト側の待機ルールで制御されるため、別サイトの作品だけを効率よく並列取得できます。
@@ -55,7 +56,7 @@ narou_rs setting queue.retry-backoff=...
 
 ### セルフアップデートのエディション選択
 
-Web UI や自動更新で取得するバイナリの種類を、`self-update.variant` で通常版・non-GPL 版から選択できます。Linux サーバー上で systemd サービスとして動かしている場合の自動更新手順は [docs/systemd-self-update.md](docs/systemd-self-update.md) にまとまっています。
+Web UI や自動更新で取得するバイナリの種類を、`self-update.variant` で **GPL 版**（`gpl`、AozoraEpub3_Lite 組み込み）と **通常版**（`standard`、非 GPL・外部 AozoraEpub3 使用）から選択できます。Linux サーバー上で systemd サービスとして動かしている場合の自動更新手順は [docs/systemd-self-update.md](docs/systemd-self-update.md) にまとまっています。
 
 ## 外部連携：MCP サーバー & 外部公開 API
 
@@ -63,12 +64,12 @@ Web UI や自動更新で取得するバイナリの種類を、`self-update.var
 
 ### LLM からローカル蔵書を読む（MCP サーバー）
 
-MCP (Model Context Protocol) に対応したクライアント（Claude Desktop など）から、ダウンロード済みの作品一覧・目次・本文・タグを直接参照できます。
+MCP（Model Context Protocol）に対応したクライアント（Claude Desktop など）から、ダウンロード済みの作品一覧・目次・本文・タグを直接参照できます。
 
-- **ローカル stdIO 版 (`narou_rs_mcp`)**: ローカルライブラリを直接読むため、**`narou_rs web` を起動していなくても動作します**。
-- **HTTP 版 (`POST /api/v1/mcp`)**: JSON-RPC 2.0 経由で、リモート環境や Cloudflare Workers 上のライブラリにも接続できます。
+- **ローカル標準入出力（stdio）版（`narou_rs_mcp`）**: ローカルライブラリを直接読むため、**`narou_rs web` を起動していなくても動作します**。
+- **HTTP 版（`POST /api/v1/mcp`・`POST /api/v2/mcp`）**: JSON-RPC 2.0 経由で、リモート環境や Cloudflare Workers 上のライブラリにも接続できます。
 
-ローカル stdIO 版の設定例:
+ローカル stdio 版の設定例:
 
 ```json
 {
@@ -89,15 +90,15 @@ MCP で利用できるツール:
 | `get_novel_toc` | `id` | 指定した作品の目次を取得 |
 | `get_novel_section` | `id`, `key` | 指定した 1 話の本文を取得 |
 | `list_tags` | なし | ライブラリ内のタグ一覧を取得 |
-| `create_job` | `kind` (`download` / `update`), `targets`, `force` | 取得・更新ジョブを投入（`POST /api/v2/jobs` と同じ）。stdIO 版では `narou_rs web` のキューワーカーが実行し、未起動なら待機のまま残ります |
+| `create_job` | `kind`（`download` / `update`）, `targets`, `force` | 取得・更新ジョブを投入（`POST /api/v2/jobs` と同じ）。stdio 版では `narou_rs web` のキューワーカーが実行し、未起動なら待機のまま残ります |
 | `get_job_status` | `job_id` | 投入したジョブの状態・進捗・作品ごとの結果を取得（`GET /api/v2/jobs/{id}` と同じ） |
 
-### スクリプト・自動化向けの読み取り専用 HTTP API (`/api/v1`)
+### スクリプト・自動化向けの HTTP API（`/api/v1`・`/api/v2`）
 
-Bearer トークンを発行するだけで、Web UI の認証とは独立して読み取り専用 API を叩けます。出力形式は `format=json` / `jsonl` / `xml` から選べます。
+Bearer トークンを発行するだけで、Web UI の認証とは独立して外部公開 API を叩けます。`/api/v1` は読み取り専用（出力形式は `format=json` / `jsonl` / `xml` から選択可能）で、`/api/v2` は v1 の読み取りに加えて取得・更新ジョブの投入と状態確認（`POST /api/v2/jobs`・`GET /api/v2/jobs/{id}`）に対応しています。
 
 ```powershell
-# Bearer トークンを作成（Web UI「環境設定 → 外部API」からも作成可能）
+# Bearer トークンを作成（Web UI の「環境設定」→「外部API」タブからも作成可能）
 narou_rs api create 表生成
 narou_rs api list
 
@@ -105,6 +106,11 @@ narou_rs api list
 curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels?limit=20&format=jsonl"
 curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels/1/toc"
 curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels/1/sections/1"
+
+# API v2 で取得・更新ジョブを投入し、状態を確認
+curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/json" `
+  -d '{"kind":"update","targets":["1"]}' "http://127.0.0.1:8888/api/v2/jobs"
+curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v2/jobs/<job_id>"
 ```
 
 ### ブラウザ連携リーダー向け API (`/api/read/v1`)
@@ -118,7 +124,7 @@ curl -H "Authorization: Bearer <token>" "http://127.0.0.1:8888/api/v1/novels/1/s
 
 ### バーチャル小説（複数作品を 1 冊にまとめる）
 
-シリーズものの短編集や複数に分かれた作品を、1 つの仮想的な作品（Nコード `vs_<ID>`）としてまとめて管理・EPUB 化できます。詳細は [docs/v0.5.0-virtual-novels.md](docs/v0.5.0-virtual-novels.md) を参照してください。
+シリーズものの短編集や複数に分かれた作品を、1 つのバーチャル小説（Nコード `vs_<ID>`）としてまとめて管理・EPUB 化できます。詳細は [docs/v0.5.0-virtual-novels.md](docs/v0.5.0-virtual-novels.md) を参照してください。
 
 ```powershell
 # 作品 ID 1, 2, 3 を 1 つのバーチャル小説にまとめる
@@ -129,8 +135,27 @@ narou_rs virtual list
 narou_rs virtual order vs_1 2,1,3
 ```
 
-- Web UI からも、作品を選択して「バーチャル小説にまとめる」「既存のバーチャル小説へ追加」「登録順の変更」「変換」「削除」が行えます。
+- Web UI からも、作品を選択して「バーチャル小説にまとめる」「既存のバーチャル小説へ追加」「登録順の変更」「属性の変更」「変換」「削除」が行えます。
 - メンバーになった個別作品は通常の一覧から自動で隠れ、話数・最新話掲載日・タグはまとめて再計算されます。
+- 組み込みの Lite エンジン（GPL 版・Cloudflare Workers・ブラウザ EPUB 変換）で EPUB を出力する際は、複数メンバー間で同じ挿絵が使われていても内容ハッシュ（SHA-256）で自動的に 1 つの画像へ重複排除されるため、ファイルサイズが無駄に膨らみません（明示指定された表紙画像は本文挿絵と混ざらず独立して保持されます）。
+
+### EPUB 出力時の話順変更（`epub-order`）
+
+保存済みの目次（掲載順）を変えずに、EPUB に収録する話の並びだけを変更できます。連載作品だけでなく、バーチャル小説（`vs_<ID>`）ではメンバーをまたいだ並べ替えにも対応します。
+
+```powershell
+# 現在の並びと元の掲載順番号を確認
+narou_rs epub-order 1
+
+# 元の 3 話 → 1 話 → 2 話の順に並べ替え
+narou_rs epub-order 1 3,1,2
+
+# 元の掲載順に戻す
+narou_rs epub-order 1 --reset
+```
+
+- Web UI からは、作品行の右クリックメニュー「EPUB話順を編集」またはオプションメニュー「選択した作品のEPUB話順を変更...」でドラッグ・上下ボタン・移動先番号を使って並べ替えられます。
+- 新しく取得した話はカスタム順の末尾に追加されます。変更後は EPUB を再生成すると反映されます。
 
 ### 作者トラッキング（新作の自動チェック）
 
@@ -151,7 +176,7 @@ narou_rs author remove 1
 ```
 
 - 対象を省略した `narou_rs update` の後段や、定期更新のタイミングで自動的に新作をチェックします。
-- Web UI の **「環境設定 → 作者」** タブからも登録・解除・今すぐ確認が可能です（即時保存）。
+- Web UI の **「環境設定」→「作者」タブ** からも登録・解除・今すぐ確認が可能です（即時保存）。
 - 通常のダウンロード欄に作者 URL を入れた場合は「その時点の作品を一括取得するだけ」で、継続追跡にはなりません。追い続けたい場合は `author add` または作者タブから登録してください。
 
 ### 作品・タグ・作者・サイトの非表示管理 (`hidden`)
@@ -186,7 +211,7 @@ narou_rs diff 1 --show <バージョンID>
 # 指定バージョンの状態へ丸ごと復元
 narou_rs diff 1 --restore <バージョンID>
 
-# 指定バージョンから特定の話（例: 3話と5話）だけを作業セットへマージ
+# 指定バージョンから特定の話（例: 3話と5話）だけを現在の本文へ取り込む
 narou_rs diff 1 --merge-from <バージョンID> --merge-sections 3,5
 ```
 
@@ -271,7 +296,7 @@ VPS やヘッドレスサーバーなどブラウザを入れにくい環境で�
 # ブラウザがある PC 側（--passphrase で暗号化書き出し）
 narou_rs_login ncode.syosetu.com --export login.yaml --passphrase <パスフレーズ>
 
-# narou_rs を動かすサーバー側（Web UI「環境設定 → ログイン」からも取り込み可能）
+# narou_rs を動かすサーバー側（Web UI の「環境設定」→「ログイン」タブからも取り込みや Cookie ヘッダーの直接登録が可能）
 narou_rs login import login.yaml --passphrase <パスフレーズ>
 ```
 

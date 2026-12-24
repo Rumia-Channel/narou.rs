@@ -1,6 +1,6 @@
-# WEBUI.md — Narou.rs WEB UI 互換性トラッキング
+# WEBUI.md — Narou.rs Web UI 互換性トラッキング
 
-narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換性を追跡する。
+narou.rb Web UI と Rust 版 Web UI の要素・動作・レイアウトの互換性を追跡する。
 配色やアイコンはモダン/オリジナルで可、要素と動作とレイアウトは COMMANDS.md 並みの厳しさで管理。
 
 ---
@@ -56,7 +56,8 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | — | divider | — | ✅ |
 | 11 | `#action-view-feature-tour` | 新機能ツアーを表示 | ✅ (feature_tour モーダルを全エントリで開く) |
 | — | divider | — | ✅ |
-| 12 | `#action-view-reset` | 表示設定を全てリセット | ✅ (localStorage の表示系設定を初期値へ) |
+| 12 | `#action-view-reset-console-size` | コンソールサイズをリセット | ✅ (コンソールの高さを初期値へ) |
+| 13 | `#action-view-reset` | 表示設定を全てリセット | ✅ (localStorage の表示系設定を初期値へ) |
 
 #### 2.1.3 選択(Select)メニュー (左ドロップダウン2)
 
@@ -74,9 +75,13 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 
 | # | ID | ラベル | Rust |
 |---|-----|--------|------|
-| 1 | `#tag-list-canvas` | 既存タグ一覧 (クリックでフィルタ) | ✅ (API: `/api/tag_list`) |
+| 1 | `#tag-sort-order-select` | 並び順 | ✅ (お気に入り優先 / アルファベット順 / タグの使用件数順 / 登録順) |
+| 2 | `#tag-list-canvas` | 既存タグ一覧 (クリックでフィルタ) | ✅ (API: `/api/tag_list`) |
 | — | divider | — | ✅ |
-| 2 | `#action-tag-edit` | 選択した小説のタグを編集 [T] | ✅ (タグ編集モーダル起動) |
+| 3 | `#action-tag-edit` | 選択した小説のタグを編集 [T] | ✅ (タグ編集モーダル起動) |
+| 4 | `#enable-attribute-tags` | 属性タグ機能を使う (チェック) | ✅ (属性タグの表示・検索を有効化。既定 OFF) |
+| 5 | `#show-novel-attribute` | 小説 (チェック) | ✅ (属性タグ ON 時の表示切替。既定 OFF) |
+| 6 | `#show-manga-attribute` | 漫画 (チェック) | ✅ (属性タグ ON 時の表示切替。既定 ON) |
 
 #### 2.1.5 ツールメニュー (左ドロップダウン4)
 
@@ -99,21 +104,22 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | 3 | `#action-option-export` | 選択した作品をダウンロード... | ✅ |
 | 4 | `#action-option-import` | 小説データをアップロード... | ✅ |
 | 5 | `#action-option-virtual-add` | 選択した作品をバーチャル小説にまとめる... | ✅ |
-| 6 | `#action-option-virtual-append` | 選択した作品をバーチャル小説に追加... | ✅ |
-| 7 | `#action-option-virtual-order` | バーチャル小説の順序を変更... | ✅ |
-| 7a | `#action-option-epub-order` | 選択した作品のEPUB話順を変更...（1 作品を選択し、ドラッグ・上下ボタン・移動先番号で並べ替えて保存。メンバーをまたいで移動可。新着は末尾。「掲載順に戻す」で解除。既存の EPUB は再生成が必要） | ✅ |
-| 8 | `#action-option-virtual-convert` | バーチャル小説を変換... | ✅ |
-| 9 | `#action-option-virtual-remove` | バーチャル小説を削除... | ✅ |
+| 6 | `#action-option-virtual-attribute` | バーチャル小説の属性を変更... | ✅ (混在バーチャル小説の属性タグを小説 / 漫画から変更) |
+| 7 | `#action-option-virtual-append` | 選択した作品をバーチャル小説に追加... | ✅ |
+| 8 | `#action-option-virtual-order` | バーチャル小説の順序を変更... | ✅ |
+| 9 | `#action-option-epub-order` | 選択した作品のEPUB話順を変更...（1 作品を選択し、ドラッグ・上下ボタン・移動先番号で並べ替えて保存。メンバーをまたいで移動可。新着は末尾。「掲載順に戻す」で解除。既存の EPUB は再生成が必要） | ✅ |
+| 10 | `#action-option-virtual-convert` | バーチャル小説を変換... | ✅ |
+| 11 | `#action-option-virtual-remove` | バーチャル小説を削除... | ✅ |
 | — | divider | — | ✅ |
-| 10 | `#action-option-help` | ヘルプ... | ✅ |
-| 11 | `#action-option-about` | Narou.rs について | ✅ (バージョン表示モーダル) |
+| 12 | `#action-option-help` | ヘルプ... | ✅ |
+| 13 | `#action-option-about` | Narou.rs について | ✅ (バージョン表示モーダル) |
 | — | divider | — | ✅ |
-| 12 | `#action-lang-toggle` | Language切替 (日本語 ↔ English) | ✅ (Rust独自) |
+| 14 | `#action-lang-toggle` | Language切替 (日本語 ↔ English) | ✅ (Rust独自) |
 | — | divider | — | ✅ |
-| 13 | `#theme-select` | テーマ選択 (Cerulean/Darkly/Readable/Slate/Superhero/United) | ✅ (セレクトボックス、localStorage永続化) |
+| 15 | `#theme-select` | テーマ選択 (Cerulean/Darkly/Readable/Slate/Superhero/United) | ✅ (セレクトボックス、localStorage永続化) |
 | — | divider | — | ✅ |
-| 14 | `#action-option-server-reboot` | サーバを再起動 | ✅ (確認ダイアログ付き) |
-| 15 | `#action-option-shutdown` | サーバをシャットダウン | ✅ (確認ダイアログ付き) |
+| 16 | `#action-option-server-reboot` | サーバーを再起動 | ✅ (確認ダイアログ付き) |
+| 17 | `#action-option-shutdown` | サーバーをシャットダウン | ✅ (確認ダイアログ付き) |
 
 非表示設定のタグ・作者・サイトは、非表示中も含む一覧対象の作品から入力候補を表示する（バーチャル小説のメンバー行は一覧対象外）。候補は入力で絞り込み、クリックまたは矢印キーと Enter で選択できる。手入力も可能。
 
@@ -138,14 +144,14 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | タグフィルタ構文 | `tag:xxx` | `tag:xxx` | ✅ |
 | URL / Nコード / 数値ID 検索 | — | 貼り付けた URL (`https://ncode.syosetu.com/n0421du/`)、Nコード (`n0421du`)、URL 末尾の数値 ID (`16818093093698047858`)、レコード ID (`3`)。バーチャル小説の行は所属メンバーの Nコードにも一致 | ✅ |
 
-一致規則はサーバ側の検索 (`/api/list` の `search[value]`) と同じで、URL は
+一致規則はサーバー側の検索 (`/api/list` の `search[value]`) と同じで、URL は
 レコードの `toc_url` に対する部分一致（末尾 `/` は無視）、Nコードは
 `ncode` の部分一致または `toc_url` 最終セグメントとの完全一致、数値 ID は
 レコード ID との完全一致。`-`/`^`/`!` の否定、`|` の OR、`tag:` / `author:` /
 `site:` / `title:` / `status:` / `id:` のフィールド指定も同じ入力欄で使える。
 バーチャル小説の行は、自身のタイトル等に加えて構成メンバーの `ncode` の
-部分一致でも検索できる（`/api/list` の各仮想行が `virtual_member_ncodes` を返し、
-クライアント側フィルターとサーバ側 `search[value]` の両方で同じ規則を使う）。
+部分一致でも検索できる（`/api/list` の各バーチャル小説の行が `virtual_member_ncodes` を返し、
+クライアント側フィルターとサーバー側 `search[value]` の両方で同じ規則を使う）。
 
 ---
 
@@ -180,14 +186,14 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 | 10 | **Other** (default/白) | ドロップダウン: 差分表示/調査ログ/保存フォルダ/バックアップ/設定焼付/メール送信 | ✅ (全6サブメニュー) | ✅ |
 | 11 | **Eject** (default/白, 隠し) | ドロップダウン | なし | ❌ |
 
-#### 2.3.2 enable-selected 制御
+#### 2.3.1 enable-selected 制御
 
 | 要素 | Rust | 状態 |
 |------|------|------|
 | Send, Freeze, Remove, Convert, Other | `enable-selected` クラスでdisabled制御 | ✅ |
 | ドロップダウンサブメニューの `enable-selected` リンク | `disabled` クラス切替 | ✅ |
 
-#### 2.3.3 フッターナビバー (ボタン複製)
+#### 2.3.2 フッターナビバー (ボタン複製)
 
 | 機能 | Ruby版 | Rust版 | 状態 |
 |------|--------|--------|------|
@@ -249,28 +255,30 @@ narou.rb WEB UI と Rust版 WEB UI の要素・動作・レイアウトの互換
 
 ### 2.5 コンテキストメニュー (右クリック)
 
-**Rust版: ✅ 実装済み — 全16項目 (14項目 + divider)**
+**Rust 版: ✅ 実装済み — 全 17 項目 + divider 3 件（`/edit_menu` で `hidden_toggle` を含む全項目の並び・ラベルを編集可）**
 
-| # | ラベル | 動作 | Rust |
-|---|--------|------|------|
-| 1 | 小説の変換設定 | `/novels/:id/setting` を開く | ✅ |
-| 2 | 差分を表示 | diff モーダル表示 | ✅ |
-| 3 | タグを編集 | タグ編集モーダル | ✅ |
-| — | divider | — | ✅ |
-| 4 | 凍結/凍結解除 | freeze toggle (動的ラベル) | ✅ |
-| 5 | 更新 | update API | ✅ |
-| 6 | 凍結済みでも更新 | update_force API | ✅ |
-| 7 | 送信 | send API | ✅ |
-| — | divider | — | ✅ |
-| 8 | 削除 | remove (確認ダイアログ付き) | ✅ |
-| 9 | 変換 | convert API | ✅ |
-| 10 | 調査状況ログを表示 | inspect API | ✅ |
-| — | divider | — | ✅ |
-| 11 | 保存フォルダを開く | folder API | ✅ |
-| 12 | バックアップを作成 | backup API | ✅ |
-| 13 | 再ダウンロード | download_force API | ✅ |
-| 14 | メールで送信 | mail API | ✅ |
-| 15 | 作者コメント表示 | author_comments ページ表示 | ✅ |
+| # | ラベル | コマンド | 動作 | Rust |
+|---|--------|----------|------|------|
+| 1 | 小説の変換設定 | `setting` | `/novels/:id/setting` を開く | ✅ |
+| 2 | 差分を表示 | `diff` | diff モーダル表示 | ✅ |
+| 3 | タグを編集 | `edit_tag` | タグ編集モーダル | ✅ |
+| 4 | 非表示 / 表示に戻す | `hidden_toggle` | 非表示設定を切替 | ✅ |
+| — | divider | `divider` | — | ✅ |
+| 5 | 凍結 or 解凍 | `freeze_toggle` | freeze toggle (選択中は全件トグル) | ✅ |
+| 6 | 更新 | `update` | update API | ✅ |
+| 7 | 凍結済みでも更新 | `update_force` | update_force API | ✅ |
+| 8 | 送信 | `send` | send API | ✅ |
+| — | divider | `divider` | — | ✅ |
+| 9 | 削除 | `remove` | remove (確認ダイアログ付き) | ✅ |
+| 10 | 変換 | `convert` | convert API | ✅ |
+| 11 | EPUB話順を編集 | `epub_order` | EPUB 話順編集モーダル | ✅ |
+| 12 | 調査状況ログを表示 | `inspect` | inspect API | ✅ |
+| — | divider | `divider` | — | ✅ |
+| 13 | 保存フォルダを開く | `folder` | folder API | ✅ |
+| 14 | バックアップを作成 | `backup` | backup API | ✅ |
+| 15 | 再ダウンロード | `download_force` | download_force API | ✅ |
+| 16 | メールで送信 | `mail` | mail API | ✅ |
+| 17 | 作者コメント表示 | `author_comments` | author_comments ページ表示 | ✅ |
 
 ---
 
@@ -317,8 +325,8 @@ API: POST `/api/tag/change_color` → `tag_colors.yaml` に永続化
 **Rust版: ✅ 実装済み (issue #46 の要望)**
 
 メインメニューの「タグ」と、作品一覧の各行の「タグ」列は同じ並び順を使う。
-設定は `webui.tag-sort-order` (Web UI の設定ページ、または `narou setting
-webui.tag-sort-order=...` で変更)。
+設定は `webui.tag-sort-order`（Web UI の「環境設定」→「WEB UI」タブ、または `narou setting
+webui.tag-sort-order=...` で変更）。
 
 | 値 | 並び | 備考 |
 |:---|:---|:---|
@@ -332,16 +340,16 @@ webui.tag-sort-order=...` で変更)。
 - 設定画面で保存すると、変更通知を受けたメイン画面がタグ一覧を取り直し、メニューと作品行の両方に反映する。
   Native の CLI から変更した場合は、既存の 30 秒間隔の監視で検知した後に反映する。
   メイン画面の再読み込みやサーバーの再起動は不要。作品に保存されたタグの順序、お気に入りの登録内容、タグ色は変えない。
-- **登録順の保存先**: 在庫の `tag_sequence` キー (Native は
+- **登録順の保存先**: 在庫の `tag_sequence` キー（Native は
   `.narou/tag_sequence.yaml`、SQLite 管理と Worker は
-  `app_state('inv','tag_sequence')`)。タグごとにグローバルな連番を振り、
-  最初にタグが付いたとき順番が決まります。小説 ID の順ではないため、古い
-  小説へ後からタグを付けても「タグが library へ入った順」が保たれます。
-  既存ライブラリには連番が無いので、最初の書き込みで最小小説 ID → タグ名の
-  順にバックフィルします (以後の新しいタグは登録順の末尾に足ります)。
-- 連番表の更新は作品と同じ直列化境界の中で行います (Native は同じ
-  トランザクション / ファイルロック、Worker は同じ D1 batch)。そのため
-  同時に作品へタグを付けても、並んだ順が保存した順と食い違えません。
+  `app_state('inv','tag_sequence')`）。タグごとにグローバルな連番を振り、
+  最初にタグが付いたとき順番が決まる。小説 ID の順ではないため、古い
+  小説へ後からタグを付けても「タグがライブラリへ入った順」が保たれる。
+  既存ライブラリには連番が無いため、最初の書き込みで最小小説 ID → タグ名の
+  順にバックフィルする（以後の新しいタグは登録順の末尾に追加される）。
+- 連番表の更新は作品と同じ直列化境界の中で行う（Native は同じ
+  トランザクション / ファイルロック、Worker は同じ D1 batch）。そのため
+  同時に作品へタグを付けても、並んだ順が保存した順と食い違わない。
 
 ### 2.7.3 属性タグ
 
@@ -394,7 +402,7 @@ ON 時の「小説」「漫画」チェックは表示だけを切り替える (
 | Enter で追加 | あり | あり | ✅ |
 
 バッジはタグ名の上に文字、下に操作ボタン (色 / ★) を並べる 2 段組みで、ボタンも
-1.35em 角に如其して押しやすい大きさにしてある。削除の × だけは色・★ と押し間違えない
+1.35em 角を確保して押しやすい大きさにしている。削除の × だけは色・★ と押し間違えない
 ようにタグ名のすぐ隣 (同じ段) に置いている。お気に入りタグの一覧も同じ形。
 
 ### 3.3 Aboutモーダル
@@ -511,6 +519,7 @@ markup は初回表示時に JS が組み立てる (`#app-dialog`、HTML 側の�
 | 機能 | Rust版 | 状態 |
 |------|--------|------|
 | 選択した作品をバーチャル小説にまとめる | `#action-option-virtual-add` → `formDialog` (タイトル / 作者名 / サイト名) | ✅ |
+| 混在バーチャル小説の属性を変更 | `#action-option-virtual-attribute` → `POST /api/virtual_novels/{id}/attribute` (`小説` / `漫画`) | ✅ |
 | 選択した作品を既存のバーチャル小説へ追加 | `#action-option-virtual-append` → `POST /api/virtual_novels/{id}/members` | ✅ |
 | 登録順の変更 | `#action-option-virtual-order` → `#virtual-order-modal` (↑ / ↓) | ✅ |
 | 変換 | `#action-option-virtual-convert` → `POST /api/virtual_novels/{id}/convert` (native) | ✅ |
@@ -523,9 +532,9 @@ markup は初回表示時に JS が組み立てる (`#app-dialog`、HTML 側の�
   その作品を対象にして ncode の入力を求めない。登録が 1 件だけのときも同様。
   それ以外は `selectDialog` で一覧から選ぶ (以前の ncode 手入力は廃止)。
 - 追加した作品はメンバーとして通常の一覧から隠れ、EPUB には登録順の末尾へ結合
-  される。仮想小説のタグ・話数 (`general_all_no`)・最新話掲載日も再計算される。
+  される。バーチャル小説のタグ・話数 (`general_all_no`)・最新話掲載日も再計算される。
 - API: `POST /api/virtual_novels/{id}/members` (native / Worker 共通、body は
-  `{"members": [id, ...]}`)。既に別の仮想小説に属する作品、仮想小説自身、
+  `{"members": [id, ...]}`)。既に別のバーチャル小説に属する作品、バーチャル小説自身、
   重複は 400 で拒否する。
 
 ---
@@ -591,7 +600,7 @@ markup は初回表示時に JS が組み立てる (`#app-dialog`、HTML 側の�
 
 ### 6.1b クライアント主体の小説データ転送
 
-**未公開の別ブランチ実装。統合動作検証は未完了。** ZIP の生成・検証・展開は端末内の Dedicated Worker + WASM で行い、Native / Workers との通信は `/api/transfer/v2` の生バイトと制御 JSON に限定する。ZIP 全体 POST・サーバー ZIP・Base64 応答へのフォールバックはない。
+v0.6.7 以降で統合・公開済みの現行仕様。ZIP の生成・検証・展開は端末内の Dedicated Worker + WASM で行い、Native / Workers との通信は `/api/transfer/v2` の生バイトと制御 JSON に限定する。ZIP 全体 POST・サーバー ZIP・Base64 応答へのフォールバックはない。
 
 | エンドポイント (`/api/transfer/v2` 配下) | 用途 |
 |---|---|
@@ -707,6 +716,28 @@ ZIP 書式・用途別ファイル表は [`docs/transfer-archive-format.md`](doc
 | `/api/global_setting` | GET | ✅ |
 | `/api/global_setting` | POST | ✅ |
 
+### 6.7 ユーティリティ
+
+| エンドポイント | メソッド | Rust |
+|-------------|--------|------|
+| `/api/csv/download` | GET | ✅ |
+| `/api/csv/import` | POST | ✅ |
+| `/api/notepad/read` | GET | ✅ |
+| `/api/notepad/save` | POST | ✅ |
+| `/api/log/recent` | GET | ✅ |
+| `/api/history` | GET | ✅ (コンソール全履歴) |
+| `/api/clear_history` | POST | ✅ (履歴消去) |
+| `/api/sort_state` | GET | ✅ (ソート状態取得) |
+| `/api/sort_state` | POST | ✅ (ソート状態保存) |
+| `/api/story` | GET | ✅ (あらすじ取得) |
+| `/api/taginfo.json` | POST | ✅ (タグ情報+HTML) |
+| `/api/validate_url_regexp_list` | GET | ✅ (URL正規表現一覧) |
+| `/api/diff_history` | GET | ✅ (小説本文のバージョン履歴。SQLite 管理時) |
+| `/api/diff_show` | GET | ✅ (保存済み差分の表示) |
+| `/api/diff_restore` | POST | ✅ (指定バージョンへ復元) |
+| `/api/diff_merge` | POST | ✅ (指定バージョンを作業セットへマージ) |
+| `/api/novels/{id}/author_comments` | GET | ✅ (前書き/後書き取得) |
+
 ### 6.8 外部公開 API (`/api/v1`・`/api/v2`)
 
 外部のツール (表の生成・自動化・MCP) 向けの API。`/api/v1` は従来の読み取り専用
@@ -738,9 +769,9 @@ v1 と同一の読み取りエンドポイントに加えて、取得・更新�
 | `/api/v2/jobs` | POST | ✅ (取得・更新ジョブの投入) |
 | `/api/v2/jobs/{id}` | GET | ✅ (ジョブの状態・進捗・結果) |
 
-### 6.9 外部 API の設定 (トークン管理)
+### 6.8b 外部 API の設定 (トークン管理)
 
-設定ページの「外部API」タブが使う。ブラウザの UI トークン (または Worker
+Web UI の「環境設定」→「外部API」タブが使う。ブラウザの UI トークン (または Worker
 の管理トークン) で保護される。
 
 | エンドポイント | メソッド | Rust |
@@ -749,30 +780,7 @@ v1 と同一の読み取りエンドポイントに加えて、取得・更新�
 | `/api/external_api/token` | POST | ✅ (トークン作成) |
 | `/api/external_api/token/{id}` | DELETE | ✅ (トークン削除) |
 
-### 6.7 ユーティリティ
-
-| エンドポイント | メソッド | Rust |
-|-------------|--------|------|
-| `/api/csv/download` | GET | ✅ |
-| `/api/csv/import` | POST | ✅ |
-| `/api/notepad/read` | GET | ✅ |
-| `/api/notepad/save` | POST | ✅ |
-| `/api/version/current.json` | GET | ✅ |
-| `/api/log/recent` | GET | ✅ |
-| `/api/history` | GET | ✅ (コンソール全履歴) |
-| `/api/clear_history` | POST | ✅ (履歴消去) |
-| `/api/sort_state` | GET | ✅ (ソート状態取得) |
-| `/api/sort_state` | POST | ✅ (ソート状態保存) |
-| `/api/story` | GET | ✅ (あらすじ取得) |
-| `/api/taginfo.json` | POST | ✅ (タグ情報+HTML) |
-| `/api/validate_url_regexp_list` | GET | ✅ (URL正規表現一覧) |
-| `/api/diff_history` | GET | ✅ (小説本文のバージョン履歴。SQLite 管理時) |
-| `/api/diff_show` | GET | ✅ (保存済み差分の表示) |
-| `/api/diff_restore` | POST | ✅ (指定バージョンへ復元) |
-| `/api/diff_merge` | POST | ✅ (指定バージョンを作業セットへマージ) |
-| `/api/novels/{id}/author_comments` | GET | ✅ (前書き/後書き取得) |
-
-### 6.8 タスク復元
+### 6.9 タスク復元
 
 | エンドポイント | メソッド | Rust |
 |-------------|--------|------|
@@ -780,7 +788,7 @@ v1 と同一の読み取りエンドポイントに加えて、取得・更新�
 | `/api/defer_restore_pending_tasks` | POST | ✅ (保留タスク消去) |
 | `/api/confirm_running_tasks` | POST | ✅ (再実行/延期判定) |
 
-### 6.8b 新機能ツアー / ストレージ
+### 6.9b 新機能ツアー / ストレージ
 
 | エンドポイント | メソッド | Rust |
 |-------------|--------|------|
@@ -790,7 +798,7 @@ v1 と同一の読み取りエンドポイントに加えて、取得・更新�
 | `/api/feature_tour/config` | POST | ✅ (自動表示の有効/無効) |
 | `/api/storage/mode` | GET/POST | ✅ (管理バックエンド yaml/sqlite の取得・切替。native-runtime のみ) |
 
-### 6.9 システム
+### 6.9c システム
 
 | エンドポイント | メソッド | Rust |
 |-------------|--------|------|
@@ -816,8 +824,8 @@ v1 と同一の読み取りエンドポイントに加えて、取得・更新�
 
 Rust版では以下のように CSRF ガードと両立する same-origin 方式を採用:
 
-1. **`/bookmarklet` ページのブックマークレット** は現在表示中の URL を取得し、`window.open(<webui-origin> + '/?register=' + encodeURIComponent(location.href))` で WEB UI を別ウィンドウで開く
-2. WEB UI 側 (`main.js` の `handleBookmarkletRegisterParam`) が `?register=` パラメータを検出
+1. **`/bookmarklet` ページのブックマークレット** は現在表示中の URL を取得し、`window.open(<webui-origin> + '/?register=' + encodeURIComponent(location.href))` で Web UI を別ウィンドウで開く
+2. Web UI 側 (`main.js` の `handleBookmarkletRegisterParam`) が `?register=` パラメータを検出
 3. 確認ダイアログ (`#register-modal`) を表示し、対象 URL を明示
 4. 承認時に既存の same-origin エンドポイント `POST /api/download` を JS から呼ぶ (`postJson('/api/download', { targets: [url] })`)
 5. ブラウザは `Origin: <webui-origin>` を付与するため、`request_guard_middleware` の Origin チェックを通過する
@@ -873,47 +881,47 @@ Rust版では以下のように CSRF ガードと両立する same-origin 方式
 
 ### 8.1 リバースプロキシ / 追加ホスト
 
-外部公開や別ドメインからの `Host` ヘッダを許可するために、以下の設定キーを併用します。`s` は `setting` サブコマンドの短縮です（`web` は `w` / `we` で呼べます）。
+外部公開や別ドメインからの `Host` ヘッダを許可するために、以下の設定キーを併用する。`s` は `setting` サブコマンドの短縮である（`web` は `w` / `we` で呼べる）。
 
 - `server-bind` — LAN 公開時は `0.0.0.0` か LAN IP を指定（既定 `127.0.0.1`）。
 - `server-basic-auth.require-for-external-bind` — `0.0.0.0` など外部 bind 時に Basic 認証必須にする narou.rs 独自ガード（既定 `true`）。
-- `server-reverse-proxy.enable` — nginx 等の前段 proxy 経由のアクセスを有効化（既定 `false`）。`true` の間も Host の許可リストは維持されるため、公開ホストを `server-add-accepted-hosts` に、WebSocket を使う場合は `server-ws-add-accepted-domains` に明示してください。Origin は Host と照合され、proxy が付与する外側ホスト名で判定されます。
-- `server-ws-add-accepted-domains` が空の場合、WebSocket の許可ドメインは loopback 既定 (`127.0.0.1` / `localhost` / `::1`) になります。外部ホスト経由で WebSocket を使う場合は明示してください。
-- 外部 bind + Basic 認証は HTTP 平文です。LAN 外へ公開する場合は TLS 終端つきリバースプロキシを使用してください (起動時に警告が出ます)。
+- `server-reverse-proxy.enable` — nginx 等の前段 proxy 経由のアクセスを有効化（既定 `false`）。`true` の間も Host の許可リストは維持されるため、公開ホストを `server-add-accepted-hosts` に、WebSocket を使う場合は `server-ws-add-accepted-domains` に明示する。Origin は Host と照合され、proxy が付与する外側ホスト名で判定される。
+- `server-ws-add-accepted-domains` が空の場合、WebSocket の許可ドメインは loopback 既定（`127.0.0.1` / `localhost` / `::1`）になる。外部ホスト経由で WebSocket を使う場合は明示する。
+- 外部 bind + Basic 認証は HTTP 平文である。LAN 外へ公開する場合は TLS 終端つきリバースプロキシを使用する（起動時に警告が出る）。
 - `server-add-accepted-hosts` — HTTP `Host` ヘッダに追加で許可するホストのリスト（カンマ区切り）。`*.example.com` のような安全なワイルドカードに対応。unsafe なパターン（`*` 単独、`*.com`、末尾ワイルドなど）は警告ログを出して無視。既定の許可集合は bind host + loopback + 自ホスト名のまま据え置き、追加ホストだけを opt-in で広げる。
 
-Web UI 設定画面に出る関連項目: `server-bind` / `server-basic-auth.*` / `server-ws-add-accepted-domains` / `server-add-accepted-hosts` / `over18`。`server-reverse-proxy.enable` と `server-basic-auth.require-for-external-bind` は hidden のため CLI からのみ変更します。
+Web UI 設定画面に出る関連項目: `server-bind` / `server-basic-auth.*` / `server-ws-add-accepted-domains` / `server-add-accepted-hosts` / `over18`。`server-reverse-proxy.enable` と `server-basic-auth.require-for-external-bind` は hidden のため CLI からのみ変更する。
 
 ### 8.1.1 loopback UI トークン
 
-`127.0.0.1` / `localhost` / `::1` に bind し、Basic 認証を使わない構成では、`narou web` が起動ごとに一度きりのブートストラップ URL をブラウザへ渡します。リバースプロキシモードでも loopback なら同じ要求を行います（同じ端末の別プロセスは `Host` / `Origin` ヘッダを自由に書けるため、これらは認証の代替になりません）。
+`127.0.0.1` / `localhost` / `::1` に bind し、Basic 認証を使わない構成では、`narou web` が起動ごとに一度きりのブートストラップ URL をブラウザへ渡す。リバースプロキシモードでも loopback なら同じ要求を行う（同じ端末の別プロセスは `Host` / `Origin` ヘッダを自由に書けるため、これらは認証の代替にならない）。
 
-- 初回の `GET /?narou_ui_token=<ticket>` だけが受け付けられ、サーバは HttpOnly / SameSite=Strict / 30 日有効の `narou_ui_token` Cookie を設定してトークン無しの `/` へリダイレクトします。チケットは使う origin（`Host`）ごとに一度使うと無効になります（reverse proxy 経由の公開ホストと直接アクセスの両方から開けます）。
-- Cookie の値は `.narou/ui_token`（0600）に永続化されるため、サーバ再起動やセルフアップデート後もブラウザのセッションは維持されます。
-- `/api/*`、`/ws`、`/novels/{id}/download` は Cookie または `x-narou-internal-token` ヘッダを要求します。静的なページと `/assets/*` はトークン不要です。
-- 起動時には「ブラウザで開く URL」（チケット付き）を常設表示します。reverse proxy 経由の公開ホストで開く場合は、同じ URL の `narou_ui_token` パラメータを付けた公開 URL を開いてください。
-- `--no-browser` のときは、起動時に表示される「ブラウザで開く URL」をそのまま開いてください。ベース URL を直接開いた場合、API は 401 を返します。
-- CLI や外部ツールから API を叩く場合は、`.narou/server.pid`（0600）に書かれた制御トークンを `x-narou-internal-token` ヘッダで送れます。
-- `server-bind` が外部公開、または Basic 認証ありの構成では従来どおり Basic 認証に認証を委ね、UI トークンは要求しません。
+- 初回の `GET /?narou_ui_token=<ticket>` だけが受け付けられ、サーバーは HttpOnly / SameSite=Strict / 30 日有効の `narou_ui_token` Cookie を設定してトークン無しの `/` へリダイレクトする。チケットは使う origin（`Host`）ごとに一度使うと無効になる（reverse proxy 経由の公開ホストと直接アクセスの両方から開ける）。
+- Cookie の値は `.narou/ui_token`（0600）に永続化されるため、サーバー再起動やセルフアップデート後もブラウザのセッションは維持される。
+- `/api/*`、`/ws`、`/novels/{id}/download` は Cookie または `x-narou-internal-token` ヘッダを要求する。静的なページと `/assets/*` はトークン不要。
+- 起動時には「ブラウザで開く URL」（チケット付き）を常設表示する。reverse proxy 経由の公開ホストで開く場合は、同じ URL の `narou_ui_token` パラメータを付けた公開 URL を開く。
+- `--no-browser` のときは、起動時に表示される「ブラウザで開く URL」をそのまま開く。ベース URL を直接開いた場合、API は 401 を返す。
+- CLI や外部ツールから API を叩く場合は、`.narou/server.pid`（0600）に書かれた制御トークンを `x-narou-internal-token` ヘッダで送れる。
+- `server-bind` が外部公開、または Basic 認証ありの構成では従来どおり Basic 認証に認証を委ね、UI トークンは要求しない。
 
 ### 8.2 セルフアップデートの variant
 
-Global タブの `self-update.variant` セレクトで、アップデート時に取得するリリースを選びます。
+Web UI の「環境設定」→「Global」タブの `self-update.variant` セレクトで、アップデート時に取得するリリースを選ぶ。
 
 | 選択肢 | 保存値 | 取得するファイル |
 |--------|--------|------------------|
-| GPL版（AozoraEpub3_Lite 組込み） | `gpl` | `narou_rs_<platform>_<arch>-GPL.zip` (例: `narou_rs_win_x64-GPL.zip`) |
+| GPL 版（AozoraEpub3_Lite 組み込み） | `gpl` | `narou_rs_<platform>_<arch>-GPL.zip` (例: `narou_rs_win_x64-GPL.zip`) |
 | 通常版（外部 AozoraEpub3） | `standard` | `narou_rs_<platform>_<arch>.zip` (例: `narou_rs_win_x64.zip`) |
 | 未設定 | （設定を削除） | 実行中のビルドと同じ variant |
 
-- CLI からも同じ設定を扱えます: `narou_rs setting self-update.variant=gpl` / `narou_rs setting self-update.variant`（読み取り）/ `narou_rs setting self-update.variant=`（削除）。
-- 0.4.0 以下から更新するときの variant 選択モーダルは、この設定が未設定のときだけ表示されます。設定済みならモーダルは出ず、保存値の variant を取得します。
-- 更新 API（`POST /api/update/start`）に `variant` を付けた場合は、その指定が最優先され、以後の更新のために保存されます。
-- 更新ファイルの取得先は GitHub Releases API が返す `browser_download_url` に固定され、リクエストで任意 URL を指定することはできません。ダウンロード後は Release asset の `sha256` digest とサイズを照合し、一致しない場合はインストールせず中止します。
+- CLI からも同じ設定を扱える: `narou_rs setting self-update.variant=gpl` / `narou_rs setting self-update.variant`（読み取り）/ `narou_rs setting self-update.variant=`（削除）。
+- 0.4.0 以下から更新するときの variant 選択モーダルは、この設定が未設定のときだけ表示される。設定済みならモーダルは出ず、保存値の variant を取得する。
+- 更新 API（`POST /api/update/start`）に `variant` を付けた場合は、その指定が最優先され、以後の更新のために保存される。
+- 更新ファイルの取得先は GitHub Releases API が返す `browser_download_url` に固定され、リクエストで任意 URL を指定することはできない。ダウンロード後は Release asset の `sha256` digest とサイズを照合し、一致しない場合はインストールせず中止する。
 
 ### 8.3 ログインタブ
 
-「ログイン」タブ (settings.js `renderLoginTab`) は `narou_rs_login` が書き出したファイルや、ブラウザからコピーした Cookie 文字列を取り込む受け口です。設定保存フォームとは独立して動き、Cookie 値は暗号化して保存されます。
+Web UI の「環境設定」→「ログイン」タブ（settings.js `renderLoginTab`）は `narou_rs_login` が書き出したファイルや、ブラウザからコピーした Cookie 文字列を取り込む受け口である。設定保存フォームとは独立して動き、Cookie 値は暗号化して保存される。
 
 | 機能 | 実装 | 状態 |
 |------|------|------|
@@ -933,9 +941,9 @@ Global タブの `self-update.variant` セレクトで、アップデート時�
 | 自動表示の無効化 | モーダル内「以降新機能ツアーは表示しない」→ POST `/api/feature_tour/config` (`webui.feature-tour.disabled`) | ✅ |
 | SQLite 移行プロンプト | 0.4.0 ツアー内で GET/POST `/api/storage/mode`（YAML→SQLite 選択、`.narou/storage-backend` マーカー） | ✅ (native-runtime のみ) |
 
-ライブラリの管理方式は既定で YAML のままです。SQLite はこのツアー (または `.narou/storage-backend`) で明示的に選んだ場合のみ有効で、CLI では `narou_rs db verify` / `export-yaml` / `vacuum` が保守用に使えます。
+ライブラリの管理方式は既定で YAML のまま。SQLite はこのツアー（または `.narou/storage-backend`）で明示的に選んだ場合のみ有効で、CLI では `narou_rs db verify` / `export-yaml` / `vacuum` が保守用に使える。
 
-0.4.13 の機能ツアーには「アルファポリスの小説・作者一覧に対応」「カクヨムネクストに対応」を追加しています。無料分の取得、レンタル・契約に応じたログイン Cookie の利用、保存済み本文の保護を案内します。既読になった版のツアーは起動時に再表示せず、表示メニューから全ツアーを確認できます。
+0.4.13 の機能ツアーには「アルファポリスの小説・作者一覧に対応」「カクヨムネクストに対応」を追加している。無料分の取得、レンタル・契約に応じたログイン Cookie の利用、保存済み本文の保護を案内する。既読になった版のツアーは起動時に再表示せず、表示メニューから全ツアーを確認できる。
 
 ---
 
@@ -988,13 +996,13 @@ Global タブの `self-update.variant` セレクトで、アップデート時�
 **ページ**: 11/11 ✅ (メイン, 設定, ヘルプ, About, 個別設定, メモ帳, 作者コメント, ebook DL, 再起動, ブックマークレット, 編集メニュー)
 **ナビバー要素**: 全メニュー ✅ (表示/選択/タグ/ツール/オプション。表示メニューに新機能ツアー・表示リセット・個別メニュー編集を含む)
 **コントロールパネル**: 実装済み 10 ボタン群 (Download/Update/な/他/🔄/Send/Freeze/Remove/Convert/Other)。Eject は未実装
-**コンテキストメニュー**: 15 項目 + divider ✅ (作者コメント表示含む。`/edit_menu` で項目編集可)
+**コンテキストメニュー**: 17 項目 + divider 3 件 ✅ (非表示切替・EPUB話順・作者コメント表示含む。`/edit_menu` で項目編集可)
 **モーダル**: タグ編集, About, 差分, 確認, メモ帳, ダウンロード, キュー, 列可視性, タグ指定アップデート, GL確認, 新機能ツアー等 ✅
 **キーボードショートカット**: 12 キー ✅ (shortcuts.js)
 **テーマ**: 6 テーマ ✅ (theme.css の CSS 変数で切替。フォールバック値など一部の hardcoded 色・px 値は残る)
 **API**: 主要エンドポイントは実装済み (§6 参照)。未実装/廃止は §6.10 に列挙 (eject, download4ssl, download_request 等)
 **WebSocket**: 基本イベント ✅, echo出力ストリーミング ✅, TermColorLight色付き出力 ✅, 進捗バー ✅, DB自動更新+table.reload+tag.updateCanvas ✅, 履歴on-connect ✅, console.clear ✅, shutdown/reboot ✅, 起動時バージョン表示+未完了タスク警告 ✅, モーダル/メモ帳同期 ❌
-**設定ページ**: ✅ (`webui.performance-mode` / `webui.table.reload-timing` に加え、`download.interval` / `download.wait-steps` / `user-agent` / `guard-spoiler` / 各種 length-limit を runtime 反映。Ruby版相当の `select_summaries` 表示と help HTML 表示にも対応。`queue.max-retries` / `queue.retry-backoff` も detail タブに表示され、夜間更新で一時的なネットワーク失敗があった場合に指数バックオフで自動リトライする。Global タブに `self-update.variant`、ログインタブに Cookie 取り込み UI あり)
+**設定ページ**: ✅ (`webui.performance-mode` / `webui.table.reload-timing` に加え、`download.interval` / `download.wait-steps` / `user-agent` / `guard-spoiler` / 各種 length-limit を runtime 反映。Ruby版相当の `select_summaries` 表示と help HTML 表示にも対応。`queue.max-retries` / `queue.retry-backoff` も詳細タブに表示され、夜間更新で一時的なネットワーク失敗があった場合に指数バックオフで自動リトライする。「Global」タブに `self-update.variant`、「ログイン」タブに Cookie 取り込み・直接登録 UI あり)
 **言語切替**: ✅ (Rust独自)
 **レスポンシブ**: ✅ (狭い画面では列可視性の既定表示を絞る)
 **i18n 監査**: ✅ (JOB_TYPE_LABELS を Ruby版と完全一致に修正済み)
