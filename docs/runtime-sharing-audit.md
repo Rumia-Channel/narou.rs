@@ -1,5 +1,7 @@
 # native / Cloudflare Workers / SORAHOST 共通化監査 (2026-10)
 
+> **読み方ガイド**: 本書は **逆時系列** で記録している。最新の実装状態は先頭の「2026-10-12 追補」→「2026-10-12 再監査」→「初回監査記録（§0〜§7）」の順に参照すること。なお、本文中の SORAHOST リレー（`scripts/sorahost-proxy/**` 等）は 2026-10-21 に非推奨・廃止済みであり、リレーは Rust 版 `relay/`（`narou_relay`）へ移行している。`ContentStore` / `content_backend` も 2026-10-15 以降に実装済みである。
+
 対象: 「Workers 向け・SORAHOST 向けに積んだ機能のうち、実行環境に依存しないのに native と
 共通化されていない経路」の洗い出し。初回監査はコード変更なし。2026-10-12 にシリーズ展開を共通化し、後続の実効性監査で登録・保存・設定・Web UI・I/O の優先修正を実施した。
 
@@ -54,7 +56,7 @@ SQLite の保存境界、不要な往復と並行 I/O を修正した。下の�
   Worker の実ストリーム EPUB は横書き / 縦書き、挿絵の有無、本文順、CSS のリンク、
   DMincho 326,420 bytes、行高 2.1em、表紙 viewport 120×90 を ZIP の実内容で確認した。
 - テスト用データは Rust `TempDir` が所有する隔離領域。実ユーザープロファイル・資格情報・
-  規定の実ライブラリは触らない。Windows の既定 TEMP の OS5 と MSVC の失敗は、
+  既定の実ライブラリは触らない。Windows の既定 TEMP の OS5 と MSVC の失敗は、
   リポジトリ内のテスト scratch と LLVM compiler/linker の環境指定で回避した。製品設定は変更しない。
 - 本番 Worker / S3 への直接配備・実機 send、外部 supervisor の下での再起動子プロセスの生存は
   本検証の完了項目に含めない。ローカル配備と API の切替前後・再起動要否を確認した。
@@ -81,7 +83,7 @@ SQLite の保存境界、不要な往復と並行 I/O を修正した。下の�
 
 | 優先 | 対象・確認した重複／差 | 主な箇所 | 推奨する既存の受け皿 |
 |---|---|---|---|
-| 高 | 普通の native HTTP tier が `Set-Cookie` を保持しない（リレー経路は Rust 版で `setCookie` を運ぶようになり解消。A-7 参照）。更新ループ自体も native / Worker の二重実装 | `src/native/http.rs:165-209,422-505,928-937`、`worker_entry/src/http.rs:106-150,227-253`、`src/platform/relay.rs:201-263` | `platform::http` の応答契約、`platform::cookie_store`。リレー側は `src/platform/relay.rs` / `worker_entry/src/http.rs` で対応済み |
+| 高 | 通常の native HTTP tier が `Set-Cookie` を保持しない（リレー経路は Rust 版で `setCookie` を運ぶようになり解消。A-7 参照）。更新ループ自体も native / Worker の二重実装 | `src/native/http.rs:165-209,422-505,928-937`、`worker_entry/src/http.rs:106-150,227-253`、`src/platform/relay.rs:201-263` | `platform::http` の応答契約、`platform::cookie_store`。リレー側は `src/platform/relay.rs` / `worker_entry/src/http.rs` で対応済み |
 | 高 | 真偽値の読み取りが `Bool` 限定／`true,false` 限定／`yes,on,1` 対応に分裂。Worker 内でも debug 設定の解釈が違う | `src/db/settings.rs:110-118`、`src/compat.rs:298-317`、`worker_entry/src/composition.rs:243-252`、`consumer.rs:498-508`、`webui/ui_prefs.rs:445-461` | `setting_core` に読み取り規則を置き、未設定と false を区別する |
 | 高 | URL / ID / ncode / タイトルの解決が 5〜6 系統。URL fallback が異なり、Web の `SiteDefinitionProvider` は空実装 | `src/commands/mod.rs:46-87`、`update.rs:494-537`、`src/web/jobs.rs:398-439`、`worker_entry/src/webui/{download,job_actions,read_views}.rs` | `application::library` と既存 `SiteDefinitionProvider`。差を解決モードとして明示 |
 | 高 | native のランタイムサイト定義が `effective()`、Worker が `effective_runtime()` を使用 | `src/native/site_definitions.rs:159-165`、`worker_entry/src/bundled_sites.rs:79-99` | `application::site_definitions` の version gate。古いユーザー定義への影響を確認して切替 |
@@ -148,6 +150,12 @@ SQLite の保存境界、不要な往復と並行 I/O を修正した。下の�
   待機数は 0→0。展開エラーより前の対象も登録されない。
 - Worker の検証ジョブは登録・fan-out を観測した後に取り消した。シリーズ全作品の DL 完走・EPUB 比較、
   および監査候補の挙動差の再現試験は今回の検証結果に含めない。
+
+---
+
+## 初回監査記録（2026-10・調査時点スナップショット）
+
+以下は初回監査時点の記録である。後続の「2026-10-12 追補」「2026-10-12 再監査」および SORAHOST リレー廃止（2026-10-21）・`ContentStore` 実装（2026-10-15）で解消・変更された項目が含まれる。
 
 ## 0. 結論
 
@@ -411,8 +419,7 @@ native 側は `EmptySiteDefinitionProvider` を踏むため URL が常に解決�
   （`worker_entry/src/ledger.rs`、`src/application/jobs.rs:1009-1185` の `SchedulerCheckpoint`）、
   Durable Object による per-site permit、`FlushQueue` による送信間引き、isolate TTL キャッシュ。
 - 保存方針: Worker は raw 非保存・EPUB 非保存・本文は objects（YAML blob）。native は FS/SQLite
-  ミラー。※ただし `AGENTS.md:354` の「セクション行と列へ展開」と実装は不一致で、
-  `content_backend` はコードに存在しない（ドキュメントのみ）。
+  ミラー。※ 初回監査時点では `content_backend` が未実装だったが、2026-10-15 以降は `ContentStore`（話単位の圧縮 S3 オブジェクト＋D1 `content_objects` 参照）へ移行済みである（[cloudflare-workers-migration-plan.md](cloudflare-workers-migration-plan.md) §1 参照）。
 - 提供しない機能の 501 / blocked: send / mail / MOBI / 外部 AozoraEpub3 / folder / browser /
   self-update / `narou db` 保守 / バージョン履歴系。
 - push 履歴容量（native 10000 / リプレイ 1000 行・1 MB ↔ worker 200 件）、
@@ -448,7 +455,7 @@ native 側は `EmptySiteDefinitionProvider` を踏むため URL が常に解決�
 
 ## 6. 検証方法（共通化前後で固定すべきテスト）
 
-1. **native の Set-Cookie**（A-1）: ローカル HTTP サーバが `Set-Cookie` を返す状況で
+1. **native の Set-Cookie**（A-1）: ローカル HTTP サーバーが `Set-Cookie` を返す状況で
    `persist_set_cookie` 後の保存値が更新されることを固定する。既存 `tests/login_fallback.rs` は
    `MockHttpClient` なので transport の実装差を検出しない。
 2. **サイト定義 version gate**（A-2）: 同梱より低い `version` を持つユーザー定義を置いたとき、
@@ -472,8 +479,9 @@ native 側は `EmptySiteDefinitionProvider` を踏むため URL が常に解決�
 2. A-3 の catch-up / DST はどちらが narou.rb 互換か（`sample/narou` の突き合わせは未実施）。
 3. `toc_url()` フォールバックの有無（2.2）はどれが正か。`src/commands/update.rs:404-407` の
    コメントは「ここだけ無し」と読めるが、Ruby 版との一致は未確認。
-4. Worker の本文保存を `objects` の YAML blob のままとするか、`AGENTS.md:354` の
-   「セクション行と列」へ進めるか（`content_backend` は未実装）。
+4. ~~Worker の本文保存を `objects` の YAML blob のままとするか、`AGENTS.md:354` の
+   「セクション行と列」へ進めるか（`content_backend` は未実装）。~~
+   2026-10-15 に解消: セクション行への列展開ではなく、話単位の圧縮 S3 オブジェクト（`ContentStore`）＋ D1 `content_objects` 参照へ移行済み（[cloudflare-workers-migration-plan.md](cloudflare-workers-migration-plan.md) §1 参照）。
 5. ~~`worker_entry/src/s3_store.rs:33` の `illustration_dedup: false` は意図的な配備差か暫定か。~~
    2026-10-22 に解消: 全作品・漫画の挿絵を S3 の共通プールへ置くため、Worker も常に有効にした。
 6. `LibrarySortColumn` に Tags/Status/TocUrl/NewArrivalsDate が無いことは既知か

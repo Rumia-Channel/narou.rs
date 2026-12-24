@@ -1,6 +1,6 @@
 # P0: NovelRecord ↔ `novels` 列対応表 (2026-08-25)
 
-SQLite 移行 P0 成果物。列定義は `worker_entry/migrations/0001_core.sql` + `0003` (`status_sort`) + `0004` (`extra_fields_yaml`)、native 側は `src/native/sqlite/migrations/` に同内容を同梱。
+SQLite 移行 P0 時点のスキーマ検討スナップショット（migrations `0001`〜`0004`）。列定義は `worker_entry/migrations/0001_core.sql` + `0003` (`status_sort`) + `0004` (`extra_fields_yaml`)、native 側は `src/native/sqlite/migrations/` に同内容を同梱。
 
 ## novels テーブル
 
@@ -47,7 +47,7 @@ SQLite 移行 P0 成果物。列定義は `worker_entry/migrations/0001_core.sql
 | frozen_novels | 凍結 (freeze.yaml 相当)。fs2 lock 不要化 | 0001 |
 | app_state (scope,key,value_json,value_yaml@0004) | settings / alias / notepad / tag_colors / scheduler state | 0001+0004 |
 | novel_id_sequence | 単一行 (id=1) の atomic 採番 | 0001 |
-| worker_jobs | queue.yaml 相当 (P2 で native jobs として共用) | 0005/0006 (Worker) |
+| worker_jobs | queue.yaml 相当 (P2 で native jobs として共用予定) ※ 実装では Native 側は `app_state('inv','queue')` を採用（Workers 側は D1 `worker_jobs` を使用） | 0005/0006 (Worker) |
 
 ## 実装位置
 

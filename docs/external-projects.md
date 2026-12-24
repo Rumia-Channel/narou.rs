@@ -1,5 +1,7 @@
 # 外部関連プロジェクトメモ
 
+narou.rs に関連するフォーク・周辺実装の調査メモである。
+
 ## geekjapan/narou.rs
 
 - URL: https://github.com/geekjapan/narou.rs

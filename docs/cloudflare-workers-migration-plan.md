@@ -4,7 +4,7 @@ v0.4.x 系で進めてきた Worker 対応を「本番で使える状態」ま�
 Phase 1-8 の抽象化（`docs/platform-abstraction.md`）で port の境界は既に引かれており、
 本計画はその上に載る**足回り・保存基盤・機能の穴埋め**を扱う。
 
-## 実装状況 (2026-09-26)
+## 実装状況 (2026-09-26 記録・後続完了分を反映)
 
 | Phase | 状態 |
 |---|---|
@@ -13,10 +13,10 @@ Phase 1-8 の抽象化（`docs/platform-abstraction.md`）で port の境界は�
 | P0c 保存先の振り分け (SplitStore) | ✅ 完了 (`SplitStore` + `asset_backend`、mock 2 系統で固定) |
 | P0d D1→S3 移行 | 挿絵の既存 API に加え、本文・履歴用の独立した `/api/admin/content-migration` を実装。本文を D1 の列へ展開する旧計画は撤回 |
 | P0e 契約テスト + CI デプロイ | ✅ 契約テストは CI (`worker-contract`)、配備は `develop` / `main` の push 後に環境別に自動 (`worker-deploy-*`) |
-| P1 取得系を閉じる | ◐ 実行系は実装済み。SSRF・Cookie・設定の 3 点が未了 |
-| P2 変換を Worker へ | ◐ 変換テキスト生成は完了 (`ConvertService`)。残りは device 出力 (MOBI 等) の扱い |
-| P3 Web UI 移植 | ❌ 未着手 |
-| P4 運用 | ❌ 未着手 |
+| P1 取得系を閉じる | ✅ 完了（URL 検証・Cookie・設定・サイト定義差し替えまで解消済み。§2.2 参照） |
+| P2 変換を Worker へ | ✅ 完了（`ConvertService` および要求時 EPUB ストリーミング生成が動作。MOBI 等の外部プロセス依存は 501 / `blocked` で明示拒否） |
+| P3 Web UI 移植 | ✅ 完了（`[assets]` 配信、フロント呼出 API 一式、`PUSH_HUB` による `/ws` 進捗配信、Cookie 認証を実装済み） |
+| P4 運用 | ◐ 進行中（S3 必須配備・契約テスト・自動配備・読み取り負荷対策まで実装済み。バックアップ／復旧運用は継続整備） |
 
 ### P1 の内訳 (2026-09-26 時点の実測)
 
@@ -24,7 +24,7 @@ Phase 1-8 の抽象化（`docs/platform-abstraction.md`）で port の境界は�
   (`WorkerBudget` + section 境界チェックポイント)、bounded retry、`JobKind::is_worker_executable()` による
   種別判定まで動く。
 - ✅ URL 検証・資格情報・設定の 3 点は解消済み (§2.2 #1/#3/#4)。
-- ❌ サイト定義はビルド時埋め込みのみ (`EmptySiteDefinitionProvider`, `worker_entry/src/composition.rs`)。
+- ✅ サイト定義は `SiteDefinitions` により API から差し替え可能（§2.2.7 参照。旧 `EmptySiteDefinitionProvider` の撤去は整理待ち）。
 
 2026-10-15 の変更: D1 の容量を本文量から切り離すため、本文と旧本文も話単位で圧縮して
 S3 に置く。D1 は参照と管理情報を保持する。`asset_backend` は従来どおり挿絵専用で、
@@ -349,7 +349,7 @@ DNS レコード・Access アプリケーション・認証ポリシーは変更
   (`check Cloudflare credentials` ステップ)。テストは通常どおり走る。
 - GitHub Environments は**用途で 2 つ**に分ける（target では分けない）:
   - `Cloudflare` … デプロイ 2 ジョブ用（下の表）
-  - `CodeSining` … `release.yml` の Windows 署名。`CERTUM_USERNAME` / `CERTUM_OTP_URI`（secrets）と
+  - `CodeSining`（※ workflow 側の既存定義名に合わせている） … `release.yml` の Windows 署名。`CERTUM_USERNAME` / `CERTUM_OTP_URI`（secrets）と
     `CERTUM_KEY_ID`（var）。Workers のデプロイからは参照しない。
 
 #### `Cloudflare` に置く secret
@@ -357,7 +357,7 @@ DNS レコード・Access アプリケーション・認証ポリシーは変更
 | 名前 | 必須 | 用途と挙動 |
 |---|---|---|
 | `CLOUDFLARE_API_TOKEN` | 必須 | `wrangler` 用 API トークン。D1 / Queue の provision、`d1 migrations apply --remote`、`deploy` に使う。未設定だと「理由を出してデプロイだけ省略」（ジョブは緑のまま） |
-| `CLOUDFLARE_ACCOUNT_ID` | 必須 | アカウント ID。Dantalian 綴りの `CLOUDFLARE_ACCOUT_ID` でも動く（workflow が `\|\|` で受ける） |
+| `CLOUDFLARE_ACCOUNT_ID` | 必須 | アカウント ID。Dantalian 綴りの `CLOUDFLARE_ACCOUT_ID`（※ workflow 側の既存定義名に合わせている） でも動く（workflow が `\|\|` で受ける） |
 | `SERVICE_DOMAIN` | production 必須 | production の custom domain（ホスト名のみ。scheme / path 不可）。`[[routes]] pattern=… custom_domain=true` の生成と smoke の宛先に使い、**ログと step summary では伏せる** |
 | `DEVELOP_DOMAIN` | develop 任意 | 同様。未設定なら route を足さず workers.dev で動く |
 | `NAROU_ADMIN_TOKEN` | Zero Trust が境界なら不要 | Worker API の Bearer。`--secrets-file` で Worker secret として投入。auth 有効で未設定ならデプロイを失敗させる（fail-closed） |
@@ -436,11 +436,11 @@ DNS レコード・Access アプリケーション・認証ポリシーは変更
 
 ### 2.3 その他の差分
 
-- サイト YAML はビルド時埋め込みのみでユーザー差し替え不可（`SiteDefinitionProvider` は空実装）。
+- ~~サイト YAML はビルド時埋め込みのみでユーザー差し替え不可（`SiteDefinitionProvider` は空実装）。~~ → 解消済み: §2.2.7 の `SiteDefinitions` と `/api/sites` API により差し替え可能。
 - `setting_core` の `VarType::Directory` が `fs::canonicalize` を呼ぶ（`src/setting_core.rs:216,357`）。
 - APNG 挿絵（うごイラ）は **Worker でも組み立てる**。`zip` を `default-features = false` + 純 Rust の deflate バックエンドに絞ることで wasm32-unknown-unknown でビルドでき、`worker-runtime` から `illustration-animation` を有効にした（実測: `image` (jpeg/png) + `zip` + `miniz_oxide` が wasm でコンパイル通過。native のユニットテスト 6 件も green）。
 - D1 に content mirror（`novel_outputs` / `novel_sections`）とバージョン履歴テーブルが無い。
-  ※ 新設計では本文そのものをセクション行として持つ（P0d）ので、`novel_sections` 相当は必須になる。
+  ※ 2026-10-15 の改訂により、本文を D1 列へ展開する旧計画は撤回済み。現行実装は話単位の圧縮 S3 オブジェクト（`ContentStore`）＋ D1 `content_objects` 参照である（§1 参照）。バージョン履歴テーブルは未実装。
 - Web UI のルートは native が約 100 本（`src/web/mod.rs`）+ `/ws` push。Worker 側は `[assets]` で
   フロントエンド一式を配信し、**フロントが呼ぶ API はすべて移植済み**（`src/web/assets/js/**` の
   呼び出しと native ルート表を突き合わせて確認）:
@@ -459,7 +459,7 @@ DNS レコード・Access アプリケーション・認証ポリシーは変更
     `/api/folder`、`/api/backup`、`/api/backup_bookmark`、`/api/setting_burn`、`/api/csv/*`、
     `/api/mail`、`/api/send`、`/api/inspect`、`/api/reorder_pending_tasks`、`/api/update/start`、
     `/api/update_general_lastup`、`/api/storage/mode`(POST)
-  - `/ws` は接続と hello 1 通のみ（push イベントは Durable Object 導入待ち）
+  - ~~`/ws` は接続と hello 1 通のみ（push イベントは Durable Object 導入待ち）~~ → 解消済み: `PUSH_HUB` Durable Object により進捗・コンソール・リプレイ（直近 200 件）を配信している。
 - 設定ページの JSON は `src/application/settings_view.rs` に集約し、native（axum ハンドラ）と Worker が
   同じコードで組み立てる。`SettingsService`（`SettingsStore` port の上）と `setting_core` /
   `setting_info` だけで完結するため、両方のビルドでそのまま動く。
@@ -701,8 +701,7 @@ npx wrangler deploy --config wrangler.ci.toml --secrets-file <json>
 
 ## 8. 未解決・確認事項
 
-- **変換済み本文の持ち方**（§1.4）: セクション行の列に持つ前提で書いている。変換が Worker に載る
-  （P2）までは、native で変換した値をどう入れるか（移行時に一緒に取り込む / P2 まで DL を 501 に保つ）を決める。
+- ~~**変換済み本文の持ち方**（旧 §1.4 案）: セクション行の列に持つ前提で書いている。変換が Worker に載る（P2）までは、native で変換した値をどう入れるか（移行時に一緒に取り込む / P2 まで DL を 501 に保つ）を決める。~~ → **旧設計・解消済み**: セクション行の列へ展開する案は 2026-10-15 に撤回し、`ContentStore`（話単位の圧縮 S3 オブジェクト＋D1 参照、§1）と `ConvertService`（P2）へ移行済み。
 - **raw HTML を保存しない影響**: `diff`（raw 比較）は Workers では提供しない。本文レベルの差分が
   必要になったら履歴テーブルを足す（native の `diff` とは別物として扱う）。
 - **S3 のバケット構成**: 1 バケット + prefix（環境同居）を既定とする。本番だけ別バケットにするかは
@@ -758,8 +757,8 @@ npx wrangler deploy --config wrangler.ci.toml --secrets-file <json>
   **23.5 MiB**（合成 60 フレーム 1600×900）。旧実装（全フレーム保持）は復号だけで 150〜330 MiB になり
   Workers の 128 MiB に収まらない。上限はフレーム 512 / 1 フレーム 1920×1080 画素 / 出力 56 MiB で、
   超えたら OOM ではなく明示エラーにし、呼び出し側は取得したアーカイブをそのまま保存する。
-- **バージョン履歴 / diff**: D1 にテーブルが無いため、P3 で `diff` を出すなら先にスキーマを追加する。
-- **ユーザー YAML の差し替え**: P1 でストア経由の読み込みに戻すが、UI から編集させるかは別判断。
+- **バージョン履歴 / diff**: D1 にテーブルが無いため未実装。`diff` を出す場合は先にスキーマを追加する。
+- **ユーザー YAML の差し替え**: ~~P1 でストア経由の読み込みに戻すが、UI から編集させるかは別判断。~~ → 解消済み: §2.2.7 の `SiteDefinitions` および `/api/sites` API で差し替え可能。
 - **移行ツール (挿絵)**: `worker_entry/src/object_migration.rs` + `lib.rs` の
   `/api/admin/object-migration`。挿絵だけを D1 から S3 へ写し、`copy` / `verify` / `status` を持つ。
   進捗は `app_state('inv','migrate_illustrations')` のカーソルで再開できる。
@@ -768,7 +767,7 @@ npx wrangler deploy --config wrangler.ci.toml --secrets-file <json>
   小説別 `挿絵/<sha256-hex>.<ext>` は `POST /api/admin/illustration-dedup`
   (`action: plan|copy|reset|status`) でページ単位にプールへ移行できる。読み出しは
   プールに無ければ旧配置へフォールバックする。hex 名でない mitemin の `iNNN` は対象外。
-- **未着手 (P0d の残り)**: 本文の行構造化 (「テキスト blob → セクション行」) と raw を書かない経路。
+- ~~**未着手 (P0d の残り)**: 本文の行構造化 (「テキスト blob → セクション行」) と raw を書かない経路。~~ → **旧設計・撤回済み**: 本文は D1 のセクション行へ展開せず、`ContentStore`（話単位の圧縮 S3 オブジェクト＋D1 `content_objects` 参照、§1）を採用している。raw を書かない経路は実装済み。
 
 ## S3 必須配備
 
