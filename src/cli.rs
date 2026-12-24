@@ -729,7 +729,7 @@ pub struct Cli {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum Commands {
-    /// Maintenance operations for the SQLite management database (P2).
+    /// SQLite 管理データベースの保守・検証を行います。
     Db {
         #[command(subcommand)]
         action: crate::commands::db::DbAction,
@@ -835,19 +835,19 @@ pub enum Commands {
         all_clean: bool,
         #[arg(long)]
         no_tool: bool,
-        /// P4b: list SQLite version history
+        /// SQLite のバージョン履歴を一覧表示します
         #[arg(long = "history")]
         history: bool,
-        /// P4b: show the stored diff of one version id
+        /// 指定したバージョンの差分を表示します
         #[arg(long = "show")]
         show: Option<i64>,
-        /// P4b: restore one version (copy-forward)
+        /// 指定したバージョンを最新状態として復元します
         #[arg(long = "restore")]
         restore: Option<i64>,
-        /// P4b: merge sections of one version into the working set
+        /// 指定したバージョンの本文を現在のデータへマージします
         #[arg(long = "merge-from")]
         merge_from: Option<i64>,
-        /// P4b: with --merge-from, restrict to these section indexes
+        /// --merge-from でマージする話番号をカンマ区切りで限定します
         #[arg(long = "merge-sections")]
         merge_sections: Option<String>,
     },
@@ -879,7 +879,7 @@ pub enum Commands {
         sort_by: Option<String>,
         #[arg(long, hide = true)]
         frozen: bool,
-        /// Also show novels/tags hidden by `narou hidden`.
+        /// `narou hidden` で非表示にした作品・タグも表示します
         #[arg(long = "show-hidden")]
         show_hidden: bool,
     },
@@ -970,54 +970,54 @@ pub enum Commands {
         #[arg(short = 'm', long)]
         more: bool,
     },
-    /// Authors whose works are tracked (add/list/remove/check).
-    #[command(after_help = "Examples:\n  narou author add https://mypage.syosetu.com/2842627/\n  narou author list\n  narou author remove 1")]
+    /// 追跡する作者の管理と確認を行います (add/list/remove/check)。
+    #[command(after_help = "使用例:\n  narou author add https://mypage.syosetu.com/2842627/\n  narou author list\n  narou author remove 1")]
     Author {
         #[command(subcommand)]
         action: crate::commands::author::AuthorAction,
     },
-    /// Hide novels, tags, authors, or sites from the list.
-    #[command(after_help = "Examples:\n  narou hidden add 123 --tag 秘密\n  narou hidden add --site kakuyomu.jp\n  narou hidden list\n  narou list --show-hidden")]
+    /// 作品・タグ・作者・サイトを通常の一覧表示から隠します。
+    #[command(after_help = "使用例:\n  narou hidden add 123 --tag 秘密\n  narou hidden add --site kakuyomu.jp\n  narou hidden list\n  narou list --show-hidden")]
     Hidden {
         #[command(subcommand)]
         action: crate::commands::hidden::HiddenAction,
     },
-    /// Register several novels as one virtual novel (ncode vs_<ID>).
-    #[command(after_help = "Examples:\n  narou virtual add --title \"XXX\" --author \"作者\" --site カクヨム 1 2 3\n  narou virtual list\n  narou virtual order vs_1 2,1,3")]
+    /// 複数の実小説を 1 つのバーチャル小説 (ncode: vs_<ID>) としてまとめます。
+    #[command(after_help = "使用例:\n  narou virtual add --title \"まとめ本\" --author \"作者\" --site カクヨム 1 2 3\n  narou virtual list\n  narou virtual order vs_1 2,1,3")]
     Virtual {
         #[command(subcommand)]
         action: crate::commands::virtual_novel::VirtualAction,
     },
-    /// Login credentials shared with a browser machine (list/import/export/rename/order/clear).
+    /// ブラウザのある端末と共有するログイン情報を管理します (list/import/export/rename/order/clear)。
     Login {
         #[command(subcommand)]
         action: crate::commands::login::LoginAction,
     },
-    /// Bearer tokens for the external API (list/create/delete/info).
-    #[command(after_help = "Examples:\n  narou api list\n  narou api create 表生成\n  narou api delete <ID>\n  narou api info")]
+    /// 外部公開 API の Bearer トークンを管理します (list/create/delete/info)。
+    #[command(after_help = "使用例:\n  narou api list\n  narou api create 表生成\n  narou api delete <ID>\n  narou api info")]
     Api {
         #[command(subcommand)]
         action: crate::commands::api::ApiAction,
     },
-    /// Write selected novels to a portable ZIP archive.
-    #[command(after_help = "Examples:\n  narou export 1 2 -o novels.zip\n  narou export n9669bk")]
+    /// 指定した小説を移植用 ZIP アーカイブへ書き出します。
+    #[command(after_help = "使用例:\n  narou export 1 2 -o novels.zip\n  narou export n9669bk")]
     Export {
         targets: Vec<String>,
-        /// Output ZIP path (default: narou-export-<timestamp>.zip in the CWD).
+        /// 出力 ZIP パス (既定: カレントフォルダに narou-export-<日時>.zip)
         #[arg(short = 'o', long = "output")]
         output: Option<String>,
     },
-    /// Import novels from a portable ZIP archive.
+    /// 移植用 ZIP アーカイブから小説を取り込みます。
     #[command(
-        after_help = "Examples:\n  narou import novels.zip\n  narou import novels.zip --overwrite"
+        after_help = "使用例:\n  narou import novels.zip\n  narou import novels.zip --overwrite"
     )]
     Import {
-        /// Archive written by `narou export`.
+        /// `narou export` で作成した ZIP アーカイブ
         archive: String,
-        /// Replace novels that are already in the library.
+        /// 既存の小説を上書きします
         #[arg(long, conflicts_with = "skip")]
         overwrite: bool,
-        /// Keep novels that are already in the library (default).
+        /// 既存の小説をスキップして残します (既定)
         #[arg(long, conflicts_with = "overwrite")]
         skip: bool,
     },
@@ -1029,15 +1029,15 @@ pub enum Commands {
         sub: Option<IllustSubcommand>,
         targets: Vec<String>,
     },
-    /// Save, show, or clear a custom EPUB episode order (source order is kept).
-    #[command(after_help = "Examples:\n  narou epub-order 1\n  narou epub-order 1 3,1,2\n  narou epub-order 1 --reset\n  narou epub-order vs_1 4,1,2,3")]
+    /// EPUB 出力時の話順を保存・表示・解除します (取得順は変わりません)。
+    #[command(after_help = "使用例:\n  narou epub-order 1\n  narou epub-order 1 3,1,2\n  narou epub-order 1 --reset\n  narou epub-order vs_1 4,1,2,3")]
     EpubOrder {
-        /// Novel (ID / N-code / URL / title / alias, or a virtual novel like vs_1).
+        /// 対象の小説 (ID / Nコード / URL / タイトル / 別名、または vs_1 などのバーチャル小説)
         target: String,
-        /// New order as comma-separated 1-based source positions (e.g. `3,1,2`).
-        /// Omit with --reset to restore the source order; omit both to display.
+        /// 新しい話順を元の位置 (1 始まり) のカンマ区切りで指定します (例: `3,1,2`)
+        /// --reset 指定時および表示のみの場合は省略します
         order: Option<String>,
-        /// Drop the custom order and go back to the source order.
+        /// カスタム順を解除して取得順に戻します
         #[arg(long = "reset", conflicts_with = "order")]
         reset: bool,
     },
@@ -1049,10 +1049,10 @@ pub enum IllustSubcommand {
     Migrate,
     FixExt,
     Rebuild,
-    /// 挿絵をローカルから S3 互換ストレージへ写す (既定 dry-run)。
+    /// 挿絵をローカルから S3 互換ストレージへ転送する (既定 dry-run)。
     S3Push,
-    /// ローカルと S3 の挿絵を突き合わせる。
+    /// ローカルと S3 の挿絵を照合する。
     S3Verify,
-    /// 旧 `挿絵/` 配置の S3 オブジェクトを dedup プールへ移し、残ったものを消す。
+    /// 旧 `挿絵/` 配置の S3 オブジェクトを重複排除プールへ移行し、旧配置を整理する。
     S3Dedup,
 }

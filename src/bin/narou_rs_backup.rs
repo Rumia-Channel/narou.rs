@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("Error: {}", message);
+            eprintln!("エラー: {}", message);
             wait_for_enter();
             ExitCode::from(1)
         }
@@ -105,20 +105,21 @@ fn parse_args() -> Result<Args, String> {
     while i < raw.len() {
         match raw[i].as_str() {
             "--root" => {
-                let value = raw.get(i + 1).ok_or("--root requires a value")?;
+                let value = raw.get(i + 1).ok_or("--root にはライブラリフォルダのパスを指定してください")?;
                 args.root = Some(PathBuf::from(value));
                 i += 2;
             }
             "--output" | "-o" => {
-                let value = raw.get(i + 1).ok_or("--output requires a value")?;
+                let value = raw.get(i + 1).ok_or("--output には出力先フォルダのパスを指定してください")?;
                 args.output = Some(PathBuf::from(value));
                 i += 2;
             }
             "-h" | "--help" => {
-                println!("Usage: narou_rs_backup [--root <LIBRARY_DIR>] [--output <DEST_DIR>]");
+                println!("使い方: narou_rs_backup [--root <LIBRARY_DIR>] [--output <DEST_DIR>]");
+                println!("  ライブラリ全体 (小説データ/ と .narou/) を ZIP ファイルにバックアップします。");
                 std::process::exit(0);
             }
-            other => return Err(format!("不明な引数: {}", other)),
+            other => return Err(format!("不明な引数です: {}", other)),
         }
     }
     Ok(args)

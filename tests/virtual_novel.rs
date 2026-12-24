@@ -359,7 +359,7 @@ fn web_virtual_downloads_generate_epub_and_refresh_changed_members() {
     assert!(text(&std::fs::read(root.join("小説データ/mock.test/XXX/[Author] XXX.epub")).unwrap()).contains("ＵＰＤＡＴＥＤ"));
 }
 
-/// 既存のフィクスチャへ小説を 1 件足す (仮想小説のメンバー追加テスト用)。
+/// 既存のフィクスチャへ小説を 1 件足す (バーチャル小説のメンバー追加テスト用)。
 fn add_fixture_novel(root: &Path, id: i64, title: &str, tag: &str, body: &str, lastup: &str) {
     let database_path = root.join(".narou/database.yaml");
     let mut database = std::fs::read_to_string(&database_path).unwrap();
@@ -408,14 +408,14 @@ fn appending_members_extends_the_virtual_novel_and_refreshes_its_record() {
         "the virtual novel must take the next free id"
     );
 
-    // 既にこの仮想小説のメンバーの作品は追加できない (構成も変わらない)。
+    // 既にこのバーチャル小説のメンバーの作品は追加できない (構成も変わらない)。
     let duplicated = run(root, &["virtual", "append", "vs_4", "1"]);
     assert!(
         !duplicated.status.success(),
         "a member of the same virtual novel must be rejected"
     );
     assert!(
-        String::from_utf8_lossy(&duplicated.stderr).contains("既に仮想小説"),
+        String::from_utf8_lossy(&duplicated.stderr).contains("既にバーチャル小説"),
         "unexpected error: {}",
         String::from_utf8_lossy(&duplicated.stderr)
     );

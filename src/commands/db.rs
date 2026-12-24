@@ -11,34 +11,31 @@ use clap::Subcommand;
 
 #[derive(Subcommand, Debug)]
 pub enum DbAction {
-    /// Check database integrity.
+    /// データベースの整合性を検証します。
     Verify,
-    /// Export the current state as the legacy YAML/TXT bundle.
+    /// 現在の管理状態を従来互換の YAML / TXT 形式で書き出します。
     ExportYaml {
-        /// Output directory (default: `narou-yaml-export` under the archive root).
+        /// 出力先フォルダ (既定: `narou-yaml-export`)。
         #[arg(long)]
         out: Option<String>,
-        /// Write the files back to their real locations (`.narou/*.yaml`,
-        /// `~/.narousetting/global_setting.yaml`) and switch the storage
-        /// marker back to `yaml`, restoring full narou.rb compatibility.
+        /// 実配置 (`.narou/*.yaml`、`~/.narousetting/global_setting.yaml`) へ書き戻し、
+        /// YAML モードへ切り替えます。
         #[arg(long)]
         in_place: bool,
     },
-    /// Rebuild the database file to reclaim free space.
+    /// 不要な内部データを回収し、データベースファイルを最適化します。
     Vacuum,
-    /// Restore frozen novels that older builds lost to `freeze.yaml.imported-*`
-    /// fragments (union of every fragment, never unfreezes anything).
+    /// 旧ビルドが残した `freeze.yaml.imported-*` から失われた凍結状態を復旧します (解除はしません)。
     RepairFreeze {
-        /// Only report what would be restored.
+        /// 復旧予定の内容を表示するのみで変更しません。
         #[arg(long)]
         dry_run: bool,
     },
-    /// Repair mismatched section generations from the surviving section files.
-    /// Without targets every ordinary novel is scanned.
+    /// 残存する本文ファイルから目次・本文の世代不整合を修復します (対象省略時は全通常作品)。
     RepairSections {
-        /// Novel ids, ncodes, URLs, aliases, or titles to inspect.
+        /// 検査対象の小説 (ID / Nコード / URL / 別名 / タイトル)。
         targets: Vec<String>,
-        /// Only report what would be repaired.
+        /// 修復予定の内容を表示するのみで変更しません。
         #[arg(long)]
         dry_run: bool,
     },
@@ -59,19 +56,22 @@ pub fn cmd_db(action: DbAction) -> narou_rs::error::Result<()> {
 
 fn cmd_verify() -> narou_rs::error::Result<()> {
     match narou_rs::db::with_database(|db| db.sqlite_integrity())? {
-        Some(report) => println!("integrity: {report}"),
-        None => println!("レガシーYAMLモードのため整合性チェックをスキップしました"),
+        Some(report) => println!("SQLite 整合性チェック: {report}"),
+        None => println!("レガシー YAML モードのため整合性チェックをスキップしました"),
     }
     // Payload-level check: every objects/section_bodies row's stored CRC-32
     // must match its decompressed payload. PRAGMA integrity_check covers
     // B-tree structure, not application-level corruption.
     match narou_rs::db::with_database(|db| db.sqlite_payload_check())? {
-        Some(issues) if issues.is_empty() => println!("payloads: ok"),
+        Some(issues) if issues.is_empty() => println!("本文・データチェック (CRC-32): 問題なし"),
         Some(issues) => {
             for issue in &issues {
-                println!("payloads: {issue}");
+                println!("本文・データチェック (CRC-32): {issue}");
             }
-            println!("payloads: {} corrupted", issues.len());
+            println!(
+                "本文・データチェック (CRC-32): {} 件の不整合を検出しました",
+                issues.len()
+            );
         }
         None => {}
     }
@@ -83,7 +83,7 @@ fn cmd_verify() -> narou_rs::error::Result<()> {
             narou_rs::native::sqlite::freeze_repair::imported_freeze_files(&narou_dir).len();
         if fragments > 0 {
             println!(
-                "freeze: 取り込み済み freeze.yaml が {fragments} 件あります（`narou db repair-freeze` で復旧できます）"
+                "凍結状態: 取り込み済み freeze.yaml が {fragments} 件あります（`narou db repair-freeze` で復旧できます）"
             );
         }
     }

@@ -446,7 +446,7 @@ fn write_export(
             path.display()
         ),
         None => println!(
-            "  平文です。取り込み先で `narou login import {}` を実行してください。",
+            "  平文で書き出しました（Cookie がそのまま含まれています）。取り扱いには注意し、取り込み先で `narou login import {}` を実行してください。",
             path.display()
         ),
     }
