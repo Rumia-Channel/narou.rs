@@ -47,6 +47,10 @@ pub const ASSET_BACKEND_ENV: &str = "NAROU_RS_ASSET_BACKEND";
 pub const TIMEOUT_SECONDS_ENV: &str = "NAROU_RS_S3_TIMEOUT_SECONDS";
 pub const MAX_RETRIES_ENV: &str = "NAROU_RS_S3_MAX_RETRIES";
 pub const MAX_CONNECTIONS_ENV: &str = "NAROU_RS_S3_MAX_CONNECTIONS";
+/// Optional files containing S3 credential values. Used only when the local
+/// setting and the direct environment variable for that credential are unset.
+pub const ACCESS_KEY_ID_FILE_ENV: &str = "S3_ACCESS_KEY_ID_FILE";
+pub const SECRET_ACCESS_KEY_FILE_ENV: &str = "S3_SECRET_ACCESS_KEY_FILE";
 
 /// 本文系コンテンツの正本バックエンド。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +98,53 @@ fn resolve_with_source(setting: &str, env: &str) -> (Option<String>, &'static st
 
 fn resolve(setting: &str, env: &str) -> Option<String> {
     resolve_with_source(setting, env).0
+}
+
+/// Resolve one S3 credential: local setting, direct environment variable,
+/// then an optional `*_FILE` path. File content is trimmed and bounded; read
+/// failures are fail-closed errors and never fall back to local storage.
+fn resolve_secret(
+    setting: &str,
+    env: &str,
+    file_env: &str,
+) -> Result<(Option<String>, &'static str)> {
+    let (value, source) = resolve_with_source(setting, env);
+    if value.is_some() {
+        return Ok((value, source));
+    }
+    let Some(path) = std::env::var(file_env)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok((None, "unset"));
+    };
+    use std::io::Read as _;
+    let file = std::fs::File::open(&path).map_err(|error| {
+        NarouError::Platform(format!(
+            "could not read {file_env} credential file: {error}"
+        ))
+    })?;
+    let mut content = String::new();
+    file.take(16 * 1024 + 1)
+        .read_to_string(&mut content)
+        .map_err(|error| {
+            NarouError::Platform(format!(
+                "could not read {file_env} credential file: {error}"
+            ))
+        })?;
+    if content.len() > 16 * 1024 {
+        return Err(NarouError::Platform(format!(
+            "{file_env} credential file exceeds 16 KiB"
+        )));
+    }
+    let value = content.trim().to_string();
+    if value.is_empty() {
+        return Err(NarouError::Platform(format!(
+            "{file_env} credential file is empty"
+        )));
+    }
+    Ok((Some(value), "file"))
 }
 
 /// 挿絵を S3 に置く構成か。
@@ -217,23 +268,32 @@ struct ResolvedConfig {
 /// S3Store::new の検証が示す)。呼び出し側は `None` を「ローカル保存」と
 /// 読む。
 pub fn store_config() -> Option<S3StoreConfig> {
-    resolved_config_for(illustrations_in_s3()).map(|resolved| resolved.config)
+    resolved_config_for(illustrations_in_s3())
+        .ok()
+        .flatten()
+        .map(|resolved| resolved.config)
 }
 
-fn resolved_config_for(enabled: bool) -> Option<ResolvedConfig> {
+fn resolved_config_for(enabled: bool) -> Result<Option<ResolvedConfig>> {
     if !enabled {
-        return None;
+        return Ok(None);
     }
     let endpoint = resolve("s3.endpoint", "S3_ENDPOINT").unwrap_or_default();
     let bucket = resolve("s3.bucket", "S3_BUCKET").unwrap_or_default();
     let region = resolve("s3.region", "S3_REGION").unwrap_or_default();
     let prefix = resolve("s3.prefix", "S3_PREFIX").unwrap_or_default();
     let illustration_dedup = crate::native::sqlite::state::illustration_dedup_enabled();
-    let (access_key_id, access_source) =
-        resolve_with_source("s3.access-key-id", "S3_ACCESS_KEY_ID");
-    let (secret_access_key, secret_source) =
-        resolve_with_source("s3.secret-access-key", "S3_SECRET_ACCESS_KEY");
-    Some(ResolvedConfig {
+    let (access_key_id, access_source) = resolve_secret(
+        "s3.access-key-id",
+        "S3_ACCESS_KEY_ID",
+        ACCESS_KEY_ID_FILE_ENV,
+    )?;
+    let (secret_access_key, secret_source) = resolve_secret(
+        "s3.secret-access-key",
+        "S3_SECRET_ACCESS_KEY",
+        SECRET_ACCESS_KEY_FILE_ENV,
+    )?;
+    Ok(Some(ResolvedConfig {
         config: S3StoreConfig {
             endpoint,
             bucket,
@@ -244,7 +304,7 @@ fn resolved_config_for(enabled: bool) -> Option<ResolvedConfig> {
             secret_access_key: secret_access_key.unwrap_or_default(),
         },
         sources: (access_source, secret_source),
-    })
+    }))
 }
 
 /// 同じ S3 設定で作られた複数の S3Store (挿絵用・本文用・エクスポート用) が
@@ -494,7 +554,7 @@ fn backend_store(illustrations: bool, content: bool) -> Result<Option<Arc<S3Stor
     if !illustrations && !content {
         return Ok(None);
     }
-    let resolved = resolved_config_for(true).ok_or_else(|| {
+    let resolved = resolved_config_for(true)?.ok_or_else(|| {
         NarouError::Platform("S3 storage is enabled but its configuration is unavailable".into())
     })?;
     let policy = transport_policy()?;
@@ -565,6 +625,8 @@ mod tests {
         "S3_PREFIX",
         "S3_ACCESS_KEY_ID",
         "S3_SECRET_ACCESS_KEY",
+        "S3_ACCESS_KEY_ID_FILE",
+        "S3_SECRET_ACCESS_KEY_FILE",
     ];
 
     fn clear_env() {
@@ -619,6 +681,68 @@ mod tests {
         assert_eq!(config.bucket, "bucket");
         assert_eq!(config.region, "ap-northeast-1");
         assert_eq!(config.prefix, "narou/test");
+        clear_env();
+    }
+
+    #[test]
+    fn credentials_can_come_from_bounded_files_with_fail_closed_errors() {
+        let _guard = ENV_LOCK.lock();
+        clear_env();
+        let temp = tempfile::tempdir().unwrap();
+        let key_path = temp.path().join("access-key-id");
+        let secret_path = temp.path().join("secret-access-key");
+        let key_text = "file-key-id";
+        let secret_text = "file-super-secret-value";
+        std::fs::write(&key_path, format!("  {key_text}\n")).unwrap();
+        std::fs::write(&secret_path, format!("{secret_text}\r\n")).unwrap();
+        unsafe {
+            std::env::set_var("NAROU_RS_ASSET_BACKEND", "s3");
+            std::env::set_var("S3_ENDPOINT", "https://s3.example.com");
+            std::env::set_var("S3_BUCKET", "bucket");
+            std::env::set_var("S3_REGION", "us-east-1");
+            std::env::set_var("S3_PREFIX", "narou");
+            std::env::set_var(ACCESS_KEY_ID_FILE_ENV, &key_path);
+            std::env::set_var(SECRET_ACCESS_KEY_FILE_ENV, &secret_path);
+        }
+        let resolved = resolved_config_for(true).unwrap().unwrap();
+        assert_eq!(resolved.config.access_key_id, key_text);
+        assert_eq!(resolved.config.secret_access_key, secret_text);
+        assert_eq!(resolved.sources, ("file", "file"));
+        assert!(resolved_config_for(true).unwrap().is_some());
+
+        // A direct environment variable still takes precedence over *_FILE.
+        unsafe { std::env::set_var("S3_ACCESS_KEY_ID", "environment-key") };
+        let resolved = resolved_config_for(true).unwrap().unwrap();
+        assert_eq!(resolved.config.access_key_id, "environment-key");
+        assert_eq!(resolved.sources, ("environment", "file"));
+        unsafe { std::env::remove_var("S3_ACCESS_KEY_ID") };
+
+        // Empty, missing, and oversized files fail closed without leaking
+        // their contents in the error message.
+        std::fs::write(&secret_path, " \n").unwrap();
+        let error = illustration_store()
+            .err()
+            .expect("empty secret file must fail")
+            .to_string();
+        assert!(error.contains(SECRET_ACCESS_KEY_FILE_ENV), "{error}");
+        assert!(!error.contains(secret_text), "{error}");
+
+        std::fs::remove_file(&key_path).unwrap();
+        let error = illustration_store()
+            .err()
+            .expect("missing credential file must fail")
+            .to_string();
+        assert!(error.contains(ACCESS_KEY_ID_FILE_ENV), "{error}");
+        assert!(!error.contains(key_text), "{error}");
+
+        std::fs::write(&key_path, "x".repeat(16 * 1024 + 1)).unwrap();
+        std::fs::write(&secret_path, "valid-secret\n").unwrap();
+        let error = illustration_store()
+            .err()
+            .expect("oversized credential file must fail")
+            .to_string();
+        assert!(error.contains(ACCESS_KEY_ID_FILE_ENV), "{error}");
+        assert!(error.contains("16 KiB"), "{error}");
         clear_env();
     }
 
