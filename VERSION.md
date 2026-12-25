@@ -3,6 +3,14 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
+## 未リリース (develop) — Native Server / VPS 向け実行プロファイルと S3 正本バックエンド
+
+- Native に `server` 実行プロファイルを追加しました（`NAROU_RS_PROFILE=server` / `server-profile: server`）。ヘッドレスで起動し、空のライブラリは初回に自動作成、SQLite を管理 DB の標準とし、本文・挿絵・変換素材は S3 互換ストレージを正本にできます。従来の Local / Cloudflare Workers の既定と互換性は維持します。
+- Native の S3 コンテンツバックエンド (`s3.content-backend=s3` / `NAROU_RS_CONTENT_BACKEND=s3`) を追加しました。Cloudflare Workers が S3 に保存した既存の `content_objects` / `transfer_object_refs` / 挿絵プール / `content/<nonce>.bin` をキー・prefix・圧縮形式・ハッシュ・ID・参照関係を変えずに読みます。S3 転送のタイムアウト・上限付きリトライ・同時接続数も設定できます。
+- Native Server の `/api/v1/novels/{id}/browser-epub/plan`、`/api/v2/novels/{id}/browser-epub/plan`、`/api/read/v1/novels/{id}/browser-epub/plan` が Worker と同じ schema 3 / WASM ABI 2 のブラウザ EPUB 変換プランを返すようになりました。S3 の署名付き GET URL をブラウザへ直接渡し、GPL 版は既存の `/assets/epub-wasm/*` を配信します。S3 未使用の Local 構成は従来どおりサーバー側 EPUB / `unsupported_platform` にフォールバックします。
+- `narou_rs db migrate-d1 <input> [--dry-run] [--report FILE]` を追加しました。Cloudflare D1 の SQLite / SQL エクスポートから、作品 ID・タグ・履歴・設定・仮想小説・S3 参照を維持したまま Native SQLite へ移行し、未対応の Worker 専用テーブルや意味の異なる設定をレポートします。
+- 運用向けに `GET /healthz`、`GET /readyz`、`GET /version` を追加し、SIGTERM での graceful shutdown と server プロファイルでの未完了ジョブ復旧を行います。SQLite オンラインバックアップ（`narou_rs_backup`）・S3 設定・D1 移行・バックアップ/リストア・Dantalian API 契約・推奨リソースのドキュメントと、Multi-stage `Containerfile` / GHCR 配布 workflow を追加しました。
+
 ## v0.7.6 — GPL 版へのブラウザ EPUB エンジン同梱と全ソースのブラウザ変換
 
 - GPL 版の Native ビルド・配布 zip・CI・`cargo local-build --gpl` に、ブラウザで本文変換から EPUB 構築まで行う GPL-3.0-only の `epub_wasm` を同梱するようにしました。Native GPL 版は `/assets/epub-wasm/*` から wasm / ローダー / manifest / ライセンス / ソース情報を配信し、通常（非 GPL）版には埋め込みません。GPL manifest は schema 2 を必須として検証し、ライセンス表記に `narou_epub_wasm` を追加しました。
