@@ -41,7 +41,7 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
     if runtime_profile == narou_rs::server_profile::RuntimeProfile::Server
         && !narou_rs::db::narou_root_exists()
     {
-        if let Err(error) = super::init::cmd_init(None, None) {
+        if let Err(error) = super::init::cmd_init_headless() {
             eprintln!("Error initializing library: {error}");
             std::process::exit(1);
         }
@@ -253,7 +253,12 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
     }
     if !hide_console {
         println!("{}", url);
-        if local_auth_required {
+        // Server profile is headless: never write the one-shot UI bootstrap
+        // ticket (a credential URL) to stdout/journald. Local profile keeps
+        // its existing first-browser instructions.
+        if local_auth_required
+            && runtime_profile != narou_rs::server_profile::RuntimeProfile::Server
+        {
             // チケットは使う origin ごとに 1 回だけ有効。reverse proxy 経由の
             // 公開ホストで開くときにも必要なので、常に URL ごと見せる。
             println!("ブラウザで開く URL: {}", browser_url);
@@ -894,7 +899,9 @@ fn confirm_first_web_boot(no_browser: bool, hide_console: bool) -> Result<bool, 
         web_stop_hint(hide_console)
     );
     println!();
-    if io::stdin().is_terminal() {
+    // Server profile is headless even when launched from a terminal/container
+    // wrapper that happens to attach a TTY: never block first boot on a key.
+    if io::stdin().is_terminal() && !narou_rs::server_profile::is_server() {
         if no_browser {
             println!("(何かキーを押して下さい)");
         } else {

@@ -5,6 +5,21 @@ use narou_rs::error::Result;
 use narou_rs::setting_core::SettingScope;
 
 pub fn cmd_init(aozora_path: Option<&str>, line_height: Option<f64>) -> Result<()> {
+    cmd_init_with_options(aozora_path, line_height, true)
+}
+
+/// Non-interactive first-boot path for `server` profile. It creates the library
+/// structure and bundled site definitions but never prompts for AozoraEpub3
+/// paths or line height (the in-process engine needs no external setup).
+pub fn cmd_init_headless() -> Result<()> {
+    cmd_init_with_options(None, None, false)
+}
+
+fn cmd_init_with_options(
+    aozora_path: Option<&str>,
+    line_height: Option<f64>,
+    configure_aozora: bool,
+) -> Result<()> {
     let cwd = narou_rs::server_profile::library_root()
         .unwrap_or(std::env::current_dir()?);
     let already_root = find_existing_narou_root(&cwd);
@@ -32,7 +47,11 @@ pub fn cmd_init(aozora_path: Option<&str>, line_height: Option<f64>) -> Result<(
 
     ensure_dot_narou_files(&root)?;
 
-    init_aozoraepub3_settings(&root, aozora_path, line_height, already_root.is_some())?;
+    if configure_aozora {
+        init_aozoraepub3_settings(&root, aozora_path, line_height, already_root.is_some())?;
+    } else {
+        println!("AozoraEpub3 の設定をスキップしました (server 初回起動)");
+    }
 
     if already_root.is_none() {
         println!("初期化が完了しました！");
