@@ -19,6 +19,8 @@ use crate::platform::{
     ObjectUpdateResult, SmallObjectMutator,
 };
 
+pub use crate::native::s3_content::{ContentObjectRecord, PresignedInput, PresignedInputSource, PresignedObject};
+
 pub(crate) const MAX_SMALL_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 
 fn legacy_flat_parts(key:&ObjectKey)->Option<(&str,&str,&str,Option<&str>)>{
@@ -1309,6 +1311,37 @@ impl NativeStore {
             NativeStore::Sqlite(store) => store.restore_mirror_file(path),
         }
     }
+
+    /// Worker-compatible `transfer_object_refs` row for `key` (None for FS).
+    pub(crate) fn transfer_reference(&self, key: &ObjectKey) -> Result<Option<crate::native::s3_content::TransferReferenceRow>> {
+        match self { Self::Sqlite(store) => store.transfer_reference_row(key), Self::Fs(_) => Ok(None) }
+    }
+
+    /// Worker-compatible `content_objects` row for `key` (None for FS).
+    pub(crate) fn content_object(&self, key: &ObjectKey) -> Result<Option<crate::native::s3_content::ContentObjectRow>> {
+        match self { Self::Sqlite(store) => store.content_object_row(key), Self::Fs(_) => Ok(None) }
+    }
+
+    pub(crate) fn legacy_content_updated_at(&self, key: &ObjectKey) -> Result<Option<String>> {
+        match self { Self::Sqlite(store) => store.legacy_content_updated_at(key), Self::Fs(_) => Ok(None) }
+    }
+
+    /// Captured open-gate fence for an unguarded S3 content mutation.
+    pub(crate) fn fence_for_write(&self, key: &ObjectKey) -> Result<Option<crate::platform::WriteFence>> {
+        match self { Self::Sqlite(store) => store.fence_for_write(key), Self::Fs(_) => Ok(None) }
+    }
+
+    pub(crate) fn with_content_read<T>(&self, operation: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        match self { Self::Sqlite(store) => store.with_read_connection(operation), Self::Fs(_) => Err(NarouError::Platform("S3 content backend requires SQLite storage".into())) }
+    }
+
+    pub(crate) fn with_content_write<T>(&self, fence: Option<&crate::platform::WriteFence>, operation: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        match self { Self::Sqlite(store) => store.with_content_write(fence, operation), Self::Fs(_) => Err(NarouError::Platform("S3 content backend requires SQLite storage".into())) }
+    }
+
+    pub(crate) fn with_closed_content_write<T>(&self, prefix: &ObjectPrefix, owner: &str, epoch: u64, operation: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
+        match self { Self::Sqlite(store) => store.with_closed_content_write(prefix, owner, epoch, operation), Self::Fs(_) => Err(NarouError::Platform("S3 content backend requires SQLite storage".into())) }
+    }
 }
 
 /// Map a novel directory below the archive root to its logical object prefix.
@@ -1378,7 +1411,7 @@ pub fn ensure_mirror_file(path: &Path) -> bool {
 
 
 #[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
-struct NativeRemoteReference{physical:String,size:u64,sha256:String,logical:String,prefix:String,#[serde(default)]etag:String,#[serde(default,skip_serializing_if="Option::is_none")]legacy_gc:Option<String>}
+pub(crate) struct NativeRemoteReference{pub(crate) physical:String,pub(crate) size:u64,pub(crate) sha256:String,pub(crate) logical:String,pub(crate) prefix:String,#[serde(default)]pub(crate) etag:String,#[serde(default,skip_serializing_if="Option::is_none")]legacy_gc:Option<String>}
 #[derive(Clone,serde::Serialize,serde::Deserialize)]
 struct NativeRemoteReservation{owner:String,epoch:u64,reference:NativeRemoteReference,pool:bool,#[serde(default)]revision:u64,#[serde(default)]preparation:Option<NativeRemotePreparation>}
 #[derive(Clone,Copy,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -1462,7 +1495,7 @@ impl NativeStore{
             if let Some(bytes)=bytes{store.write_small_blocking(&refkey,bytes)?;}else{let path=store.resolve_path(&refkey)?;match fs::remove_file(path){Ok(())=>{},Err(error)if error.kind()==std::io::ErrorKind::NotFound=>{},Err(error)=>return Err(error.into())}}gate.content_revision=gate.content_revision.checked_add(1).ok_or_else(||NarouError::Platform("content revision overflow".into()))?;Ok(())
         }),Self::Sqlite(store)=>store.commit_remote_reference(prefix,owner,epoch,&refkey,bytes.as_deref(),expected_sha)}
     }
-    async fn remote_reference(&self,key:&ObjectKey)->Result<Option<NativeRemoteReference>>{
+    pub(crate) async fn remote_reference(&self,key:&ObjectKey)->Result<Option<NativeRemoteReference>>{
         ObjectStore::read_small(self,&remote_reference_key(key)?).await?.map(|bytes|serde_json::from_slice(&bytes).map_err(|error|NarouError::Platform(format!("invalid remote reference: {error}")))).transpose()
     }
 
@@ -1491,8 +1524,9 @@ struct InstallContent<'a>{key:&'a ObjectKey,size:u64,sha:&'a str}
 pub struct PreparedAsset<'a>{pub stage:&'a ObjectKey,pub key:&'a ObjectKey,pub sha256:&'a str}
 
 #[derive(Clone)]
-struct NativeRemoteStore{primary:Arc<NativeStore>,remote:Arc<S3Store>}
+pub(crate) struct NativeRemoteStore{primary:Arc<NativeStore>,remote:Arc<S3Store>}
 impl NativeRemoteStore{
+    pub(crate) fn new(primary:Arc<NativeStore>,remote:Arc<S3Store>)->Self{Self{primary,remote}}
     async fn install(&self,prefix:&ObjectPrefix,owner:Option<&str>,epoch:u64,stage:&ObjectKey,content:InstallContent<'_>)->Result<()>{
         ts::check_hash_named_key(content.key,content.sha)?;let pool=self.remote.illustration_pool_enabled_for(content.key);let nonce=crate::platform::staging::new_staging_key()?;let id=nonce.as_ref().strip_prefix(crate::platform::staging::STAGING_PREFIX).expect("stage prefix");
         let physical=if pool{ts::illustration_pool_key(content.key)?}else{ObjectKey::try_new(format!("content/{id}"))?};
@@ -1504,6 +1538,7 @@ impl NativeRemoteStore{
         run_scoped_blocking(||self.primary.commit_remote_reference(prefix,owner,epoch,content.key,Some(&row),None))?;Ok(())
     }
     async fn read_remote_stream(&self,key:&ObjectKey,range:std::ops::Range<u64>)->Result<Option<AssetStream>>{
+        if let Some(row)=self.primary.transfer_reference(key)?{return match row.backend.as_str(){"deleted"=>Ok(None),"d1"=>AssetStore::read_stream_range(self.primary.as_ref(),key,range).await,"s3"=>crate::native::s3_content::raw_transfer_stream(&self.remote,&row,range).await,other=>Err(NarouError::Platform(format!("unknown transfer reference backend: {other}")))};}
         if let Some(reference)=self.primary.remote_reference(key).await?{if reference.physical.is_empty(){return Ok(None);}
             if reference.logical!=key.as_ref()||reference.etag.is_empty(){return Err(NarouError::Platform("immutable remote alias generation proof missing".into()));}let end=if range.end==u64::MAX{reference.size}else{range.end};if range.start>end||end>reference.size{return Err(NarouError::Platform("remote alias range exceeds object".into()));}return self.remote.read_stream_range_if_match(&ObjectKey::try_new(reference.physical)?,range.start..end,&reference.etag).await;}self.remote.read_stream_range(key,range).await
     }
@@ -1524,6 +1559,7 @@ impl ObjectStore for NativeRemoteStore{
         self.primary.renew_reader(prefix,lease,af::READER_LEASE_SECS).await?;if !prefix.matches(key){return Err(NarouError::Platform("reader outside novel".into()));}let stream=self.read_remote_stream(key,range).await?;self.primary.renew_reader(prefix,lease,af::READER_LEASE_SECS).await?;Ok(stream)
     })}
     fn stat<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<ObjectMetadata>>>{Box::pin(async move{
+        if let Some(row)=self.primary.transfer_reference(key)?{if row.backend=="deleted"{return Ok(None);}return Ok(Some(ObjectMetadata{key:key.clone(),size:row.size,etag:Some(row.sha256),content_type:crate::platform::content_type_for_key(key).map(str::to_owned),last_modified:chrono::DateTime::parse_from_rfc3339(&row.updated_at).ok().map(|time|time.with_timezone(&chrono::Utc))}));}
         if let Some(reference)=self.primary.remote_reference(key).await?{if reference.physical.is_empty(){return Ok(None);}return Ok(Some(ObjectMetadata{key:key.clone(),size:reference.size,etag:Some(reference.sha256),content_type:crate::platform::content_type_for_key(key).map(str::to_owned),last_modified:None}));}ObjectStore::stat(self.remote.as_ref(),key).await
     })}
     fn read_small<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<Vec<u8>>>>{Box::pin(async move{
@@ -1590,6 +1626,8 @@ impl NativeStores {
     /// Trusted SHA bound to the installed file/DB generation or immutable S3
     /// reference ETag. No canonical body is rehashed to reconcile a receipt.
     pub fn transfer_asset_fingerprint<'a>(&'a self,key:&'a ObjectKey)->PlatformFuture<'a,Result<Option<(u64,String)>>>{Box::pin(async move{
+        if let Some(row)=self.primary.transfer_reference(key)?{if row.backend=="s3"{return Ok(Some((row.size,row.sha256)));}else if row.backend=="deleted"{return Ok(None);}}
+        if let Some(row)=self.primary.content_object(key)?{return Ok(Some((row.size,row.sha256)));}
         if crate::platform::is_illustration_key(key)&&let Some(reference)=self.primary.remote_reference(key).await?{
             if reference.physical.is_empty(){return Ok(None);}
             if reference.logical!=key.as_ref()||reference.etag.is_empty()||reference.sha256.len()!=64{return Err(NarouError::Platform("remote alias fingerprint proof missing".into()));}
@@ -1632,8 +1670,16 @@ impl NativeStores {
 
     /// ライブラリルート (` .narou` を持つディレクトリ) から保存先を組む。
     pub fn for_narou_root(narou_root: &Path) -> Result<Self> {
+        let illustrations = crate::native::s3::illustrations_in_s3();
+        let content_backend = crate::native::s3::content_backend_choice()?;
+        let content_s3 = content_backend == crate::native::s3::ContentBackend::S3;
         let primary: Arc<NativeStore> = Arc::new(NativeStore::for_narou_root(narou_root)?);
-        let Some(s3) = crate::native::s3::illustration_store()? else {
+        if content_s3 && !matches!(primary.as_ref(), NativeStore::Sqlite(_)) {
+            return Err(NarouError::Platform(
+                "s3.content-backend=s3 requires the SQLite storage backend (local YAML/FS storage is not supported)".into(),
+            ));
+        }
+        if !illustrations && !content_s3 {
             let objects: Arc<dyn ObjectStore> = primary.clone();
             let assets: Arc<dyn AssetStore> = primary.clone();
             return Ok(Self {
@@ -1642,10 +1688,25 @@ impl NativeStores {
                 assets,
                 s3: None,
             });
-        };
+        }
+        let s3 = crate::native::s3::configured_store(illustrations, content_s3)?
+            .ok_or_else(|| NarouError::Platform("S3 storage is enabled but no store could be constructed".into()))?;
+        if content_s3 {
+            let content: Arc<crate::native::s3_content::S3ContentStore> = Arc::new(
+                crate::native::s3_content::S3ContentStore::new(primary.clone(), s3.clone(), illustrations),
+            );
+            let objects: Arc<dyn ObjectStore> = content.clone();
+            let assets: Arc<dyn AssetStore> = content;
+            return Ok(Self {
+                primary,
+                objects,
+                assets,
+                s3: Some(s3),
+            });
+        }
         let primary_objects: Arc<dyn ObjectStore> = primary.clone();
         let primary_assets: Arc<dyn AssetStore> = primary.clone();
-        let remote=Arc::new(NativeRemoteStore{primary:primary.clone(),remote:s3.clone()});
+        let remote=Arc::new(NativeRemoteStore::new(primary.clone(),s3.clone()));
         let s3_objects: Arc<dyn ObjectStore> = remote.clone();
         let s3_assets: Arc<dyn AssetStore> = remote;
         let split: Arc<SplitStore> = Arc::new(SplitStore::new(

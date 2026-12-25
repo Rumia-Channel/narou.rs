@@ -25,6 +25,7 @@ pub mod sqlite;
 pub mod application;
 pub mod object_store;
 pub mod s3;
+pub mod s3_content;
 pub mod section_repair;
 pub mod external_jobs;
 pub(crate) mod fs_retry;

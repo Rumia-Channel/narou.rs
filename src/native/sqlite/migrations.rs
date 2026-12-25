@@ -26,6 +26,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (15, include_str!("migrations/0015_query_indexes.sql")),
     (16, crate::db::object_query::TRANSFER_STORAGE_SCHEMA),
     (17, include_str!("migrations/0017_transferred_blob_lifetime.sql")),
+    (18, include_str!("migrations/0018_content_backend.sql")),
 ];
 
 pub(crate) fn apply(conn: &mut Connection) -> Result<()> {
