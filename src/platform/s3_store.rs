@@ -57,7 +57,7 @@ impl S3StoreConfig {
     pub fn validate(&self) -> Result<()> {
         if self.access_key_id.is_empty() || self.secret_access_key.is_empty() {
             return Err(NarouError::Platform(
-                "S3 credentials are not configured (access key id / secret access key)".to_string(),
+                "S3 credentials are not configured (access key id / signing key)".to_string(),
             ));
         }
         if self.region.is_empty() {

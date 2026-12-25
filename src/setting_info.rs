@@ -55,6 +55,17 @@ pub fn default_local_setting_value(name: &str) -> Option<serde_yaml::Value> {
         "update.max-parallel-domains" => {
             Some(serde_yaml::Value::Number(serde_yaml::Number::from(4)))
         }
+        "server-profile" => Some(serde_yaml::Value::String("local".to_string())),
+        "logging.level" => Some(serde_yaml::Value::String("info".to_string())),
+        "s3.content-backend" => Some(serde_yaml::Value::String("sqlite".to_string())),
+        "s3.timeout-seconds" => Some(serde_yaml::Value::Number(serde_yaml::Number::from(60))),
+        "s3.max-retries" => Some(serde_yaml::Value::Number(serde_yaml::Number::from(3))),
+        "s3.max-connections" => Some(serde_yaml::Value::Number(serde_yaml::Number::from(4))),
+        "cache.max-bytes" => Some(serde_yaml::Value::Number(serde_yaml::Number::from(
+            512u64 * 1024 * 1024,
+        ))),
+        "download.parallel" => Some(serde_yaml::Value::Number(serde_yaml::Number::from(2))),
+        "convert.parallel" => Some(serde_yaml::Value::Number(serde_yaml::Number::from(1))),
         _ => None,
     }
 }
@@ -139,7 +150,18 @@ pub fn tab_for_setting(name: &str) -> Option<&'static str> {
         | "s3.region"
         | "s3.prefix"
         | "s3.access-key-id"
-        | "s3.secret-access-key" => Some("general"),
+        | "s3.secret-access-key"
+        | "server-profile"
+        | "s3.content-backend"
+        | "s3.timeout-seconds"
+        | "s3.max-retries"
+        | "s3.max-connections"
+        | "cache.dir"
+        | "cache.max-bytes"
+        | "tmp.dir"
+        | "logging.level"
+        | "download.parallel"
+        | "convert.parallel" => Some("general"),
 
         // local → detail
         "hotentry.auto-mail"
@@ -897,6 +919,83 @@ pub fn setting_variables() -> SettingVariables {
             invis(
                 VarType::String,
                 "S3 のシークレットアクセスキー。環境変数 S3_SECRET_ACCESS_KEY でも指定可",
+            ),
+        ),
+        (
+            "server-profile",
+            sel(
+                "実行プロファイル。local: 従来のローカル利用 / server: VPS・コンテナ向けヘッドレス運用 (SQLite + S3 既定)。環境変数 NAROU_RS_PROFILE が優先される",
+                vec!["local", "server"],
+            ),
+        ),
+        (
+            "s3.content-backend",
+            sel(
+                "本文・変換素材などコンテンツの保存先。sqlite: 従来どおり SQLite / s3: S3 互換ストレージを正本にする (server プロファイルの既定は s3)。環境変数 NAROU_RS_CONTENT_BACKEND でも指定可 (local_setting が優先)",
+                vec!["sqlite", "s3"],
+            ),
+        ),
+        (
+            "s3.timeout-seconds",
+            vis(
+                VarType::Integer,
+                "S3 1 リクエストのタイムアウト秒数 (既定 60)。環境変数 NAROU_RS_S3_TIMEOUT_SECONDS でも指定可 (local_setting が優先)",
+            ),
+        ),
+        (
+            "s3.max-retries",
+            vis(
+                VarType::Integer,
+                "S3 の一時失敗に対する再試行の上限回数 (既定 3)。環境変数 NAROU_RS_S3_MAX_RETRIES でも指定可 (local_setting が優先)",
+            ),
+        ),
+        (
+            "s3.max-connections",
+            vis(
+                VarType::Integer,
+                "S3 への同時接続数の上限 (既定 4)。環境変数 NAROU_RS_S3_MAX_CONNECTIONS でも指定可 (local_setting が優先)",
+            ),
+        ),
+        (
+            "cache.dir",
+            vis(
+                VarType::Directory,
+                "キャッシュの保存先ディレクトリ (任意)。環境変数 NAROU_RS_CACHE_DIR が優先される",
+            ),
+        ),
+        (
+            "cache.max-bytes",
+            vis(
+                VarType::Integer,
+                "キャッシュ容量の上限 (バイト、既定 512 MiB)。環境変数 NAROU_RS_CACHE_MAX_BYTES が優先される",
+            ),
+        ),
+        (
+            "tmp.dir",
+            vis(
+                VarType::Directory,
+                "一時ファイルの保存先ディレクトリ (任意)。環境変数 NAROU_RS_TMP_DIR が優先される",
+            ),
+        ),
+        (
+            "logging.level",
+            sel(
+                "標準出力・標準エラーへのトレースログレベル (既定 info)。環境変数 NAROU_RS_LOG_LEVEL が優先される",
+                vec!["error", "warn", "info", "debug", "trace", "off"],
+            ),
+        ),
+        (
+            "download.parallel",
+            vis(
+                VarType::Integer,
+                "更新・取得のドメイン並列数の上限 (既定 2)。環境変数 NAROU_RS_DOWNLOAD_PARALLEL が優先される",
+            ),
+        ),
+        (
+            "convert.parallel",
+            vis(
+                VarType::Integer,
+                "変換・EPUB 生成の並列数の上限 (既定 1)。環境変数 NAROU_RS_CONVERT_PARALLEL が優先される",
             ),
         ),
         (

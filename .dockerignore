@@ -1,0 +1,56 @@
+# Build context filter for Containerfile (Docker and Podman).
+# Only sources, manifests, WASM crates, assets and notices needed by the build
+# stage are sent; local build output, checkouts and secrets never enter the image.
+
+# Version control and CI metadata
+.git
+.github
+.gitattributes
+.gitignore
+.serena
+.cocoindex_code
+.wrangler
+
+# Build output / generated artifacts (the image builds its own WASM + release binaries)
+target
+**/target
+dist
+narou
+worker_entry/build
+worker_entry/public
+worker_entry/.wrangler
+**/.wrangler
+
+# Local-only checkouts and scratch files
+sample
+examples
+deploy_log.txt
+deploy_err.txt
+new_s3.txt
+old_s3.txt
+errors.txt
+**/*.log
+**/__pycache__
+**/*.pyc
+**/node_modules
+sorahost
+
+# Local overrides of bundled presets (users mount their own at run time)
+preset/AozoraEpub3.ini
+preset/custom_chuki_tag.txt
+
+# Secrets, credential exports and local deployment configuration
+.env
+**/.env
+.env.*
+**/.env.*
+**/.dev.vars
+worker_entry/.deploy-secrets-*
+.sorahost.json
+narou_login_export.yaml
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*

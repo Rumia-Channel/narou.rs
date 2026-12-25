@@ -594,6 +594,17 @@ pub fn narou_root_exists() -> bool {
 }
 
 pub(crate) fn find_narou_root() -> Result<PathBuf> {
+    #[cfg(feature = "native-runtime")]
+    if let Some(root) = crate::server_profile::library_root() {
+        return if root.join(".narou").exists() {
+            Ok(root)
+        } else {
+            Err(NarouError::Database(format!(
+                ".narou directory not found under NAROU_RS_LIBRARY ({})",
+                root.display()
+            )))
+        };
+    }
     let mut current = std::env::current_dir()?;
     loop {
         if current.join(".narou").exists() {
@@ -609,6 +620,13 @@ pub(crate) fn find_narou_root() -> Result<PathBuf> {
 
 /// narou.rb prefers a library-local `.narousetting` directory when present.
 pub(crate) fn global_setting_dir(root: &Path) -> PathBuf {
+    #[cfg(feature = "native-runtime")]
+    if let Ok(configured) = std::env::var("NAROU_RS_CONFIG_DIR") {
+        let configured = configured.trim();
+        if !configured.is_empty() {
+            return PathBuf::from(configured);
+        }
+    }
     let local = root.join(".narousetting");
     if local.is_dir() { local } else { dirs_home().join(".narousetting") }
 }

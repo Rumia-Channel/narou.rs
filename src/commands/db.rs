@@ -39,9 +39,23 @@ pub enum DbAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Cloudflare D1 のエクスポート (SQLite / SQL ダンプ) を現在のライブラリの SQLite へ移行します。
+    MigrateD1 {
+        /// D1 エクスポートの SQLite ファイルまたは `wrangler d1 export` の SQL ダンプ。
+        input: String,
+        /// 変更内容を確認するのみで、対象ライブラリを変更しません。
+        #[arg(long)]
+        dry_run: bool,
+        /// 移行レポート (JSON) を書き出すファイル。
+        #[arg(long, value_name = "FILE")]
+        report: Option<String>,
+    },
 }
 
 pub fn cmd_db(action: DbAction) -> narou_rs::error::Result<()> {
+    if let DbAction::MigrateD1 { input, dry_run, report } = action {
+        return cmd_migrate_d1(input, dry_run, report);
+    }
     // Every action operates on the live handle; this also triggers the
     // legacy import on first run.
     narou_rs::db::init_database()?;
@@ -51,7 +65,31 @@ pub fn cmd_db(action: DbAction) -> narou_rs::error::Result<()> {
         DbAction::Vacuum => cmd_vacuum(),
         DbAction::RepairFreeze { dry_run } => cmd_repair_freeze(dry_run),
         DbAction::RepairSections { targets, dry_run } => cmd_repair_sections(&targets, dry_run),
+        DbAction::MigrateD1 { .. } => unreachable!("handled above without opening the legacy database"),
     }
+}
+
+fn cmd_migrate_d1(
+    input: String,
+    dry_run: bool,
+    report: Option<String>,
+) -> narou_rs::error::Result<()> {
+    let report_data = narou_rs::native::d1_migration::migrate_d1(
+        std::path::Path::new(&input),
+        dry_run,
+    )?;
+    if let Some(path) = report {
+        let path = std::path::PathBuf::from(path);
+        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+        narou_rs::native::d1_migration::write_report_file(&report_data, &path)?;
+        print!("{}", report_data.render_summary());
+        println!("report: {}", path.display());
+    } else {
+        print!("{}", report_data.render_summary());
+    }
+    Ok(())
 }
 
 fn cmd_verify() -> narou_rs::error::Result<()> {

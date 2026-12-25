@@ -27,6 +27,36 @@ struct WebAddress {
 pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: bool) {
     use narou_rs::web;
 
+    let runtime_profile = match narou_rs::server_profile::validate_runtime() {
+        Ok(profile) => profile,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::exit(1);
+        }
+    };
+    let no_browser = no_browser || runtime_profile == narou_rs::server_profile::RuntimeProfile::Server;
+
+    // Server/container first boot: create a usable library without asking
+    // questions. Existing libraries are never moved or rewritten here.
+    if runtime_profile == narou_rs::server_profile::RuntimeProfile::Server
+        && !narou_rs::db::narou_root_exists()
+    {
+        if let Err(error) = super::init::cmd_init(None, None) {
+            eprintln!("Error initializing library: {error}");
+            std::process::exit(1);
+        }
+        let root = narou_rs::server_profile::library_root()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        if let Err(error) = narou_rs::native::sqlite::state::write_mode(
+            &root.join(".narou"),
+            narou_rs::native::sqlite::state::StorageMode::Sqlite,
+        ) {
+            eprintln!("Error enabling SQLite storage: {error}");
+            std::process::exit(1);
+        }
+    }
+
     #[cfg(not(windows))]
     if hide_console {
         eprintln!("warning: --hide-console は現在 Windows のみ対応です。通常モードで起動します。");
@@ -34,6 +64,16 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
 
     if let Err(e) = narou_rs::db::init_database() {
         eprintln!("Error initializing database: {}", e);
+        std::process::exit(1);
+    }
+    if runtime_profile == narou_rs::server_profile::RuntimeProfile::Server
+        && let Ok(inventory) = Inventory::with_default_root()
+        && narou_rs::native::sqlite::state::read_mode(&inventory.root_dir().join(".narou"))
+            != narou_rs::native::sqlite::state::StorageMode::Sqlite
+    {
+        eprintln!(
+            "Error: server profile requires SQLite storage. Migrate this library to SQLite first (or use local profile)."
+        );
         std::process::exit(1);
     }
     // Recover interrupted transfer publication before bootstrap readers or tasks.
@@ -144,6 +184,22 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
                 std::process::exit(1);
             }
         };
+    if runtime_profile == narou_rs::server_profile::RuntimeProfile::Server {
+        // Headless/server restart: the old process may have died with jobs in
+        // the persisted running section. Requeue those once (same job id) so
+        // completed work is reused and duplicate ids are not created. Local
+        // keeps the existing manual "resume unfinished tasks" prompt.
+        match queue.activate_restorable_tasks() {
+            Ok(count) if count > 0 => {
+                eprintln!("Recovered {count} unfinished job(s) from the persisted queue");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("Error recovering persisted jobs: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let restorable_tasks_available = Arc::new(AtomicBool::new(queue.has_restorable_tasks()));
     let restore_prompt_pending = Arc::new(AtomicBool::new(queue.restore_prompt_pending()));
     let running_jobs = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -315,9 +371,10 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
         }
     }
 
-    // Graceful shutdown on Ctrl+C so the ports are properly released
+    // Graceful shutdown on SIGTERM / SIGINT so the ports are properly released
     let shutdown_signal = async {
-        tokio::signal::ctrl_c().await.ok();
+        wait_for_shutdown_signal().await;
+        narou_rs::web::health::mark_not_ready();
         eprintln!();
     };
 
@@ -327,10 +384,12 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
         }
         _ => None,
     };
+    narou_rs::web::health::mark_ready();
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal)
         .await
         .unwrap();
+    narou_rs::web::prepare_process_shutdown(&app_state).await;
     for worker_task in worker_tasks {
         worker_task.abort();
     }
@@ -342,6 +401,33 @@ pub async fn run_web_server(port: Option<u16>, no_browser: bool, hide_console: b
     body_repair_task.abort();
     settings_watch.abort();
     narou_rs::web::pid_file::remove_server_pid_file();
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        let mut interrupt = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = async {
+                if let Some(interrupt) = interrupt.as_mut() {
+                    interrupt.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn fill_general_all_no_in_database() -> Result<(), String> {
@@ -395,8 +481,14 @@ fn resolve_web_address(user_port: Option<u16>) -> Result<WebAddress, String> {
     let inventory = Inventory::with_default_root().map_err(|e| e.to_string())?;
     let mut global_setting: HashMap<String, Value> =
         settings_store::load_with_inventory(&inventory, SettingScope::Global).unwrap_or_default();
-    let host = normalize_bind_host(yaml_string(global_setting.get("server-bind")));
+    let host = normalize_bind_host(
+        narou_rs::server_profile::bind_host_override()
+            .or_else(|| yaml_string(global_setting.get("server-bind"))),
+    );
+    let environment_port = narou_rs::server_profile::port_override().map_err(|e| e.to_string())?;
     let port = if let Some(port) = user_port {
+        port
+    } else if let Some(port) = environment_port {
         port
     } else if let Some(port) = yaml_u16(global_setting.get("server-port")) {
         port
@@ -410,9 +502,13 @@ fn resolve_web_address(user_port: Option<u16>) -> Result<WebAddress, String> {
     // `server-ws-port`: 未設定は従来どおり server-port + 1。0 を指定すると
     // 併設リスナーを作らない (本体ポートの `/ws` で受ける)。SORAHOST のように
     // 前段が port + 1 を使うプラットフォーム向け。
-    let ws_port = match yaml_u16(global_setting.get("server-ws-port")) {
+    let configured_ws_port = narou_rs::server_profile::ws_port_override()
+        .map_err(|e| e.to_string())?
+        .or_else(|| yaml_u16(global_setting.get("server-ws-port")));
+    let ws_port = match configured_ws_port {
         Some(0) => None,
         Some(value) => Some(value),
+        None if narou_rs::server_profile::is_server() => None,
         None => Some(
             port.checked_add(1)
                 .ok_or_else(|| "server-port + 1 が不正な値になります".to_string())?,

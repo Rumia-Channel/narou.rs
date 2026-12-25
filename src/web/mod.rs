@@ -8,6 +8,7 @@ pub mod feature_tour;
 pub mod favorite_tags;
 pub mod frontend;
 pub mod global_settings;
+pub mod health;
 pub mod hidden;
 pub mod virtual_novels;
 pub mod jobs;
@@ -382,6 +383,38 @@ pub(crate) fn origin_allowed_for_ports(
     authority_matches_state(origin, state, expected_ports, true)
 }
 
+/// Public origin (`scheme://host`) for URLs embedded in API responses, such as
+/// the browser EPUB plan engine asset URLs. The Host header is always
+/// validated by `request_host_allowed`. Behind the explicit reverse-proxy
+/// mode, `X-Forwarded-Proto` (first token, http/https) supplies the public
+/// scheme; `X-Forwarded-Host` is never trusted because the accepted Host
+/// allow-list is enforced on the Host header itself. Without reverse-proxy
+/// mode the plain native listener is HTTP and Host is used verbatim.
+pub(crate) fn public_request_origin(headers: &HeaderMap, state: &AppState) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|host| !host.is_empty() && !host.contains(['/', ' ', '\t', '\r', '\n']))
+        .unwrap_or_default();
+    if host.is_empty() {
+        return String::new();
+    }
+    let scheme = if state.server_security.read().reverse_proxy_mode {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|value| value.eq_ignore_ascii_case("https") || value.eq_ignore_ascii_case("http"))
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_else(|| "http".to_string())
+    } else {
+        "http".to_string()
+    };
+    format!("{scheme}://{host}")
+}
+
 pub(crate) fn internal_control_token_matches(headers: &HeaderMap, state: &AppState) -> bool {
     let Some(actual) = headers
         .get(INTERNAL_CONTROL_HEADER)
@@ -608,6 +641,9 @@ pub fn create_router(state: AppState) -> Router {
         .route("/", get(frontend::index))
         .route("/ws", get(push::ws_handler_with_app_state))
         .route("/assets/{*path}", get(frontend::asset))
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .route("/version", get(health::version))
         .route("/api/novels/count", get(novels::novels_count))
         // 外部公開 API (読み取り専用)。Bearer トークンで認証する。
         .route("/api/v1", get(external::api_index))
@@ -890,6 +926,12 @@ pub fn create_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Stop running child jobs and persist the queue before the HTTP server
+/// finishes shutting down (SIGTERM / SIGINT / /api/shutdown).
+pub async fn prepare_process_shutdown(state: &AppState) {
+    jobs::prepare_process_shutdown(state).await;
+}
+
 /// クリックジャッキング・MIME スニッフィング対策の共通ヘッダ。
 ///
 /// `Origin` ガードは同一オリジンからのリクエストを許可するため、外部ページに
@@ -976,6 +1018,9 @@ pub(crate) fn is_external_api_path(path: &str) -> bool {
 /// 静的なページと埋め込みアセットはデータを持たないので素通しする。
 /// データを返す API・WebSocket・ダウンロードだけを保護する。
 pub(crate) fn is_ui_auth_protected_path(path: &str) -> bool {
+    if matches!(path, "/healthz" | "/readyz" | "/version") {
+        return false;
+    }
     if path.starts_with("/assets/") {
         return false;
     }
@@ -1075,6 +1120,14 @@ async fn basic_auth_middleware(
     request: axum::extract::Request,
     next: middleware::Next,
 ) -> Response {
+    // 運用監視用の軽量エンドポイントは無認証で参照できる。データや秘密情報は
+    // 返さない (Docker/Podman HEALTHCHECK, systemd, 前段ロードバランサ用)。
+    if matches!(
+        request.uri().path(),
+        "/healthz" | "/readyz" | "/version"
+    ) {
+        return next.run(request).await;
+    }
     // 外部公開 API は Bearer トークンで認証するため、WEB サーバ全体の
     // Basic 認証とは分離する (外部の機械が UI の資格情報を持たずに
     // 使える)。
@@ -1870,5 +1923,66 @@ mod tests {
             "0.0.0.0",
             &state.server_security.read().clone()
         ));
+    }
+    #[test]
+    fn public_request_origin_uses_host_and_trusted_forwarded_proto_only() {
+        use axum::http::header;
+        let state = test_state();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("127.0.0.1:8080"),
+        );
+        // Direct listener: plain HTTP; forwarded headers are ignored.
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("https"),
+        );
+        assert_eq!(
+            super::public_request_origin(&headers, &state),
+            "http://127.0.0.1:8080"
+        );
+        // Explicit reverse-proxy mode trusts only X-Forwarded-Proto; the Host
+        // header (already validated by the accepted-host allow-list) supplies
+        // the public host. X-Forwarded-Host is never trusted.
+        state.server_security.write().reverse_proxy_mode = true;
+        headers.insert(
+            "x-forwarded-host",
+            axum::http::HeaderValue::from_static("evil.example"),
+        );
+        assert_eq!(
+            super::public_request_origin(&headers, &state),
+            "https://127.0.0.1:8080"
+        );
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("https, http"),
+        );
+        assert_eq!(
+            super::public_request_origin(&headers, &state),
+            "https://127.0.0.1:8080"
+        );
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("javascript"),
+        );
+        assert_eq!(
+            super::public_request_origin(&headers, &state),
+            "http://127.0.0.1:8080"
+        );
+        headers.insert(
+            header::HOST,
+            axum::http::HeaderValue::from_static("books.example"),
+        );
+        headers.insert(
+            "x-forwarded-proto",
+            axum::http::HeaderValue::from_static("https"),
+        );
+        assert_eq!(
+            super::public_request_origin(&headers, &state),
+            "https://books.example"
+        );
+        headers.remove(header::HOST);
+        assert_eq!(super::public_request_origin(&headers, &state), "");
     }
 }

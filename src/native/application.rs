@@ -33,13 +33,18 @@ pub fn non_external_console_target() -> &'static str {
 /// ([`STORAGE_RESTART_REQUIRED_NOTE`])。
 pub const STORAGE_RESTART_SETTING_NAMES: &[&str] = &[
     "sqlite.mirror-files",
+    "server-profile",
     "s3.asset-backend",
+    "s3.content-backend",
     "s3.endpoint",
     "s3.bucket",
     "s3.region",
     "s3.prefix",
     "s3.access-key-id",
     "s3.secret-access-key",
+    "s3.timeout-seconds",
+    "s3.max-retries",
+    "s3.max-connections",
 ];
 
 /// 保存先の構成が変わったときの再起動要求メッセージ (コンソール/UI 共通)。
