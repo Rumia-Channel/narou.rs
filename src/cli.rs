@@ -350,6 +350,9 @@ fn is_terminal_stdin() -> bool {
 }
 
 #[cfg(test)]
+#[allow(unknown_lints, clippy::items_after_test_module)]
+// The CLI command definitions follow the pre-existing test module in this
+// legacy layout file; moving them would create a large formatting-only diff.
 mod tests {
     use super::*;
     use std::collections::HashMap;
