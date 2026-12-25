@@ -1,0 +1,31 @@
+# Rootless Podman Quadlet example for narou.rs Native Server.
+# Install as ~/.config/containers/systemd/narou-rs.container and run:
+#   systemctl --user daemon-reload && systemctl --user start narou-rs
+# Put secrets in /srv/narou/narou.env (0600) or a secret manager/EnvironmentFile.
+[Unit]
+Description=narou.rs Native Server
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/rumia-channel/narou-rs:stable
+ContainerName=narou-rs
+PublishPort=127.0.0.1:8080:8080
+Volume=/srv/narou/data:/data:Z
+Volume=/srv/narou/config:/config:Z
+Volume=/srv/narou/cache:/cache:Z
+EnvironmentFile=/srv/narou/narou.env
+ReadOnly=true
+Tmpfs=/tmp:rw,size=256m,mode=1777
+# Adjust to leave room for Dantalian / Audio Processor / cloudflared:
+MemoryHigh=350M
+MemoryMax=450M
+CPUQuota=150%
+PidsLimit=256
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=45
+
+[Install]
+WantedBy=default.target
