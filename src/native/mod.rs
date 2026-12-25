@@ -25,6 +25,7 @@ pub mod sqlite;
 pub mod application;
 pub mod object_store;
 pub mod browser_epub_plan;
+pub mod d1_migration;
 pub mod s3;
 pub mod s3_content;
 pub mod section_repair;
