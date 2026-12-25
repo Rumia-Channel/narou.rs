@@ -1,15 +1,17 @@
 # ブラウザ EPUB 変換 API / WASM ABI (実装済み)
 
 日付: 2026-12-23
-状態: **narou.rs 側実装済み (全ソースレーン対応・schema 3)** (Worker の plan API + GPL epub_wasm 成果物)。
+状態: **narou.rs 側実装済み (全ソースレーン対応・schema 3)** (Worker の plan API + Native Server の S3 コンテンツバックエンド plan API + GPL epub_wasm 成果物)。
 Dantalian 側の組み込み手順は [dantalian-worker-handoff.md](dantalian-worker-handoff.md) を参照。
 
 ## 1. 概要
 
 Worker が変換計画 (plan) と短命の presigned S3 GET URL を返し、利用者の
 ブラウザが AozoraEpub3_Lite + narou.rs 本文コンバーター (wasm) で EPUB を生成する。
-Worker は出力 EPUB の生成も入力バイトの中継も行わない。Native サーバーは
-unsupported_platform を返す (既存の Worker EPUB へフォールバック)。
+Worker は出力 EPUB の生成も入力バイトの中継も行わない。Native サーバーも
+S3 コンテンツバックエンド構成では同じ schema 3 plan を返し、ブラウザが
+presigned S3 GET から直接入力を取得する (サーバーはバイトを中継しない)。
+ローカル (非 S3) 保存の Native は従来どおり `unsupported_platform` を返す。
 
 **cached converted_text (`novel.txt`) は任意の高速経路であり、前提ではない。**
 Worker の EPUB 生成と同じ全ソースレーンを plan/wasm が扱う:
@@ -46,7 +48,8 @@ S3 入力の presigned URL を含める。wasm は各セクション YAML を取
   `browser_epub_disabled` を返し、入力の presign も engine 参照も行わない。
   各クライアントは従来の Worker EPUB 取得へフォールバックする。
 - plan は設定を毎回 fresh に読む (30秒キャッシュ越しに読まない) ため、保存直後
-  から挙動が切り替わる。Native の plan API は元々 unsupported_platform。
+  から挙動が切り替わる。Native の plan API も毎回 fresh に読み、false のときは
+  S3 presign も engine 参照も行わず `browser_epub_disabled` を返す。
 - Dantalian 側の `narou.browser_epub` はクライアント側のオプトイン設定で、
   narou.rs の convert.browser-epub とは独立。両方有効なときだけ使う。
 - グローバル設定のデフォルト表示のため、`default_global_setting_value` で
@@ -62,11 +65,30 @@ S3 入力の presigned URL を含める。wasm は各セクション YAML を取
 | GET/HEAD /api/v2/novels/{id}/browser-epub/plan | 同上 | なし | 外部 API v2 |
 | GET/HEAD /api/read/v1/novels/{id}/browser-epub/plan | 既存 UI セッション/Access 認証 | 既存の external-api.allowed-origins による credentialed CORS (GET/HEAD、Range のみ preflight 許可) | Dantalian 等ブラウザ連携用 |
 
-Native でも同じ 3 ルートを認証込みで登録するが、200 で
-{"schema_version":3,"supported":false,"fallback_reason":"unsupported_platform"}
-を返す。認証失敗は既存どおり 401/403。不正な ID は 400。存在しない作品は
-Worker では 404。応答はすべて Cache-Control: no-store。許可 Origin の
-preflight は既存の read API と同じ。
+Native でも同じ 3 ルートを認証込みで登録し、Worker と同じ schema 3 plan を
+返す (認証失敗は既存どおり 401/403、不正な ID は 400、存在しない作品は 404)。
+応答はすべて Cache-Control: no-store、HEAD は GET と同じヘッダで body なし。
+許可 Origin の preflight は既存の read API と同じ。
+
+Native のフォールバック理由:
+
+- `convert.browser-epub=false` (fresh 読出し): `browser_epub_disabled`
+- 非 GPL ビルド (`--features lite` なし): S3 構成なら `engine_unavailable`
+- ローカル (非 S3) 保存: `unsupported_platform`
+- S3 コンテンツバックエンド (`s3.content-backend=s3`、環境変数
+  `NAROU_RS_CONTENT_BACKEND=s3`): cached converted_text レーン、通常 source
+  レーン、独自 EPUB 順、バーチャル小説 (schema 3 metadata-only plan) を提供。
+  入力が S3 に無い/非 S3 参照/欠落/世代不一致/挿絵上限の場合は Worker と同じ
+  `s3_unavailable` / `text_not_s3` / `sections_not_s3` /
+  `illustrations_not_s3` / `section_missing` / `section_changed` /
+  `toc_missing` / `virtual_not_supported` / `illustration_limit` を返す。
+- S3 presign は `NativeStores::presigned_input_resolved` が解決する
+  (transfer 参照 → content_objects → Native remote marker → 挿絵/直接キー)。
+  通常挿絵は S3 pool/legacy レイアウトを probe して署名する。Native plan は
+  読み取り専用で、Worker の virtual manifest S3 キャッシュは書き込まない。
+- 逆プロキシ配下では `server-reverse-proxy.enable=true` のときだけ
+  `X-Forwarded-Proto` を scheme に採用し、Host は許可リスト検証済みの
+  Host ヘッダを使う (`X-Forwarded-Host` は信頼しない)。
 
 Dantalian ブラウザは既存の connection.api_base (= {narou.url}/api/read/v1) を
 使い、credentials: "include", cache: "no-store", referrerPolicy: "no-referrer"
@@ -229,8 +251,10 @@ Bearer トークンでアクセスできる (v1/v2 は従来どおり CORS を�
   Access-Control-Allow-Origin: * で配信する (manifest/license/source は
   no-store、?v=build_id 付き loader/wasm は immutable)。標準の非GPL Native
   ビルドはこの artifact を一切埋め込まず、/assets/epub-wasm/* は 404。
-  Native の plan API は引き続き unsupported_platform (presigned S3 を発行しない)
-  だが、GPL 版の成果物同梱は local-build --gpl / GPL release zip / GPL Linux
+  Native の plan API は lite ビルドで埋め込み manifest の build_id /
+  abi_version=2 / schema_version=3 / loader_sha256 / wasm_sha256 を engine に載せる。
+  非 GPL ビルドは S3 構成でも engine_unavailable を返す (presigned S3 を発行しない)。
+  GPL 版の成果物同梱は local-build --gpl / GPL release zip / GPL Linux
   workflow で NAROU_RS_REQUIRE_EPUB_ARTIFACTS=1 により fail-closed 検証される。
   package-release.ps1 は -Variant GPL のとき -EpubArtifactsManifest を必須にする。
 - ブラウザ実装は loader JS を (1) 同一 origin にホスト/ベンダーするか、
@@ -278,6 +302,18 @@ wasm が全 staged key を `staged_delete` する）。入力 `key` は staged �
 
 ## 6. 実装・検証
 
+- Native plan builder: `src/native/browser_epub_plan.rs`
+  (`build_plan_response`, `plan_response_for_web`, cached / normal source /
+  virtual metadata / discovery lanes) が `NativeStores::presigned_input_resolved`
+  と `application::virtual_book` を再利用する。`web/external.rs` の
+  `/api/v1`・`/api/v2` と `web/read_api.rs` の `/api/read/v1` が同じ
+  ビルダーを呼び、認証・CORS は既存ミドルウェアのまま。engine は
+  `web::frontend::EPUB_ARTIFACT_MANIFEST` から解決する。
+  回帰テスト: `tests/native_browser_epub_plan.rs` (DTO / engine URL / GPL
+  manifest 配信) と `src/native/browser_epub_plan.rs` の単体テスト
+  (cached / source / 独自順 / virtual schema 3 / 構造化フォールバック)、
+  `src/web/external.rs` のルートテスト (401/403/400/404、HEAD、CORS、
+  fresh toggle、Local fallback)。
 - 通常ソース/cached plan builder: `worker_entry/src/epub_stream.rs`
   （`browser_epub_plan_response`, `resolve_text_input`,
   `resolve_illustration_inputs`, `probe`, `options`, `cached_lane_eligible`）。
