@@ -409,7 +409,10 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::Scenario 2: default external bind requires Basic auth (NAROU_WEB_USER/NAROU_WEB_PASSWORD)"
-          port=18080
+          # Publish the same port number the server binds internally: Host
+          # validation intentionally requires the matching port (a host-only
+          # 18080 mapping would be rejected as Invalid Host before auth).
+          port=8080
           docker run -d --name "${auth_name}" \
             --read-only \
             -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" -v "${tvol}:/tmp" \
