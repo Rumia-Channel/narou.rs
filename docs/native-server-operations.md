@@ -258,10 +258,13 @@ journalctl --user -u narou-rs -f
 - **SIGTERM / Graceful Shutdown**: `Containerfile` は `STOPSIGNAL SIGTERM`、
   実行形式 CMD で `narou_rs` が PID 1 として動作します。SIGTERM を受けると新規
   受付を止め、実行中の子ジョブを終了・キュー保存し、HTTP の graceful shutdown を
-  行って終了します。サンプルは `[Service]` に `Restart=on-failure`、
-  `RestartSec=5`、`TimeoutStopSec=60` を設定し、Podman の既定停止タイムアウト
-  (10 秒) で早く SIGKILL されないよう `[Container]` に `StopTimeout=60` を
-  明示しています。実際の長時間処理や残存接続に合わせて調整してください。
+  行って終了します。サンプルは `[Container]` に `StopTimeout=60` (Podman が
+  コンテナの終了を待つ時間。未指定時の既定は 10 秒)、`[Service]` に
+  `Restart=on-failure`、`RestartSec=5`、`TimeoutStopSec=90` を設定しています。
+  `TimeoutStopSec` は systemd がユニット停止処理全体を待つ時間なので、
+  Podman の停止処理が途中で強制終了されないよう **`StopTimeout` より十分長く**
+  取ります (サンプルでは 30 秒の差)。実際の長時間処理や残存接続に合わせて
+  `StopTimeout` を増やす場合は `TimeoutStopSec` も連動して調整してください。
 - SIGKILL 後の次回起動では、server プロファイルが永続化された running ジョブを
   同じ job ID のまま再キューします。
 - ログは stdout / stderr (journald / `podman logs`)。`NAROU_RS_LOG_LEVEL` で量を

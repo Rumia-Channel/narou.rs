@@ -33,14 +33,16 @@ ReadOnlyTmpfs=false
 # AutoUpdate=registry
 # Optional process-count limit (this belongs in [Container], not [Service]):
 # PidsLimit=256
-# Podman's default stop timeout is 10s; give the app the same 60s window as
-# systemd's TimeoutStopSec so active requests/jobs can finish gracefully.
+# Podman waits up to 60s for the container to stop (default is 10s).
+# Keep systemd's outer timeout longer so systemd does not terminate Podman's
+# stop handling before Podman's own timeout/SIGKILL path completes.
 StopTimeout=60
 
 [Service]
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=60
+# systemd waits up to 90s (> StopTimeout=60) for Podman's stop/cleanup.
+TimeoutStopSec=90
 # Optional resource limits (these belong in [Service], not [Container]).
 # They are tuning examples only, not required defaults. They are upper bounds,
 # not reservations; overly strict limits can cause OOM kills or CPU starvation.

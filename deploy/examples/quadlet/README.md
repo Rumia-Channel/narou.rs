@@ -141,10 +141,15 @@ Update は既定で無効です。有効にする場合は `narou-rs.container` 
   監視するものではありません。必要に応じて別途 `/readyz` を監視してください
   (S3 へ毎回アクセスする監視は避け、readiness は起動済み・SQLite 構成の確認に
   使います)。
-- `TimeoutStopSec=60` と `RestartSec=5` は初期推奨値です。narou.rs は SIGTERM で
-  新規受付を止め、実行中の子ジョブを終了・キュー保存し、HTTP の graceful shutdown
-  を行って終了します。長時間の変換や接続が残る環境では `TimeoutStopSec` と
-  Podman の `StopTimeout` (コンテナ停止待ち。未指定は Podman 既定の 10 秒) を
-  実際の処理時間に合わせて調整してください。Podman が待ち時間を超えると
-  SIGKILL します。次回起動時、server プロファイルは running だったジョブを
-  同じ job ID で再キューします。
+- 停止待ちは `[Container] StopTimeout=60` (Podman がコンテナの終了を待つ時間) と
+  `[Service] TimeoutStopSec=90` (systemd がユニット停止処理全体を待つ時間) を
+  初期推奨値とし、`RestartSec=5` と併せて使います。`TimeoutStopSec` は必ず
+  `StopTimeout` より長く取り、Podman の停止処理 (タイムアウト時の SIGKILL 後の
+  コンテナ削除・Volume 後始末を含む) が systemd に途中で打ち切られないよう余裕を
+  確保してください。サンプルでは `TimeoutStopSec` を `StopTimeout` より 30 秒
+  長くしています。narou.rs は SIGTERM で新規受付を止め、実行中の子ジョブを終了・
+  キュー保存し、HTTP の graceful shutdown を行って終了します。長時間の変換や接続が
+  残る環境で `StopTimeout` を増やす場合は、`TimeoutStopSec` もそれより長く
+  調整してください。`StopTimeout` 未指定時の Podman 既定値は 10 秒で、Podman が
+  待ち時間を超えるとコンテナへ SIGKILL します。次回起動時、server プロファイルは
+  running だったジョブを同じ job ID で再キューします。

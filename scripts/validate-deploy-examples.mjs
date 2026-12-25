@@ -13,6 +13,35 @@ const activeLines = (text) =>
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith("#") && !line.startsWith(";"));
+const parseSections = (text) => {
+  const sections = new Map();
+  let current = "";
+  for (const line of activeLines(text)) {
+    const header = /^\[([^\]]+)\]$/.exec(line);
+    if (header) {
+      current = header[1];
+      if (!sections.has(current)) sections.set(current, []);
+      continue;
+    }
+    if (!sections.has(current)) sections.set(current, []);
+    sections.get(current).push(line);
+  }
+  return sections;
+};
+const positiveIntegerOption = (sections, section, key) => {
+  const prefix = key + "=";
+  const entries = (sections.get(section) ?? []).filter((line) => line.startsWith(prefix));
+  if (entries.length !== 1) {
+    fail(`[${section}] ${key} must appear exactly once`);
+    return null;
+  }
+  const raw = entries[0].slice(prefix.length);
+  if (!/^[0-9]+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw) <= 0) {
+    fail(`[${section}] ${key} must be a positive integer (got ${raw})`);
+    return null;
+  }
+  return Number(raw);
+};
 
 const required = [
   "deploy/examples/quadlet/narou-rs.container",
@@ -57,7 +86,7 @@ if (existsSync(join(root, "deploy/examples/quadlet/narou-rs.container"))) {
     "StopTimeout=60",
     "Restart=on-failure",
     "RestartSec=5",
-    "TimeoutStopSec=60",
+    "TimeoutStopSec=90",
   ]) {
     if (!has(line)) fail("narou-rs.container is missing active line: " + line);
   }
@@ -79,8 +108,16 @@ if (existsSync(join(root, "deploy/examples/quadlet/narou-rs.container"))) {
   if (!/^\[Service\][\s\S]*?^Restart=on-failure$/m.test(unit)) {
     fail("Restart=on-failure must be in [Service]");
   }
-  if (!/^\[Service\][\s\S]*?^TimeoutStopSec=60$/m.test(unit)) {
-    fail("TimeoutStopSec=60 must be in [Service]");
+  if (!/^\[Service\][\s\S]*?^TimeoutStopSec=90$/m.test(unit)) {
+    fail("TimeoutStopSec=90 must be in [Service]");
+  }
+  const sections = parseSections(unit);
+  const stopTimeout = positiveIntegerOption(sections, "Container", "StopTimeout");
+  const timeoutStopSec = positiveIntegerOption(sections, "Service", "TimeoutStopSec");
+  if (stopTimeout !== null && timeoutStopSec !== null && stopTimeout >= timeoutStopSec) {
+    fail(
+      `[Container] StopTimeout (${stopTimeout}) must be shorter than [Service] TimeoutStopSec (${timeoutStopSec}) so systemd does not terminate Podman's stop handling early`
+    );
   }
 }
 
