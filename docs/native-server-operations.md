@@ -247,10 +247,14 @@ journalctl --user -u narou-rs -f
   検知せず、実際の S3 操作時の構造化エラー・ログで検知します (S3 障害で既存 DB や
   ローカル制御は壊しません)。
 - **HEALTHCHECK の責務**: `Containerfile` の `HEALTHCHECK` は OCI ランタイムの
-  コンテナ状態確認用に `curl` で `/healthz` を叩きます。Quadlet サンプルは同じ
-  チェックを重複定義しません。systemd の `Restart=on-failure` はプロセスの終了を
-  監視するもので、HTTP の健康状態による自動再起動は行いません。必要なら監視基盤
-  から `/readyz` を低頻度で確認してください (S3 への問い合わせは発生しません)。
+  コンテナ状態確認用に `curl` で `/healthz` を叩きます。ただし **Podman の
+  OCI 形式ビルドは `HEALTHCHECK` を保存せず警告して無視**します (rootless
+  Podman 6.2.1 で確認)。Docker 形式のイメージや Docker ランタイムでは利用
+  できますが、Podman + Quadlet では healthcheck 設定の有無に依存しません。
+  Quadlet サンプルは同じチェックを重複定義しません。systemd の
+  `Restart=on-failure` はプロセスの終了を監視するもので、HTTP の健康状態による
+  自動再起動は行いません。必要なら監視基盤から `/readyz` を低頻度で確認してください
+  (S3 への問い合わせは発生しません)。
 - **SIGTERM / Graceful Shutdown**: `Containerfile` は `STOPSIGNAL SIGTERM`、
   実行形式 CMD で `narou_rs` が PID 1 として動作します。SIGTERM を受けると新規
   受付を止め、実行中の子ジョブを終了・キュー保存し、HTTP の graceful shutdown を

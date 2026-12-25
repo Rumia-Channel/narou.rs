@@ -130,6 +130,12 @@ Update は既定で無効です。有効にする場合は `narou-rs.container` 
 
 - イメージの `HEALTHCHECK` は `/healthz` を `curl` で確認します。
   `/healthz` は DB/S3 に触れない liveness 用の軽量応答です。
+- **Podman の OCI 形式ビルドでは HEALTHCHECK が保存されません**: rootless
+  Podman 6.2.1 の既定 `podman build` (OCI 形式) は `HEALTHCHECK is not supported
+  for OCI image format and will be ignored` と警告し、イメージに healthcheck を
+  記録しません。Docker / Docker 形式でビルドしたイメージや GHCR の配布イメージ
+  では healthcheck 設定を利用できますが、Podman ではイメージ形式と実行環境に
+  依存するため、このサンプルは Podman healthcheck の存在を前提にしません。
 - このサンプルは Quadlet 側に同等の healthcheck を重複定義しません。
   systemd の `Restart=on-failure` はプロセス終了を監視し、HTTP の健康状態を
   監視するものではありません。必要に応じて別途 `/readyz` を監視してください
