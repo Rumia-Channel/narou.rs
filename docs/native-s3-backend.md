@@ -10,8 +10,8 @@ Native Server では **SQLite をメタデータ/制御の正本**、**S3 互換
 S3 に保存したオブジェクトを、キー・prefix・エンコード・圧縮形式・ID・
 リビジョン・ハッシュ・DB 参照を変更せずにそのまま利用することを最優先とする。
 
-- バケットは Wasabi を第一対象とするが、S3 互換 API (MinIO / AWS S3 / R2 等)
-  で動作する。Wasabi 固有のコードパスは持たない。署名は SigV4、URL は path-style。
+- S3 互換 API (Wasabi / MinIO / AWS S3 / R2 等) で動作する。特定プロバイダ固有の
+  コードパスやバケット・ドメインへの固定依存は持たない。署名は SigV4、URL は path-style。
 - 既存オブジェクトの再アップロード、キー変更、再圧縮は行わない。
 - 孤立オブジェクトの自動削除・移行前データの書き換えは行わない。
 - 設定が欠けたまま S3 バックエンドを選ぶと起動/操作を失敗させる (fail-closed)。
@@ -26,12 +26,14 @@ S3 に保存したオブジェクトを、キー・prefix・エンコード・�
 |---|---|---|---|
 | `s3.content-backend` | `NAROU_RS_CONTENT_BACKEND` | local: `sqlite` / server: `s3` | 本文・変換素材等の保存先。`sqlite` / `s3`。 |
 | `s3.asset-backend` | `NAROU_RS_ASSET_BACKEND` | local: `local` / server: `s3` | 挿絵 (うごイラ含む) の保存先。既存の意味は維持。 |
-| `s3.endpoint` | `S3_ENDPOINT` | — | `https://s3.ap-northeast-1.wasabisys.com` 等。query/fragment 不可。 |
+| `s3.endpoint` | `S3_ENDPOINT` | — | 利用する S3 互換サービスの URL (例: `https://s3.example.com`)。query/fragment 不可。 |
 | `s3.region` | `S3_REGION` | — | SigV4 署名リージョン。 |
 | `s3.bucket` | `S3_BUCKET` | — | バケット名。 |
 | `s3.prefix` | `S3_PREFIX` | 空 | バケット内のデプロイ prefix (例: `narou/library`)。 |
 | `s3.access-key-id` | `S3_ACCESS_KEY_ID` | — | アクセスキー ID。 |
 | `s3.secret-access-key` | `S3_SECRET_ACCESS_KEY` | — | シークレットキー。 |
+| (ファイル指定) | `S3_ACCESS_KEY_ID_FILE` | — | アクセスキー ID をファイルから読む。直接の環境変数が設定されていればそちらが優先。 |
+| (ファイル指定) | `S3_SECRET_ACCESS_KEY_FILE` | — | シークレットキーをファイルから読む。直接の環境変数が設定されていればそちらが優先。 |
 | `s3.timeout-seconds` | `NAROU_RS_S3_TIMEOUT_SECONDS` | 60 | 1 リクエストのタイムアウト。 |
 | `s3.max-retries` | `NAROU_RS_S3_MAX_RETRIES` | 3 | 一時失敗 (転送失敗/429/5xx 等) の上限付き再試行。 |
 | `s3.max-connections` | `NAROU_RS_S3_MAX_CONNECTIONS` | 4 | 同時接続上限。 |
@@ -39,6 +41,13 @@ S3 に保存したオブジェクトを、キー・prefix・エンコード・�
 既存の local 設定は `s3.asset-backend=local` のまま (既定) で、S3 を使わない。
 既存 SORAHOST 等の「挿絵だけ S3」構成は `s3.asset-backend=s3` +
 `s3.content-backend=sqlite` のまま維持できる。
+
+S3 資格情報の解決順は「local_setting → 直接の環境変数 → `*_FILE`」です。
+`*_FILE` は前後の空白・改行を除いた内容を 1 つの値として読み、最大 16 KiB です。
+ファイルが読めない・空・過大な場合は起動/操作を fail-closed で失敗させ、ローカル
+保存へ黙ってフォールバックしません。エラーにはファイル内容や秘密情報を含めません。
+資格情報の取り扱い例は [`narou-rs.env.example`](../deploy/examples/quadlet/narou-rs.env.example)
+を参照してください。
 
 ## 3. 既存 Worker とのオブジェクト互換
 

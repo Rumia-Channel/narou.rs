@@ -26,12 +26,12 @@
 | `vX.Y.Z` (プッシュされたタグ名) | `v*` または数字で始まるリリースタグの push で、全ゲート成功後、かつタグが `Cargo.toml` のバージョンと一致する場合にのみ更新 | リリース版。`+` は `-` に置換して OCI タグとして有効な形にする (例: `v0.7.6+build.1` → `v0.7.6-build.1`) |
 | `sha-<short>` | 成功したすべての非 PR push (`develop` / `main` / バージョンタグ) | コミット SHA の先頭 7 桁による不変な識別子。全ゲート成功後にのみ作成 |
 
-- **`latest` タグはありません**。本番は `stable` または固定のバージョンタグ / digest を使用してください。
+- **`latest` タグはありません**。通常運用では `stable` または固定のバージョンタグ / digest を使用してください。
 - **`pull_request` では一切 push しません**。PR はイメージをローカルにビルドしてスモークテストするだけで、GHCR へのログインも行いません。fork PR も同様です。
 - **`workflow_dispatch` (手動実行) も push しません**。両アーキテクチャをビルド・スモークテストして終了します。手動で公開したい場合は、該当コミットを `develop` / `main` へ push するか、バージョンタグを push してください (既存タグの再実行は GitHub の「Re-run jobs」を使う)。
 - **`stable` と GitHub Release の関係**: `main` はリリース検証済みのコミットだけが入るブランチで、`stable` はその `main` への push 時に全 CI が green の場合だけ更新されます。GitHub Release の成果物 (Windows 署名付き zip など) は `.github/workflows/release.yml` がバージョンタグ push で作成・検証します。コンテナの `vX.Y.Z` タグは同じバージョンタグ push を契機にし、`release.yml` と同じ「タグ = `Cargo.toml` の version」検証を行いますが、`release.yml` の完了を待つ `workflow_run` 連携は行いません。リリース資産と完全に同一のコミットを固定したい場合は、リリースコミットの full SHA を `sha-<short>` または digest で指定してください。
 - `sha-<short>` は同じコミットに対する複数のタグ (`stable` と `sha-...`、`vX.Y.Z` と `sha-...` など) が同じマニフェストを指します。
-- レジストリ内でタグは書き換わり得ます (`stable` / `develop`)。本番の再現性が必要なら digest で固定してください。
+- レジストリ内でタグは書き換わり得ます (`stable` / `develop`)。再現性が必要なら digest で固定してください。
 
 ### 2.1 タグの決定規則 (実装)
 
@@ -60,7 +60,7 @@ printf '%s' "$GHCR_TOKEN" | podman login ghcr.io -u <github-user> --password-std
 # または Podman の認証ファイル / credential helper を使う
 ```
 
-`GITHUB_TOKEN` は GitHub Actions の実行内だけで有効です。ローカルや VPS では使用しないでください。最初の公開後にパッケージが private のままなら、GitHub の Package settings で visibility を public に変更するか、pull 側でログインしてください。
+`GITHUB_TOKEN` は GitHub Actions の実行内だけで有効です。ローカル環境やコンテナホストでは使用しないでください。最初の公開後にパッケージが private のままなら、GitHub の Package settings で visibility を public に変更するか、pull 側でログインしてください。
 
 ### 3.2 pull とプラットフォーム
 
@@ -83,7 +83,7 @@ docker buildx imagetools inspect ghcr.io/rumia-channel/narou-rs:stable
 podman manifest inspect docker://ghcr.io/rumia-channel/narou-rs:stable
 ```
 
-出力に `Platform: linux/amd64` と `Platform: linux/arm64` の両方が含まれ、それぞれの digest が表示されればマルチアーキテクチャ取得の準備ができています。本番ではマニフェストの digest (`ghcr.io/rumia-channel/narou-rs@sha256:...`) を記録して固定できます。
+出力に `Platform: linux/amd64` と `Platform: linux/arm64` の両方が含まれ、それぞれの digest が表示されればマルチアーキテクチャ取得の準備ができています。再現性が必要な環境ではマニフェストの digest (`ghcr.io/rumia-channel/narou-rs@sha256:...`) を記録して固定できます。
 
 ### 3.3 ラベルとバージョンの確認
 
@@ -171,7 +171,7 @@ PR のパスフィルタは `Containerfile`、`.dockerignore`、このワーク�
    ```
 
    `cross-arch-smoke` ジョブが green であることも確認します。
-5. VPS の更新は新しいタグ/digest を pull してコンテナを作り直します。ロールバックは以前のバージョンタグまたは digest を指定します。DB マイグレーション前のバックアップは [バックアップとリストア](backup-restore.md) を参照してください。
+5. コンテナホストの更新は新しいタグ/digest を pull してコンテナを作り直します。ロールバックは以前のバージョンタグまたは digest を指定しますが、DB マイグレーション後の DB はイメージと一緒には戻りません。更新前のバックアップと DB 復旧は [バックアップとリストア](backup-restore.md) を参照してください。Podman Auto Update の任意設定は [Quadlet サンプル README](../deploy/examples/quadlet/README.md) を参照してください。
 
 ## 6. トラブルシューティング
 

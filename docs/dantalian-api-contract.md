@@ -55,7 +55,7 @@
 2. `supported: true` なら engine の manifest/loader/wasm を `build_id` 付き URL で
    取得し、`loader_sha256`/`wasm_sha256` と manifest を照合する。不一致なら
    従来 EPUB へフォールバックする。
-3. plan の `inputs` は S3 presigned URL からブラウザが直接取得する (VPS を
+3. plan の `inputs` は S3 presigned URL からブラウザが直接取得する (Native Server を
    バイト中継に使わない)。`credentials: "omit"`。expires_at 切れ/403 は plan を
    再取得し、同じ `novel.revision` なら再試行する。
 4. `supported: false` / 404 / 5xx / 非 JSON / CORS 失敗 / 検証失敗は従来の

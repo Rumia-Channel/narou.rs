@@ -1,0 +1,8 @@
+# Sample rootless Podman volume for narou.rs persistent configuration (/config).
+# Copy alongside narou-rs.container into ~/.config/containers/systemd/.
+# Holds global_setting.yaml (NAROU_RS_CONFIG_DIR=/config).
+[Unit]
+Description=narou.rs configuration volume
+
+[Volume]
+Driver=local
