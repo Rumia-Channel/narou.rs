@@ -101,12 +101,29 @@ pub fn init() {
 }
 
 pub fn init_tracing(no_color: bool) {
-    let _ = tracing_subscriber::fmt()
+    use tracing_subscriber::filter::LevelFilter;
+    let level = crate::server_profile::log_level()
+        .ok()
+        .flatten()
+        .and_then(|value| match value.as_str() {
+            "error" => Some(LevelFilter::ERROR),
+            "warn" => Some(LevelFilter::WARN),
+            "info" => Some(LevelFilter::INFO),
+            "debug" => Some(LevelFilter::DEBUG),
+            "trace" => Some(LevelFilter::TRACE),
+            "off" => Some(LevelFilter::OFF),
+            _ => None,
+        });
+    let builder = tracing_subscriber::fmt()
         .with_target(false)
         .with_ansi(!no_color)
         .without_time()
-        .with_writer(|| TracingWriter)
-        .try_init();
+        .with_writer(|| TracingWriter);
+    if let Some(level) = level {
+        let _ = builder.with_max_level(level).try_init();
+    } else {
+        let _ = builder.try_init();
+    }
 }
 
 pub fn without_logging<F, R>(f: F) -> R

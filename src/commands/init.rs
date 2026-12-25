@@ -5,7 +5,8 @@ use narou_rs::error::Result;
 use narou_rs::setting_core::SettingScope;
 
 pub fn cmd_init(aozora_path: Option<&str>, line_height: Option<f64>) -> Result<()> {
-    let cwd = std::env::current_dir()?;
+    let cwd = narou_rs::server_profile::library_root()
+        .unwrap_or(std::env::current_dir()?);
     let already_root = find_existing_narou_root(&cwd);
     let root = already_root.clone().unwrap_or(cwd);
 
