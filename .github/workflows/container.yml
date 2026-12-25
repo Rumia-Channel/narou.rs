@@ -140,6 +140,8 @@ jobs:
           echo "::warning::cargo fmt --all -- --check reports ${count} diff hunks in pre-existing code (advisory only; added and previously-clean modified Rust files are gated strictly above)."
           printf '%s\n' "${out}" | grep '^Diff in ' | head -n 15 || true
           exit 0
+      - name: Validate generic deployment examples
+        run: node scripts/validate-deploy-examples.mjs
 
   clippy:
     name: Clippy (all targets, all features)
@@ -164,14 +166,27 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           key: container-rust
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Build transfer and GPL browser EPUB WASM artifacts
+        run: |
+          node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
+          node scripts/build-epub-wasm.mjs --install-bindgen
       - name: Run workspace tests
         env:
           # Enable glibc heap checks so corrupted memory aborts loudly (same as platform.yml).
           MALLOC_CHECK_: "3"
           MALLOC_PERTURB_: "165"
+          # Workspace feature unification enables lite in native tests; require
+          # the artifacts build.rs embeds instead of silently emitting None.
+          NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+          NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
         run: cargo test --workspace --all-targets --no-fail-fast
 
   worker-compat:
@@ -305,15 +320,16 @@ jobs:
           fail_name="narou-smoke-failclosed-${suffix}"
           s3_name="narou-smoke-s3-${suffix}"
           password="$(openssl rand -hex 16)"
-          dvol="${name}-data"; cvol="${name}-config"; kvol="${name}-cache"
+          dvol="${name}-data"; cvol="${name}-config"; kvol="${name}-cache"; tvol="${name}-tmp"
           cleanup() {
             docker rm -f "${name}" "${auth_name}" "${fail_name}" "${s3_name}" >/dev/null 2>&1 || true
-            docker volume rm "${dvol}" "${cvol}" "${kvol}" >/dev/null 2>&1 || true
+            docker volume rm "${dvol}" "${cvol}" "${kvol}" "${tvol}" >/dev/null 2>&1 || true
           }
           trap cleanup EXIT
           docker volume create "${dvol}" >/dev/null
           docker volume create "${cvol}" >/dev/null
           docker volume create "${kvol}" >/dev/null
+          docker volume create "${tvol}" >/dev/null
 
           echo "::group::Image configuration"
           user="$(docker image inspect --format '{{.Config.User}}' "${IMAGE}")"
@@ -354,7 +370,7 @@ jobs:
 
           echo "::group::Scenario 1: zero-secret loopback server (server profile, local storage)"
           docker run -d --name "${name}" \
-            -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" \
+            -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" -v "${tvol}:/tmp" \
             -e NAROU_RS_BIND=127.0.0.1 \
             -e NAROU_RS_CONTENT_BACKEND=sqlite \
             -e NAROU_RS_ASSET_BACKEND=local \
@@ -379,16 +395,16 @@ jobs:
             code="$(docker exec "${name}" curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080${asset}")"
             test "${code}" = "200" || { echo "${asset} returned HTTP ${code}" >&2; exit 1; }
           done
-          # Data on all three volumes survives a graceful SIGTERM stop and restart.
-          docker exec "${name}" sh -ec 'printf keep > /data/library/smoke-persist.txt && printf keep > /config/smoke-persist.txt && printf keep > /cache/smoke-persist.txt'
-          docker stop -t 25 "${name}" >/dev/null
+          # Data and temporary files on all four volumes survive a graceful SIGTERM stop and restart.
+          docker exec "${name}" sh -ec 'printf keep > /data/library/smoke-persist.txt && printf keep > /config/smoke-persist.txt && printf keep > /cache/smoke-persist.txt && printf keep > /tmp/smoke-persist.txt'
+          docker stop -t 60 "${name}" >/dev/null
           stop_code="$(docker inspect --format '{{.State.ExitCode}}' "${name}")"
           echo "graceful stop exit code: ${stop_code}"
           if [ "${stop_code}" != "0" ]; then docker logs "${name}" 2>&1 | tail -n 40 >&2 || true; echo "expected graceful SIGTERM shutdown to exit 0, got ${stop_code}" >&2; exit 1; fi
           docker start "${name}" >/dev/null
           wait_ready_exec "${name}"
-          docker exec "${name}" sh -ec 'test "$(cat /data/library/smoke-persist.txt)" = keep && test "$(cat /config/smoke-persist.txt)" = keep && test "$(cat /cache/smoke-persist.txt)" = keep'
-          docker stop -t 25 "${name}" >/dev/null
+          docker exec "${name}" sh -ec 'test "$(cat /data/library/smoke-persist.txt)" = keep && test "$(cat /config/smoke-persist.txt)" = keep && test "$(cat /cache/smoke-persist.txt)" = keep && test "$(cat /tmp/smoke-persist.txt)" = keep'
+          docker stop -t 60 "${name}" >/dev/null
           docker rm "${name}" >/dev/null
           echo "::endgroup::"
 
@@ -396,7 +412,7 @@ jobs:
           port=18080
           docker run -d --name "${auth_name}" \
             --read-only \
-            -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" \
+            -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" -v "${tvol}:/tmp" \
             -p "127.0.0.1:${port}:8080" \
             -e NAROU_RS_CONTENT_BACKEND=sqlite \
             -e NAROU_RS_ASSET_BACKEND=local \
@@ -425,7 +441,8 @@ jobs:
           test "${code}" = "401" || { echo "expected HTTP 401 for unauthenticated /, got ${code}" >&2; exit 1; }
           code="$(curl -sS --noproxy '*' -u "smoke:${password}" -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/")"
           test "${code}" = "200" || { echo "expected HTTP 200 for Basic-authenticated /, got ${code}" >&2; exit 1; }
-          docker stop -t 25 "${auth_name}" >/dev/null
+          docker exec "${auth_name}" sh -ec 'printf tmp-ok > /tmp/readonly-write.txt && test "$(cat /tmp/readonly-write.txt)" = tmp-ok'
+          docker stop -t 60 "${auth_name}" >/dev/null
           docker rm "${auth_name}" >/dev/null
           echo "::endgroup::"
 
@@ -606,5 +623,5 @@ jobs:
           VERSION_JSON="$(curl -fsS --noproxy '*' http://127.0.0.1:18081/version)" python3 -c 'import json,os; d=json.loads(os.environ["VERSION_JSON"]); assert d.get("os")=="linux", d; assert d.get("profile")=="server", d; assert d.get("build_variant")=="gpl", d; assert d.get("arch") in ("aarch64","arm64"), d'
           code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/)"
           test "${code}" = "401" || { echo "expected HTTP 401 for unauthenticated / on arm64 image, got ${code}" >&2; exit 1; }
-          docker stop -t 25 "${name}" >/dev/null
+          docker stop -t 60 "${name}" >/dev/null
           echo "Emulated arm64 smoke test passed."
