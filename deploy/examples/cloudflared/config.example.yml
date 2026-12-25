@@ -1,0 +1,21 @@
+# Optional Cloudflare Tunnel ingress example. Not required by narou.rs.
+# Copy to your tunnel configuration directory and replace placeholders.
+#
+# If cloudflared runs on the host (or with host networking), 127.0.0.1 reaches
+# the published loopback port:
+tunnel: <TUNNEL_UUID>
+credentials-file: /etc/cloudflared/<TUNNEL_UUID>.json
+ingress:
+  - hostname: narou.example.com
+    service: http://127.0.0.1:8080
+  - service: http_status:404
+#
+# If cloudflared runs in a separate container on the same Podman network as
+# narou.rs, 127.0.0.1 refers to the cloudflared container itself. Attach both
+# containers to the same network and use the container name instead:
+#   - hostname: narou.example.com
+#     service: http://narou-rs:8080
+#
+# Protect the hostname with Cloudflare Access (or an equivalent authenticating
+# proxy). Keep narou.rs Host validation enabled and configure accepted hosts
+# explicitly in narou.rs global settings.

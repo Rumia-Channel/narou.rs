@@ -14,6 +14,7 @@
 - **既定ビルド**: **GPL 版** (`VARIANT=gpl`、`--features lite`)。AozoraEpub3_Lite (GPL-3.0-only) とブラウザ EPUB 変換用 WASM (`/assets/epub-wasm/*`) を同梱し、Web UI・転送用 WASM (`/assets/transfer/*`) もバイナリへ埋め込みます。
 - **通常版 (非 GPL)**: `--build-arg VARIANT=standard` でビルド可能。GPL エンジンを組み込まず、ブラウザ EPUB 変換は利用できません。
 - **シークレットは焼き込まない**: Basic 認証パスワード、S3 キー、`NAROU_RS_LOGIN_KEY` などは実行時に環境変数・ファイル・secret で渡します。
+- **本リポジトリの範囲**: このイメージと汎用実行例を配布します。本番の Quadlet、ネットワーク、Volume 構成、監視、自動更新ポリシー、他サービスとの統合は利用者または別のインフラ管理リポジトリの責務です。以下の `/srv/narou` やポート・Volume 名は説明用の例であり、固定の配置先ではありません。
 
 ### 1.1 イメージの構成
 
@@ -115,6 +116,7 @@ podman build \
 podman volume create narou-data
 podman volume create narou-config
 podman volume create narou-cache
+podman volume create narou-tmp
 
 podman run -d --name narou-rs \
   --restart unless-stopped \
@@ -122,6 +124,7 @@ podman run -d --name narou-rs \
   -v narou-data:/data \
   -v narou-config:/config \
   -v narou-cache:/cache \
+  -v narou-tmp:/tmp \
   -e NAROU_RS_CONTENT_BACKEND=sqlite \
   -e NAROU_RS_ASSET_BACKEND=local \
   -e NAROU_WEB_USER=admin \
@@ -139,50 +142,52 @@ curl -fsS http://127.0.0.1:8080/version
 
 ブラウザで `http://127.0.0.1:8080/` を開き、`NAROU_WEB_USER` / `NAROU_WEB_PASSWORD` で Basic 認証します。イメージの既定 bind は `0.0.0.0` ですが、ホスト公開を `127.0.0.1` に限定しているため LAN 外からは届きません。`-p 8080:8080` で全インターフェースへ公開する場合は、必ず TLS 終端のリバースプロキシ / Cloudflare Tunnel + Access と Basic 認証を併用してください ([運用ガイド §4](native-server-operations.md#4-認証リバースプロキシcloudflare-access))。
 
-### 3.2 本番構成 (S3 + Basic 認証 + read-only rootfs)
+### 3.2 S3 + Basic 認証 + read-only rootfs の構成例 (汎用)
 
-`.env.example` を元に `/srv/narou/narou.env` (権限 0600) を作り、S3 接続情報と `NAROU_WEB_USER` / `NAROU_WEB_PASSWORD` (または後述のパスワードファイル) を設定します。`NAROU_RS_PROFILE=server` の既定では、S3 設定が欠けたまま起動すると fail-closed で終了します。
+[`deploy/examples/quadlet/narou-rs.env.example`](../deploy/examples/quadlet/narou-rs.env.example) を元に `/srv/narou/narou.env` (権限 0600) を作り、S3 接続情報と `NAROU_WEB_USER` / `NAROU_WEB_PASSWORD` (または後述のパスワードファイル / `*_FILE`) を設定します。`NAROU_RS_PROFILE=server` の既定では、S3 設定が欠けたまま起動すると fail-closed で終了します。値は利用者の環境に置き換えてください。
 
 ```sh
 # rootless Podman の例。:U でバインド元をコンテナ内 UID 10001 相当へマップし、:Z で SELinux ラベルを付ける
+mkdir -p /srv/narou/data /srv/narou/config /srv/narou/cache /srv/narou/tmp
 podman run -d --name narou-rs \
   --restart unless-stopped \
   --read-only \
-  --tmpfs /tmp:rw,size=256m,mode=1777 \
+  --read-only-tmpfs=false \
   -p 127.0.0.1:8080:8080 \
   --env-file /srv/narou/narou.env \
   -v /srv/narou/data:/data:U,Z \
   -v /srv/narou/config:/config:U,Z \
   -v /srv/narou/cache:/cache:U,Z \
+  -v /srv/narou/tmp:/tmp:U,Z \
   ghcr.io/rumia-channel/narou-rs:stable
 ```
 
 ```sh
 # Docker (rootful) の例。バインド先は事前に UID/GID 10001 へ所有権を付ける
-sudo install -d -o 10001 -g 10001 -m 0750 /srv/narou/data /srv/narou/config /srv/narou/cache
+sudo install -d -o 10001 -g 10001 -m 0750 /srv/narou/data /srv/narou/config /srv/narou/cache /srv/narou/tmp
 docker run -d --name narou-rs \
   --restart unless-stopped \
   --read-only \
-  --tmpfs /tmp:rw,size=256m,mode=1777 \
   -p 127.0.0.1:8080:8080 \
   --env-file /srv/narou/narou.env \
   -v /srv/narou/data:/data \
   -v /srv/narou/config:/config \
   -v /srv/narou/cache:/cache \
+  -v /srv/narou/tmp:/tmp \
   ghcr.io/rumia-channel/narou-rs:stable
 ```
 
-- rootfs は read-only でも動作します (書き込み先は `/data` `/config` `/cache` と tmpfs の `/tmp` のみ)。systemd Quadlet の例は [運用ガイド §5](native-server-operations.md#5-systemd-quadlet-rootless-podman) を参照してください。
+- rootfs は read-only でも動作します (書き込み先は `/data` `/config` `/cache` `/tmp` の書き込み可能な Volume のみ)。`/tmp` はディスクベースの Volume を使い、256MiB 等の tmpfs は使わないでください (EPUB/ZIP、D1 移行、バックアップ等で溢れる可能性があります)。**Podman は `--read-only` 時に既定で `--read-only-tmpfs=true` として `/tmp` 等へ tmpfs を重ねる**ため、Podman では `--read-only-tmpfs=false` を明示して自動 tmpfs を止めます (Quadlet サンプルは `ReadOnlyTmpfs=false`)。systemd Quadlet の汎用サンプルは [deploy/examples/quadlet/README.md](../deploy/examples/quadlet/README.md) と [運用ガイド §5](native-server-operations.md#5-systemd-quadlet-rootless-podman) を参照してください。
 - パスワードをファイルで渡す場合は `NAROU_WEB_PASSWORD_FILE=/run/secrets/narou-web-password` を指定し、そのファイルをコンテナ内 UID 10001 が読める権限で read-only マウントします (Podman secret / Docker secret も利用可)。`NAROU_WEB_USER` は既定で `admin` です。
 - Cloudflare Tunnel + Access など認証済みリバースプロキシが前段にある場合のみ、`NAROU_ALLOW_NO_PASSWORD=1` で外部 bind の Basic 必須ガードを明示的に解除できます。Host 許可リストは緩みません (`server-add-accepted-hosts` / `server-reverse-proxy.enable` を設定)。
-- S3 の環境変数は `S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `S3_PREFIX` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` です。詳細と最小権限は [S3 バックエンド](native-s3-backend.md) / [`.env.example`](../.env.example) を参照してください。
+- S3 の環境変数は `S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `S3_PREFIX` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` で、資格情報は `S3_ACCESS_KEY_ID_FILE` / `S3_SECRET_ACCESS_KEY_FILE` でも指定できます。詳細と最小権限は [S3 バックエンド](native-s3-backend.md) / [`narou-rs.env.example`](../deploy/examples/quadlet/narou-rs.env.example) を参照してください。
 
 ### 3.3 rootless Podman のボリューム所有権
 
 イメージ内の実行ユーザーは UID/GID 10001 です。rootless Podman ではコンテナ内 UID 10001 がホストの subuid/subgid へマップされるため、ホスト側で通常ユーザーが作ったディレクトリをそのままバインドすると、コンテナから書き込めないことがあります。
 
-- **名前付きボリューム (推奨)**: `podman volume create` したボリュームはイメージのディレクトリ所有権を引き継ぐため、追加設定なしで `/data` `/config` `/cache` を利用できます。
-- **バインドマウント**: `-v /srv/narou/data:/data:U,Z` のように `:U` を付けると、Podman がバインド元の所有権をコンテナ内 UID 10001 相当へ再帰的に変更します。SELinux 無効環境では `:Z` は不要です。手動で合わせる場合は `podman unshare chown -R 10001:10001 /srv/narou/data /srv/narou/config /srv/narou/cache` を実行します。
+- **名前付きボリューム (推奨)**: `podman volume create` したボリュームはイメージのディレクトリ所有権を引き継ぐため、追加設定なしで `/data` `/config` `/cache` `/tmp` を利用できます。
+- **バインドマウント**: `-v /srv/narou/data:/data:U,Z` のように `:U` を付けると、Podman がバインド元の所有権をコンテナ内 UID 10001 相当へ再帰的に変更します。SELinux 無効環境では `:Z` は不要です。手動で合わせる場合は `podman unshare chown -R 10001:10001 /srv/narou/data /srv/narou/config /srv/narou/cache /srv/narou/tmp` を実行します。
 - Docker (rootful) ではバインド元を `chown -R 10001:10001` するか、名前付きボリューム (初回マウント時にイメージの所有権をコピー) を使ってください。
 - NFS / 共有ストレージ上で UID 所有権を変更できない場合は、名前付きボリュームを使うか、`podman` の `--userns=keep-id` 等で UID マッピングを調整してください。
 
@@ -193,7 +198,7 @@ docker run -d --name narou-rs \
 | `/data` (HOME) | `HOME=/data` | ライブラリの親。`/data/library/.narou/` (SQLite DB `db.sqlite`、WAL/SHM、設定、キュー、ログイン鍵)、`小説データ/`、`webnovel/` など。`narou_rs_backup` の出力先にも使える | 不可 |
 | `/config` | `NAROU_RS_CONFIG_DIR=/config` | グローバル設定 `global_setting.yaml` を直接置く | 不可 |
 | `/cache` | `NAROU_RS_CACHE_DIR=/cache` | 話別変換キャッシュなど。server プロファイルの既定上限は 512 MiB (`NAROU_RS_CACHE_MAX_BYTES` で変更可) | 可 (再生成される) |
-| `/tmp` | `TMPDIR=/tmp`、`NAROU_RS_TMP_DIR=/tmp` | 一時ファイル。`--tmpfs /tmp:rw,size=256m,mode=1777` でメモリ上の一時領域にできる | 可 |
+| `/tmp` | `TMPDIR=/tmp`、`NAROU_RS_TMP_DIR=/tmp` | 一時ファイル。**ディスクベースの Volume** をマウントする。256MiB 等の tmpfs は大容量 EPUB/ZIP、D1 移行、バックアップで不足し得る | 可 |
 
 `VOLUME ["/data", "/config", "/cache", "/tmp"]` を宣言しています。名前付きボリュームで `--rm` しない限りデータは残ります。`podman run --rm` では匿名ボリュームが消えるため、永続データは必ず名前付きボリュームかバインドマウントに置いてください。
 
@@ -244,6 +249,7 @@ podman exec narou-rs narou_rs db vacuum
 | `NAROU_WEB_PASSWORD_FILE` | パスワードを 1 行ファイルから読む (コンテナ内 UID 10001 が読めること) |
 | `NAROU_ALLOW_NO_PASSWORD` | `1` のときだけ外部 bind の Basic 必須ガードを解除。認証済みリバースプロキシ前段がある場合のみ |
 | `S3_ENDPOINT` / `S3_REGION` / `S3_BUCKET` / `S3_PREFIX` / `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | S3 互換ストレージ接続情報。server プロファイル既定の S3 バックエンドで必須 |
+| `S3_ACCESS_KEY_ID_FILE` / `S3_SECRET_ACCESS_KEY_FILE` | S3 資格情報をファイルから読む (直接の環境変数が優先。読取失敗は fail-closed) |
 | `NAROU_RS_CONTENT_BACKEND` | `sqlite` / `s3`。未設定の server プロファイルは `s3`。ローカル検証では `sqlite` |
 | `NAROU_RS_ASSET_BACKEND` | `local` / `s3`。未設定の server プロファイルは `s3`。ローカル検証では `local` |
 | `NAROU_RS_CACHE_MAX_BYTES` | 変換キャッシュ上限 (既定 `512MiB`) |
@@ -251,11 +257,11 @@ podman exec narou-rs narou_rs db vacuum
 | `NAROU_RS_DOWNLOAD_PARALLEL` / `NAROU_RS_CONVERT_PARALLEL` | 並列数 (server 既定 2 / 1) |
 | `NAROU_RS_LOG_LEVEL` | `error` / `warn` / `info` / `debug` / `trace` / `off` (既定 `info`) |
 | `NAROU_RS_LOGIN_KEY` | ログイン Cookie 暗号鍵 (base64)。未設定なら `.narou/login.key` を生成・使用 |
+| `NAROU_RS_EPUB_ENGINE` | サーバー側 EPUB 変換エンジンの一時上書き (`auto` / `lite` / `external`)。GPL イメージは `lite` を組み込む。ブラウザ EPUB 変換の有無はイメージのビルド変種 (GPL / 標準) で決まる |
 | `NAROU_RS_WS_PORT` | 併設 WebSocket リスナー。server は same-port (`/ws`)。`0` で強制無効 |
 | `TZ` | 例: `Asia/Tokyo` (`tzdata` 入り) |
-| `NAROU_RS_EPUB_ENGINE` | `lite` / `external` / `auto`。GPL イメージでは `lite` が利用可能 |
 
-その他の互換/容量設定 (`NAROU_RS_KEEP_TXT`, `NAROU_RS_SECTION_CACHE`, `NAROU_RS_MIRROR_FILES`, `NAROU_RS_LEGACY_YAML` など) は [`.env.example`](../.env.example) と [運用ガイド §3](native-server-operations.md#3-環境変数) を参照してください。
+その他の互換/容量設定 (`NAROU_RS_KEEP_TXT`, `NAROU_RS_SECTION_CACHE`, `NAROU_RS_MIRROR_FILES`, `NAROU_RS_LEGACY_YAML` など) は [`narou-rs.env.example`](../deploy/examples/quadlet/narou-rs.env.example) と [運用ガイド §3](native-server-operations.md#3-環境変数) を参照してください。CORS (`external-api.allowed-origins`) は環境変数ではなく保存されるグローバル設定です。
 
 ### 5.3 fail-closed な起動
 
@@ -274,8 +280,8 @@ podman exec narou-rs narou_rs db vacuum
 
 - 3 つとも Basic 認証・UI トークンの対象外ですが、Host 許可リストとセキュリティヘッダは維持し、`Cache-Control: no-store` を返します。`localhost` / `127.0.0.1` は常に許可されます。監視はトンネル内の loopback または許可ホストから行ってください。
 - イメージの `HEALTHCHECK` は `curl -fsS http://127.0.0.1:${NAROU_RS_PORT}/healthz` を 15 秒間隔・タイムアウト 5 秒・起動猶予 30 秒・リトライ 5 回で実行します。`NAROU_RS_PORT` を変えた場合は自動で追従しますが、`NAROU_RS_BIND` を `127.0.0.1` / `0.0.0.0` 以外の特定アドレスにした場合は `--health-cmd` や Compose の `healthcheck` で上書きしてください。
-- 状態確認: `docker inspect --format '{{.State.Health.Status}}' narou-rs` / `podman inspect --format '{{.State.Health.Status}}' narou-rs`。Podman + systemd Quadlet ではヘルスチェックを systemd に任せず、`curl -fsS http://127.0.0.1:8080/readyz` による外部監視を併用できます。
-- **SIGTERM**: `CMD ["narou_rs", "web", "--no-browser"]` の exec 形式なので `narou_rs` が PID 1 として SIGTERM を直接受け取ります。新規受付を止め、実行中のジョブを終了・保存し、pid ファイルを削除して終了します (終了コード 0)。`docker stop -t 25` / `podman stop -t 25`、systemd の `TimeoutStopSec=45` を推奨します。SIGKILL 後も次回起動時に running ジョブが同じ job ID で再キューされます (server プロファイル)。
+- 状態確認: `docker inspect --format '{{.State.Health.Status}}' narou-rs` / `podman inspect --format '{{.State.Health.Status}}' narou-rs`。イメージの `HEALTHCHECK` は OCI ランタイムのコンテナ状態確認用で、systemd のプロセス監視とは別です。Quadlet サンプルは同じ healthcheck を重複定義しません。`Restart=on-failure` はプロセス終了を監視しますが、HTTP の健康状態で自動再起動はしません。必要なら監視基盤から `/readyz` を低頻度で確認します (S3 へはアクセスしません)。
+- **SIGTERM / Graceful Shutdown**: `CMD ["narou_rs", "web", "--no-browser"]` の exec 形式なので `narou_rs` が PID 1 として SIGTERM を直接受け取ります。新規受付を止め、実行中のジョブを終了・保存し、HTTP の graceful shutdown を行って終了します (終了コード 0)。`docker stop -t 60` / `podman stop -t 60`、systemd の `TimeoutStopSec=60` と Quadlet の `StopTimeout=60` を初期値とし、長時間処理に合わせて調整してください。Podman の `StopTimeout` を省略した場合の既定は 10 秒で、超えると SIGKILL されます。SIGKILL 後も次回起動時に running ジョブが同じ job ID で再キューされます (server プロファイル)。
 - ログは stdout/stderr へ出ます (`podman logs` / `docker logs` / journald)。`NAROU_RS_LOG_LEVEL` で量を調整できます。
 
 ## 7. GPL 版と通常版 (非 GPL) の境界
@@ -297,8 +303,8 @@ podman exec narou-rs narou_rs db vacuum
 
 ## 8. 更新とバックアップ
 
-- **更新**: コンテナ内の自己更新は無効です。イメージを pull してコンテナを作り直します (`podman pull` → `podman rm -f narou-rs` → 同じボリュームで `podman run`)。`/data` `/config` `/cache` はイメージに含まれないため引き継がれます。
-- **ロールバック**: 以前のイメージタグまたは digest を指定して再作成します。DB マイグレーションを伴う更新の前には必ずバックアップを取得してください。
+- **更新**: コンテナ内の自己更新は無効です (`NAROU_RS_DISABLE_SELF_UPDATE=1` のまま)。イメージを pull してコンテナを作り直します (`podman pull` → `podman rm -f narou-rs` → 同じボリュームで `podman run`)。`/data` `/config` `/cache` `/tmp` の名前付き Volume はイメージに含まれないため引き継がれます。ホストの `podman-auto-update.timer` を使う自動更新は任意で、サンプルでは既定無効です (`AutoUpdate=registry` はコメント付き)。`podman auto-update --dry-run` / `podman auto-update` で確認・実行し、stable 追従かバージョンタグ/digest 固定かを選びます。詳細は [Quadlet サンプル README](../deploy/examples/quadlet/README.md) を参照してください。
+- **ロールバック**: 以前のイメージタグまたは digest を指定して再作成します。DB マイグレーションを伴う更新の前には必ずバックアップを取得してください。イメージを旧版へ戻しても、新しい版が変更した SQLite DB は自動的には戻りません。DB の復旧は [バックアップとリストア](backup-restore.md) の手順で別に行います。
 - **バックアップ**: §4.1 の `narou_rs_backup` に加え、`/config` (`global_setting.yaml`) と S3 側のオブジェクトを保護します。手順は [バックアップとリストア](backup-restore.md) を参照してください。
 - **キャッシュ**: `/cache` は失っても再生成されますが、削除中の読み取りが競合しないようコンテナ停止中に消すのが安全です。
 
@@ -323,8 +329,11 @@ podman exec narou-rs narou_rs db vacuum
 - `narou_rs_login` のブラウザ自動操作 (Chromium の DevTools) は、ブラウザの入っていないこのイメージ内では実行できません。Cookie 文字列の貼り付け/取り込みや、ブラウザのある端末で作ったエクスポートの `narou login import`、Web UI のログイン設定タブを利用してください。
 - イメージはマルチアーキテクチャ (linux/amd64, linux/arm64) のみを対象とし、Windows コンテナや 32bit ARM は対象外です。
 
-### 10.1 作成時点の検証状況 (2026-12-25)
+### 10.1 検証状況 (2026-12-25)
 
-- `.github/workflows/container.yml` は actionlint v1.7.10 と YAML パースに成功しています。
-- rootless Podman (`podman build --platform linux/amd64`) で、ベースイメージ取得 (`node:24-bookworm-slim`, `rust:1-bookworm`)、`Cargo.lock` から解決した `wasm-bindgen-cli 0.2.130` のインストール、`cargo fetch --locked` まで通過することを確認しました。フルイメージのビルド完了とコンテナのスモークテストは、この作成環境では時間の都合で CI 実行に委ねています (未完了)。
-- 実 GHCR への push、GitHub Actions 上でのワークフロー実行は未実施です (リポジトリへの push 後に検証されます)。
+- **静的検証**: `node scripts/validate-deploy-examples.mjs` が汎用サンプル 8 ファイルと旧パス不在を確認。`.github/workflows/container.yml` は actionlint v1.7.10 と YAML パースに成功。
+- **Quadlet 生成**: rootless Podman 6.2.1 の `quadlet -dryrun -user` で、サンプルの 4 Volume と `narou-rs.container` からユニット生成を確認。生成ユニットには `Volume=` 4 本、`--read-only`、`--read-only-tmpfs=false`、`--stop-timeout 60`、`127.0.0.1:8080:8080` が含まれた。任意の `AutoUpdate=registry` / `PidsLimit=256` / `MemoryHigh` / `MemoryMax` / `CPUQuota` を有効にした場合も生成成功 (`AutoUpdate` は `io.containers.autoupdate=registry` ラベル、`PidsLimit` は `--pids-limit 256`)。
+- **rootless Podman 実起動**: WSL 上の Podman 6.2.1 + systemd user で、サンプルを実際に配置して `systemctl --user start narou-rs` を実行。GHCR の直前ビルド amd64 イメージ (commit `c19b108c`、`sha256:e4d636f4c654803cd5cc160a2d795881337ebc63c8649de8fb695c0a821226ca`、S3 なしの SQLite ライブラリを Volume に事前作成) を使用した。`User=10001:10001`、`ReadonlyRootfs=true`、rootfs への書き込み拒否、`/data`・`/config`・`/cache`・`/tmp` が ext4 のディスク Volume であること、4 Volume への書き込みと停止・再起動後の永続化、`/healthz`・`/readyz`・`/version` の 200、Basic 認証の 401/200、`systemctl --user stop` での終了コード 0 と SIGTERM graceful shutdown を確認。`ReadOnlyTmpfs=false` を付けない初回試験では Podman 既定の自動 tmpfs が `/tmp` を覆ったため、サンプルに `ReadOnlyTmpfs=false` を追加して再確認した。Podman secret を `/run/secrets/` にマウントして読む `*_FILE` も同じ read-only 条件で確認した。
+- **初回起動 (現作業ツリー)**: この検証環境 (Windows) で現在のコードからビルドしたネイティブバイナリで、空ディレクトリ + `NAROU_RS_PROFILE=server` の初回起動を確認。`.narou`・`小説データ/`・`webnovel/`・`storage-backend=sqlite` を自動作成し、AozoraEpub3 の対話プロンプトで停止せず `/readyz` 200 まで到達。stdout/stderr に UI ブートストラップトークンは含まれなかった。Linux コンテナイメージでの未初期化ライブラリからの初回起動は、この作業ツリーのフルイメージを CI (`.github/workflows/container.yml`) でビルド・smoke 検証する (この環境では未実施)。
+- **テスト**: `cargo clippy --workspace --all-targets --all-features -- -D warnings` 成功。`server_profile` 9 件、`d1_to_sqlite_migration` 5 件、`native_browser_epub_plan` 4 件、`s3_server_backend` 8 件、`native::s3::tests` 11 件 (S3 資格情報 `*_FILE` の優先順位・空/欠損/過大ファイルの fail-closed を含む)、CLI 単体テスト 17 件が成功。
+- **未検証・範囲外**: 実 S3/Wasabi・実 D1・実 VPS・Cloudflare Tunnel/Access 実接続はこのリポジトリの検証範囲外。GHCR への push と Actions 上のフルビルドは push 後に CI で検証される。

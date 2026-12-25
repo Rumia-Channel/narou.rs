@@ -3,6 +3,13 @@
 日付: 2026-12-25  
 対象: Native Server (Linux VPS / Rootless Podman / systemd Quadlet) 対応
 
+> **責務の範囲 (追補)**: このリポジトリはアプリケーション、`Containerfile`、OCI
+> イメージ、GHCR 配布、環境変数仕様、汎用 Quadlet サンプル、アプリケーション固有の
+> 運用ドキュメントを管理します。本番の Quadlet、VPS 固有のリソース設定、本番
+> ネットワーク/Volume、Cloudflare Tunnel 本番設定、OS 設定、自動更新ポリシー、
+> バックアップスケジュール、監視、障害復旧、他アプリケーションとの統合構成は
+> 別のインフラ管理リポジトリまたは利用環境の責務であり、このリポジトリに含めません。
+
 ## 1. 調査結果 (現行コードの基準)
 
 - Native は既に `src/platform` の `ObjectStore` / `AssetStore` / `S3Store` / `SplitStore`、`src/native` の SQLite + FS ミラー、`src/web` の Axum Web UI / 外部 API / Read API を持つ。
@@ -16,7 +23,7 @@
   - `content_garbage` は未確定・置換済み S3 blob の期限付き台帳。
 - Native SQLite の schema は Worker D1 の共有テーブルを多く取り込んでいるが、`content_objects` / `content_garbage` / `content_deletions` / `legacy_object_retirements` と content 用トリガーが未移植。Native は `transfer_object_refs` を `backend='d1'` 専用として扱う箇所がある。
 - Browser EPUB Plan: DTO (`src/application/browser_epub.rs`) と Worker 実装 (`worker_entry/src/epub_stream.rs`, `browser_epub_source.rs`) は schema 3 / ABI 2 で完成している。調査時点の Native は `/api/read/v1/.../browser-epub/plan` と `/api/v1`・`/api/v2` が `unsupported_platform` を返していた (本書の作業で S3 バックエンド向け実装を追加済み。§2.3)。GPL ビルド (`--features lite`) は `target/epub-artifacts` を埋め込み、`/assets/epub-wasm/*` を配信可能。
-- ジョブ: Native は `.narou/queue.yaml` (`PersistentQueue`) と子プロセス実行、Web 起動時 recovery (`recover_startup`, `recover_removals`) を持つ。Worker は D1 job ledger + Queues + DO rate limiter で、単一 VPS にそのまま複製する必要はない。
+- ジョブ: Native は `.narou/queue.yaml` (`PersistentQueue`) と子プロセス実行、Web 起動時 recovery (`recover_startup`, `recover_removals`) を持つ。Worker は D1 job ledger + Queues + DO rate limiter で、単一 Native Server ホストにそのまま複製する必要はない。
 - 認証: Native Web UI は loopback の UI トークン、外部 bind 時の Basic 認証必須ガード、reverse proxy Host 許可リスト、CORS/API トークン、Read API、外部 API v1/v2、MCP を持つ。Cloudflare Access は前段で終端する。
 - ヘルスチェック: Worker は `/health/live`, `/health/ready` を持つ。Native には `/healthz`, `/readyz`, `/version` が無い。
 - コンテナ / GHCR: 現行リポジトリに Containerfile / container workflow は無い。SORAHOST 向け `sorahost/start.sh` は非推奨の別ホスト向けで、VPS 用の OCI 配布物は未整備。
@@ -44,7 +51,7 @@
 - 既存 Worker の plan 解決ロジック (cached converted text lane / source lane / virtual novel / 独自 EPUB 順) を Native の `NativeStores`・`NovelAccess`・`ConvertService` から解決できるようにする。
 - `/api/v1/novels/{id}/browser-epub/plan`, `/api/v2/novels/{id}/browser-epub/plan`, `/api/read/v1/novels/{id}/browser-epub/plan` を認証・CORS 既存規則のまま提供。
 - GPL 版 (`--features lite`) の埋め込み `target/epub-artifacts` を Native HTTP から `/assets/epub-wasm/{manifest.json,epub_wasm.js,epub_wasm_bg.wasm,LICENSE.md,SOURCE.txt}` で配信 (CORS/キャッシュヘッダは Worker と同等)。非 GPL ビルドは成果物を埋め込まず engine_unavailable / 404。
-- ブラウザは presigned S3 URL から直接入力を取得し、VPS はバイトを中継しない。Local storage は対象外 (unsupported_platform / fallback)。
+- ブラウザは presigned S3 URL から直接入力を取得し、Native Server はバイトを中継しない。Local storage は対象外 (unsupported_platform / fallback)。
 
 ### 2.4 ヘルスチェック / シャットダウン
 
@@ -66,7 +73,7 @@
 ### 2.7 コンテナ / CI / ドキュメント
 
 - `Containerfile` multi-stage (Rust builder → Debian stable-slim runtime)、非 root、CA 証明書、curl/wget、Web UI 資産・webnovel サイト定義・GPL 版 EPUB/WASM 成果物を同梱。`linux/amd64`, `linux/arm64`。
-- 永続化 `/data`, `/config`, `/cache`, `/tmp` を定義。`NAROU_RS_PROFILE=server`, `NAROU_RS_BIND=0.0.0.0`, `NAROU_RS_PORT=8080` 等の既定。
+- 永続化 `/data`, `/config`, `/cache`, `/tmp` を定義。`NAROU_RS_PROFILE=server`, `NAROU_RS_BIND=0.0.0.0`, `NAROU_RS_PORT=8080` 等の既定。汎用 Quadlet サンプルと環境変数サンプルは `deploy/examples/quadlet/` に置き、本番固有のネットワーク・リソース上限・Volume・自動更新は含めない。
 - `.github/workflows/container.yml` で fmt / clippy / Native tests / Worker 互換テスト / multi-arch build / container smoke (healthz/readyz/version) / GHCR push。PR から stable を出さない権限・タグ規則。
 - 運用手順・S3 設定・移行・バックアップ・比較・Dantalian 契約・推奨リソースを docs に追加。
 
@@ -90,5 +97,5 @@
 ## 5. 未検証・制約 (完了時に更新)
 
 - 実 Wasabi / 実 D1 本番データでの検証は行わない (資格情報・実データを持ち込まない)。ローカル S3 互換 fixture と合成 DB で検証する。
-- 実 VPS (KAGOYA) 上での RSS 測定・Cloudflare Tunnel/Access 実接続はこのリポジトリ作業範囲外。
-- Dantalian 側のブラウザ組み込み・設定変更は別リポジトリ側の作業。契約 (plan/engine/asset headers) は本リポジトリで固定する。
+- 実ホスト/VPS 上での RSS 測定、特定プロバイダの環境、Cloudflare Tunnel/Access の実接続はこのリポジトリの作業範囲外。
+- Dantalian は任意の外部クライアントであり、同一ホストへの同居を要件にしない。Dantalian 側のブラウザ組み込み・設定変更は別リポジトリ側の作業で、契約 (plan/engine/asset headers) は本リポジトリで固定する。

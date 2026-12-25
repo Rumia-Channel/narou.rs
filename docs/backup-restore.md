@@ -46,9 +46,10 @@ sqlite3 /data/library/.narou/db.sqlite "VACUUM INTO '/data/backups/db-$(date +%Y
 
 ## 4. S3 側の保護
 
-- Wasabi (または利用プロバイダ) のバージョニング/オブジェクトロック/別
-  リージョン複製等を有効化し、バケット単位の保全を取る。narou.rs は既存
-  オブジェクトを自動削除しないが、誤操作やプロバイダ障害に備える。
+- 利用している S3 互換プロバイダ (Wasabi / MinIO / AWS S3 / R2 など) の
+  バージョニング/オブジェクトロック/別リージョン複製等を有効化し、バケット単位の
+  保全を取る。narou.rs は既存オブジェクトを自動削除しないが、誤操作やプロバイダ
+  障害に備える。
 - オブジェクトキーは `content/<nonce>.bin`、挿絵プール
   `illustrations/<hash>.<ext>` など不変。復元してもパスを変えない。
 - 資格情報 (`S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY`) はバックアップ

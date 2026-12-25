@@ -3,7 +3,7 @@
 日付: 2026-12-25  
 関連: [Native Server 設計](native-server-vps.md) / [プラットフォーム抽象化](platform-abstraction.md) / [外部 API](external-api.md)
 
-| 機能 | Local (Native) | Native Server (VPS/Container) | Cloudflare Workers |
+| 機能 | Local (Native) | Native Server (Self-hosted/Container) | Cloudflare Workers |
 |---|---|---|---|
 | 実行プロファイル | `local` (既定) | `server` (`NAROU_RS_PROFILE=server`) | Worker ビルド自体 |
 | HTTP サーバー | Axum (既定 loopback) | Axum、ヘッドレス、コンテナ/Quadlet 向け | workerd Fetch ハンドラ |
@@ -21,15 +21,15 @@
 | 認証 | loopback UI token / Basic / Bearer / CORS | 同左 + 外部 bind の fail-closed、Cloudflare Access 前段 | Cloudflare Access + Bearer / Service Token |
 | D1 → SQLite 移行 | — | `narou_rs db migrate-d1` で移行可能 | — |
 | 自己更新 | あり (コンテナでは無効) | コンテナはイメージ更新 | Worker デプロイ |
-| 監視 | 従来どおり | `/healthz` `/readyz` `/version` + Docker HEALTHCHECK | `/health/live` `/health/ready` |
-| リレー | 任意 | 任意 (VPS 自身が直取得、リレー同居不要) | 必要に応じ VPS/自宅リレー |
+| 監視 | 従来どおり | `/healthz` `/readyz` `/version` + イメージ/コンテナの HEALTHCHECK | `/health/live` `/health/ready` |
+| リレー | 任意 | 任意 (Native Server 自身が直取得、リレー不要) | 必要に応じ外部リレー |
 | ライセンス境界 | 標準 (非 GPL) / `lite` (GPL) | 同左。イメージも GPL/標準を区別 | epub_wasm は GPL 成果物 |
 
 ## 互換性上の注意
 
 - Local の既定値・ファイル配置・CLI は変更しない。新設定は opt-in。
-- Server でも `/api/read/v1`・`/api/v1`・`/api/v2`・MCP・Dantalian 連携の
-  既存契約を維持する。Cloudflare 固有ヘッダを無条件に信用しない。
+- Server でも `/api/read/v1`・`/api/v1`・`/api/v2`・MCP と、任意の外部クライアント
+  向けの既存契約を維持する。Cloudflare 固有ヘッダを無条件に信用しない。
 - Worker から Server へ移す場合、D1 のデータを D1 export 経由で SQLite へ取り込み、
   S3 の既存オブジェクトはそのまま参照する。再ダウンロード・再アップロード・
   キー変更は不要。手順は [D1 → SQLite 移行](d1-to-sqlite-migration.md)。

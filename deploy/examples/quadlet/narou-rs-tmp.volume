@@ -1,0 +1,9 @@
+# Sample rootless Podman volume for narou.rs temporary files (/tmp).
+# Copy alongside narou-rs.container into ~/.config/containers/systemd/.
+# This is a disk-backed volume, not a memory-backed tmpfs: EPUB/ZIP generation,
+# D1 migration, backup and library extraction may exceed small memory tmpfs limits.
+[Unit]
+Description=narou.rs temporary files volume
+
+[Volume]
+Driver=local

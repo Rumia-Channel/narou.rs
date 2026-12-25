@@ -3,13 +3,15 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
-## 未リリース (develop) — Native Server / VPS 向け実行プロファイルと S3 正本バックエンド
+## 未リリース (develop) — Native Server 向け実行プロファイルと S3 正本バックエンド
 
 - Native に `server` 実行プロファイルを追加しました（`NAROU_RS_PROFILE=server` / `server-profile: server`）。ヘッドレスで起動し、空のライブラリは初回に自動作成、SQLite を管理 DB の標準とし、本文・挿絵・変換素材は S3 互換ストレージを正本にできます。従来の Local / Cloudflare Workers の既定と互換性は維持します。
 - Native の S3 コンテンツバックエンド (`s3.content-backend=s3` / `NAROU_RS_CONTENT_BACKEND=s3`) を追加しました。Cloudflare Workers が S3 に保存した既存の `content_objects` / `transfer_object_refs` / 挿絵プール / `content/<nonce>.bin` をキー・prefix・圧縮形式・ハッシュ・ID・参照関係を変えずに読みます。S3 転送のタイムアウト・上限付きリトライ・同時接続数も設定できます。
 - Native Server の `/api/v1/novels/{id}/browser-epub/plan`、`/api/v2/novels/{id}/browser-epub/plan`、`/api/read/v1/novels/{id}/browser-epub/plan` が Worker と同じ schema 3 / WASM ABI 2 のブラウザ EPUB 変換プランを返すようになりました。S3 の署名付き GET URL をブラウザへ直接渡し、GPL 版は既存の `/assets/epub-wasm/*` を配信します。S3 未使用の Local 構成は従来どおりサーバー側 EPUB / `unsupported_platform` にフォールバックします。
 - `narou_rs db migrate-d1 <input> [--dry-run] [--report FILE]` を追加しました。Cloudflare D1 の SQLite / SQL エクスポートから、作品 ID・タグ・履歴・設定・仮想小説・S3 参照を維持したまま Native SQLite へ移行し、未対応の Worker 専用テーブルや意味の異なる設定をレポートします。
 - 運用向けに `GET /healthz`、`GET /readyz`、`GET /version` を追加し、SIGTERM での graceful shutdown と server プロファイルでの未完了ジョブ復旧を行います。SQLite オンラインバックアップ（`narou_rs_backup`）・S3 設定・D1 移行・バックアップ/リストア・Dantalian API 契約・推奨リソースのドキュメントと、Multi-stage `Containerfile` / GHCR 配布 workflow を追加しました。
+- 汎用の自己ホスト向け Quadlet サンプルを `deploy/examples/quadlet/` に整理しました。`/data`・`/config`・`/cache`・`/tmp` を名前付き Volume にし、`/tmp` は 256MiB の tmpfs ではなくディスクベースにしています。Podman の `--read-only` が既定で作る自動 tmpfs を止める `ReadOnlyTmpfs=false` も設定し、`/tmp` が実際にディスク Volume になることを rootless Podman で確認しました。サンプルには特定ホスト向けのリソース上限や AutoUpdate を既定で入れず、任意設定と注意点をドキュメントに分けました。S3 資格情報は `S3_ACCESS_KEY_ID_FILE` / `S3_SECRET_ACCESS_KEY_FILE` でも読み込めます。
+- Native Server の初回起動で、未初期化ディレクトリの `web` が CLI のヘルプ表示に置き換えられてコンテナが終了する問題を修正しました。`server` プロファイルでは非対話で空ライブラリを初期化し、AozoraEpub3 の対話設定やブラウザ起動確認で待たず、UI ブートストラップトークンをログへ出力しません。コンテナ CI の native-tests に WASM artifact 構築、smoke に全 4 Volume の `/tmp` 書込み・永続化確認を追加し、workspace clippy の既存 lint も修正しました。
 
 ## v0.7.6 — GPL 版へのブラウザ EPUB エンジン同梱と全ソースのブラウザ変換
 
