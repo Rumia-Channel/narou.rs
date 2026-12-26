@@ -79,45 +79,16 @@ fn ensure_dot_narou_files(root: &Path) -> Result<usize> {
 }
 
 fn copy_bundled_webnovel_files(destination: &Path) -> Result<usize> {
-    let source = bundled_webnovel_dir();
-    let Some(source) = source else {
-        return Ok(0);
-    };
-
+    std::fs::create_dir_all(destination)?;
     let mut copied = 0usize;
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let path = entry.path();
-        let is_yaml = matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("yaml") | Some("yml")
-        );
-        if !is_yaml {
-            continue;
-        }
-        let filename = match path.file_name() {
-            Some(name) => name,
-            None => continue,
-        };
+    for (filename, yaml) in narou_rs::downloader::site_setting::bundled_site_yaml() {
         let target = destination.join(filename);
         if !target.exists() {
-            std::fs::copy(&path, &target)?;
+            std::fs::write(&target, yaml)?;
             copied += 1;
         }
     }
     Ok(copied)
-}
-
-fn bundled_webnovel_dir() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        candidates.push(parent.join("webnovel"));
-    }
-    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("webnovel"));
-
-    candidates.into_iter().find(|path| path.is_dir())
 }
 
 fn init_aozoraepub3_settings(
@@ -404,7 +375,34 @@ fn is_disallowed_aozora_path(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_dot_narou_files, rewrite_aozoraepub3_files, validate_aozoraepub3_path};
+    use super::{
+        copy_bundled_webnovel_files, ensure_dot_narou_files, rewrite_aozoraepub3_files,
+        validate_aozoraepub3_path,
+    };
+
+    #[test]
+    fn init_seeds_compiled_site_definitions_without_overwriting_existing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("webnovel");
+        std::fs::create_dir_all(&destination).unwrap();
+        let existing = "name: Custom\nversion: 0.1\n";
+        std::fs::write(destination.join("syosetu.org.yaml"), existing).unwrap();
+
+        let bundled = narou_rs::downloader::site_setting::bundled_site_yaml();
+        assert_eq!(
+            copy_bundled_webnovel_files(&destination).unwrap(),
+            bundled.len() - 1
+        );
+        for (name, yaml) in bundled {
+            let written = std::fs::read_to_string(destination.join(name)).unwrap();
+            if *name == "syosetu.org.yaml" {
+                assert_eq!(written, existing, "既存の利用者定義を上書きしない");
+            } else {
+                assert_eq!(written, *yaml, "{name} は埋め込み同梱定義から作る");
+            }
+        }
+        assert_eq!(copy_bundled_webnovel_files(&destination).unwrap(), 0);
+    }
 
     #[test]
     fn ensure_dot_narou_files_keeps_inventory_files_lazy() {
