@@ -18,6 +18,9 @@ env:
 jobs:
   fixture:
     name: Isolated deployed transfer regressions
+    # VPS + Rootless Podman 環境へ移行したため、Cloudflare 実環境を利用する
+    # Transfer Fixture (使い捨ての Workers / D1 / Tail Worker の作成・削除) を無効化する。
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 85
     environment:
@@ -81,7 +84,10 @@ jobs:
   cleanup:
     name: Guaranteed isolated resource cleanup
     needs: fixture
-    if: always() && needs.fixture.outputs.cleanup != ''
+    # fixture と同じく Cloudflare 実環境の disposable リソースを操作するため無効化する。
+    # 旧条件 (fixture がリソースを作成した場合のみ実行):
+    # if: always() && needs.fixture.outputs.cleanup != ''
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

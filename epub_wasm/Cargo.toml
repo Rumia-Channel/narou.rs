@@ -1,6 +1,6 @@
 [package]
 name = "narou_epub_wasm"
-version = "0.7.6"
+version = "0.7.7"
 edition = "2024"
 # GPL-3.0-only on purpose: this crate links AozoraEpub3_Lite (via the
 # narou_rs "lite" feature implied by worker-runtime), unlike the BSD

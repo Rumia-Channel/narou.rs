@@ -837,6 +837,53 @@ fn insert_stored_object(tx: &Connection, object: StoredObject<'_>) -> Result<()>
     Ok(())
 }
 
+impl SqliteObjectStore {
+    /// Worker-compatible `transfer_object_refs` row for `key` (read-only).
+    pub(crate) fn transfer_reference_row(&self, key: &ObjectKey) -> Result<Option<crate::native::s3_content::TransferReferenceRow>> {
+        self.with_read_connection(|conn| crate::native::s3_content::read_transfer_reference_row(conn, key))
+    }
+
+    /// Worker-compatible `content_objects` row for `key` (read-only).
+    pub(crate) fn content_object_row(&self, key: &ObjectKey) -> Result<Option<crate::native::s3_content::ContentObjectRow>> {
+        self.with_read_connection(|conn| crate::native::s3_content::read_content_object_row(conn, key))
+    }
+
+    /// `updated_at` of a legacy D1 body row, used by the S3 publish CAS so a
+    /// concurrent legacy writer can never be shadowed silently.
+    pub(crate) fn legacy_content_updated_at(&self, key: &ObjectKey) -> Result<Option<String>> {
+        self.with_read_connection(|conn| {
+            conn.query_row("SELECT updated_at FROM legacy_content_objects WHERE object_key=?", [key.as_ref()], |row| row.get(0))
+                .optional().map_err(super::sqlite_error)
+        })
+    }
+
+    /// Captured open-gate fence for an unguarded S3 content write.
+    pub(crate) fn fence_for_write(&self, key: &ObjectKey) -> Result<Option<WriteFence>> {
+        self.writer_for_key(key)
+    }
+
+    /// Run one transaction for an S3 content mutation. A guarded call reuses
+    /// the native open-fence boundary (OS transfer lock + epoch check); an
+    /// unguarded call commits on the single writer connection.
+    pub(crate) fn with_content_write<T>(&self, fence: Option<&WriteFence>, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match fence {
+            Some(fence) => self.with_open_fence_transaction(fence, operation),
+            None => {
+                let mut conn = self.conn.lock();
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(super::sqlite_error)?;
+                let value = operation(&tx)?;
+                tx.commit().map_err(super::sqlite_error)?;
+                Ok(value)
+            }
+        }
+    }
+
+    /// Closed-owner mutation boundary used by `delete_closed`.
+    pub(crate) fn with_closed_content_write<T>(&self, prefix: &ObjectPrefix, owner: &str, epoch: u64, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.with_publication_transaction(prefix, owner, epoch, operation)
+    }
+}
+
 impl ObjectStore for SqliteObjectStore {
     fn delete_closed<'a>(&'a self,prefix:&'a ObjectPrefix,owner:&'a str,epoch:u64,key:&'a ObjectKey)->PlatformFuture<'a,Result<()>>{
         self.delete_closed_many(prefix,owner,epoch,std::slice::from_ref(key))

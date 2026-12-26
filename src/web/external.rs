@@ -27,13 +27,12 @@ use crate::application::mcp::McpServer;
 use crate::platform::NovelId;
 use crate::web::AppState;
 
-/// Browser EPUB conversion is Worker-only in Phase 1 (it needs remote S3
-/// presigning); Native always answers with the structured unsupported plan.
-fn browser_epub_unsupported_response() -> Response {
-    let mut response = Json(crate::application::browser_epub::BrowserEpubPlanResponse::unsupported(
-        crate::application::browser_epub::FALLBACK_UNSUPPORTED_PLATFORM,
-    ))
-    .into_response();
+/// Serialize a browser EPUB plan response with `Cache-Control: no-store`.
+/// Presigned URLs are short-lived read grants and must never be cached.
+fn browser_epub_plan_response(
+    plan: crate::application::browser_epub::BrowserEpubPlanResponse,
+) -> Response {
+    let mut response = Json(plan).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, "no-store".parse().expect("static header value"));
@@ -269,8 +268,11 @@ pub async fn api_novel_epub(
 
 /// 作品 1 件のブラウザ EPUB 変換プラン。
 ///
-/// Native は遠隔 S3 を持たないため常に `unsupported_platform` を返す
-/// (認証は他の外部 API と同じ Bearer)。変換自体は Worker が担う。
+/// 認証は他の外部 API と同じ Bearer。Native は S3 コンテンツバックエンドの
+/// 作品のみ実プラン (schema 3) を返す。ローカル保存では `unsupported_platform`、
+/// 非 GPL ビルドでは `engine_unavailable`、`convert.browser-epub=false` では
+/// `browser_epub_disabled` の構造化フォールバックを 200 で返す。
+/// 存在しない作品は 404、不正な ID は 400。
 pub async fn api_novel_browser_epub_plan(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -279,10 +281,14 @@ pub async fn api_novel_browser_epub_plan(
     if let Some(response) = authorize(&state, &headers).await {
         return response;
     }
-    let Some(_id) = parse_id(&id) else {
+    let Some(id) = parse_id(&id) else {
         return invalid_id(&id);
     };
-    browser_epub_unsupported_response()
+    let origin = super::public_request_origin(&headers, &state);
+    match crate::native::browser_epub_plan::plan_response_for_web(&state, id, &origin).await {
+        Ok(plan) => browser_epub_plan_response(plan),
+        Err(error) => application_error(error),
+    }
 }
 
 /// タグの一覧。
@@ -1352,6 +1358,162 @@ mod tests {
         assert_eq!(allowed.headers()["cache-control"], "no-store");
         let body = allowed.json_value().await;
         assert_eq!(body["fallback_reason"], "unsupported_platform");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_epub_plan_returns_404_for_missing_novels_and_honors_the_fresh_toggle() {
+        let state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let cookie = format!("{}={}", crate::web::UI_AUTH_COOKIE, state.ui_token);
+        // Global convert.browser-epub=false is read fresh and answered before
+        // any S3 presign or engine lookup.
+        state
+            .services
+            .settings
+            .set("convert.browser-epub", &serde_json::json!(false))
+            .await
+            .unwrap();
+        let (base, server) = serve(state).await;
+        let client = client();
+        for version in ["v1", "v2"] {
+            let missing = client
+                .get(format!("{base}/api/{version}/novels/999/browser-epub/plan"))
+                .header("x-narou-api-token", TOKEN)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND, "{version}");
+            let body = missing.json_value().await;
+            assert_eq!(body["error"]["code"], "not_found", "{version}: {body}");
+            for method in ["GET", "HEAD"] {
+                let request = if method == "HEAD" {
+                    client.head(format!("{base}/api/{version}/novels/1/browser-epub/plan"))
+                } else {
+                    client.get(format!("{base}/api/{version}/novels/1/browser-epub/plan"))
+                };
+                let response = request
+                    .header("x-narou-api-token", TOKEN)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK, "{version} {method}");
+                assert_eq!(response.headers()["cache-control"], "no-store");
+                let text = response.text().await.unwrap();
+                if method == "HEAD" {
+                    assert!(text.is_empty(), "{version} HEAD must have no body");
+                } else {
+                    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+                    assert_eq!(body["schema_version"], 3, "{version}");
+                    assert_eq!(body["supported"], false, "{version}");
+                    assert_eq!(body["fallback_reason"], "browser_epub_disabled", "{version}");
+                    assert!(body.get("plan").is_none(), "{version}: {body}");
+                }
+            }
+        }
+        // The read API keeps the existing UI session authentication.
+        let missing = client
+            .get(format!("{base}/api/read/v1/novels/999/browser-epub/plan"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+        let disabled = client
+            .get(format!("{base}/api/read/v1/novels/1/browser-epub/plan"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disabled.status(), reqwest::StatusCode::OK);
+        assert_eq!(disabled.headers()["cache-control"], "no-store");
+        let body = disabled.json_value().await;
+        assert_eq!(body["schema_version"], 3);
+        assert_eq!(body["supported"], false);
+        assert_eq!(body["fallback_reason"], "browser_epub_disabled");
+        // Invalid path IDs remain a 400 on the read API.
+        let invalid = client
+            .get(format!("{base}/api/read/v1/novels/abc/browser-epub/plan"))
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_epub_plan_read_api_keeps_session_cors_and_supports_head() {
+        let state = build_state(vec![record(1, "通常", "通常")], VirtualNovelMembers::default());
+        let origin = "https://books.example";
+        state
+            .services
+            .settings
+            .set(
+                narou_rs::application::read_api::ALLOWED_ORIGINS_SETTING,
+                &serde_json::json!(origin),
+            )
+            .await
+            .unwrap();
+        let cookie = format!("{}={}", crate::web::UI_AUTH_COOKIE, state.ui_token);
+        let (base, server) = serve(state).await;
+        let client = client();
+        let endpoint = format!("{base}/api/read/v1/novels/1/browser-epub/plan");
+        // Bearer tokens do not authenticate the browser read API.
+        let denied = client
+            .get(&endpoint)
+            .header("Origin", origin)
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(denied.headers()["access-control-allow-origin"], origin);
+        let allowed = client
+            .get(&endpoint)
+            .header("Origin", origin)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+        assert_eq!(allowed.headers()["access-control-allow-origin"], origin);
+        assert_eq!(allowed.headers()["access-control-allow-credentials"], "true");
+        assert_eq!(allowed.headers()["cache-control"], "no-store");
+        let body = allowed.json_value().await;
+        assert_eq!(body["schema_version"], 3);
+        assert_eq!(body["supported"], false);
+        // Local (non-S3) storage keeps the legacy unsupported_platform fallback.
+        assert_eq!(body["fallback_reason"], "unsupported_platform");
+        assert!(body.get("plan").is_none());
+        let head = client
+            .head(&endpoint)
+            .header("Origin", origin)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(head.status(), reqwest::StatusCode::OK);
+        assert_eq!(head.headers()["access-control-allow-origin"], origin);
+        assert_eq!(head.headers()["cache-control"], "no-store");
+        assert!(head.text().await.unwrap().is_empty());
+        let foreign = client
+            .get(&endpoint)
+            .header("Origin", "https://attacker.example")
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), reqwest::StatusCode::FORBIDDEN);
+        assert!(foreign.headers().get("access-control-allow-origin").is_none());
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, &endpoint)
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "GET")
+            .header("Access-Control-Request-Headers", "Range")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
         server.abort();
     }
 

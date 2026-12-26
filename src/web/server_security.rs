@@ -43,9 +43,10 @@ impl ServerSecurity {
     /// 現在の `global_setting` から値を再計算する。
     pub fn load(bind_host: &str) -> Result<Self, String> {
         let inventory = Inventory::with_default_root().map_err(|e| e.to_string())?;
-        let global_setting: HashMap<String, Value> =
+        let mut global_setting: HashMap<String, Value> =
             settings_store::load_with_inventory(&inventory, SettingScope::Global)
                 .unwrap_or_default();
+        apply_basic_auth_environment(&mut global_setting);
         Ok(Self::from_settings(&global_setting, bind_host))
     }
 
@@ -76,6 +77,53 @@ impl ServerSecurity {
                 .and_then(crate::setting_core::setting_bool_value)
                 .unwrap_or(true),
         }
+    }
+}
+
+/// Environment overrides for container/deployment credentials.
+///
+/// `NAROU_WEB_PASSWORD` (or `NAROU_WEB_PASSWORD_FILE`) and `NAROU_WEB_USER`
+/// supply the Basic Auth credentials without writing them into the library's
+/// global settings. `NAROU_ALLOW_NO_PASSWORD=1` is the explicit opt-out used
+/// when an authenticating reverse proxy (Cloudflare Access) fronts the server;
+/// it disables the external-bind guard but never asserts that auth exists.
+fn apply_basic_auth_environment(settings: &mut HashMap<String, Value>) {
+    fn nonempty_env(name: &str) -> Option<String> {
+        std::env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }
+    let password = nonempty_env("NAROU_WEB_PASSWORD").or_else(|| {
+        nonempty_env("NAROU_WEB_PASSWORD_FILE").and_then(|path| {
+            std::fs::read_to_string(path.trim())
+                .ok()
+                .map(|value| value.trim_end_matches(['\r', '\n']).to_string())
+                .filter(|value| !value.is_empty())
+        })
+    });
+    let user = nonempty_env("NAROU_WEB_USER").unwrap_or_else(|| "admin".to_string());
+    if let Some(password) = password {
+        settings.insert(
+            "server-basic-auth.enable".to_string(),
+            Value::Bool(true),
+        );
+        settings.insert(
+            "server-basic-auth.user".to_string(),
+            Value::String(user),
+        );
+        settings.insert(
+            "server-basic-auth.password".to_string(),
+            Value::String(password),
+        );
+    }
+    if nonempty_env("NAROU_ALLOW_NO_PASSWORD").is_some_and(|value| {
+        matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+    }) {
+        settings.insert(
+            "server-basic-auth.require-for-external-bind".to_string(),
+            Value::Bool(false),
+        );
     }
 }
 

@@ -620,8 +620,19 @@ fn backup_metadata_snapshot(inventory: &crate::db::inventory::Inventory, records
             let backend: String = row.get(3).map_err(crate::native::sqlite::sqlite_error)?;
             let expected: String = row.get(4).map_err(crate::native::sqlite::sqlite_error)?;
             let actual: Option<String> = row.get(5).map_err(crate::native::sqlite::sqlite_error)?;
-            if backend != "d1" || expected.is_empty() || actual.as_deref() != Some(expected.as_str()) || !valid_backup_sha(&sha256) {
+            if !valid_backup_sha(&sha256) {
                 return Err(NarouError::Platform(format!("backup canonical reference proof missing or changed: {key}")));
+            }
+            if backend == "deleted" {
+                continue;
+            }
+            if backend == "d1"
+                && (expected.is_empty() || actual.as_deref() != Some(expected.as_str()))
+            {
+                return Err(NarouError::Platform(format!("backup canonical reference proof missing or changed: {key}")));
+            }
+            if backend != "d1" && backend != "s3" {
+                return Err(NarouError::Platform(format!("backup canonical reference backend is unknown: {key}")));
             }
             if key.as_ref().starts_with("novels/") { backup_namespace_for_key(&metadata, &key)?; }
             metadata.references.push(BackupObjectReference { key, size, sha256 });
@@ -688,7 +699,7 @@ fn backup_metadata_digest(inventory: &crate::db::inventory::Inventory, control: 
     hash.update([u8::from(global.is_file())]);
     if global.is_file() { hash.update(backup_file_digest(&global)?); }
     // No payload columns, leases, session journals or renewal timestamps.
-    for table in ["frozen_novels", "app_state", "novel_id_sequence", "novel_id_reservations", "native_yaml_id_sequence", "native_yaml_id_claims", "native_id_liveness", "native_transfer_target_claims", "native_transfer_id_owners", "novel_revisions", "novel_gate_bindings", "transfer_object_refs"] {
+    for table in ["frozen_novels", "app_state", "novel_id_sequence", "novel_id_reservations", "native_yaml_id_sequence", "native_yaml_id_claims", "native_id_liveness", "native_transfer_target_claims", "native_transfer_id_owners", "novel_revisions", "novel_gate_bindings", "transfer_object_refs", "content_objects", "content_garbage", "content_deletions", "legacy_object_retirements"] {
         if backup_table_exists(control, table)? {
             let order = if matches!(table, "app_state" | "native_id_liveness" | "native_transfer_id_owners") { "1,2" } else { "1" };
             hash_backup_query(&mut hash, control, table, &format!("SELECT * FROM {table} ORDER BY {order}"))?;

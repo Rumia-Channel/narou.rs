@@ -70,10 +70,10 @@ pub fn read_store(root: &Path) -> Result<Arc<dyn crate::platform::ObjectStore>> 
 /// on the caller's primary; only illustration keys route to the caller's
 /// alias-aware remote pair, never to bare S3.
 pub(crate) fn read_store_with(stores: &crate::native::object_store::NativeStores) -> Arc<dyn crate::platform::ObjectStore> {
-    let primary_objects: Arc<dyn crate::platform::ObjectStore> = stores.primary.clone();
-    if stores.s3.is_none() {
-        return primary_objects;
+    if stores.s3.is_none() || crate::native::s3::content_in_s3() {
+        return stores.objects.clone();
     }
+    let primary_objects: Arc<dyn crate::platform::ObjectStore> = stores.primary.clone();
     let primary_assets: Arc<dyn crate::platform::AssetStore> = stores.primary.clone();
     Arc::new(crate::platform::split_store::SplitStore::new(
         (primary_objects, primary_assets),

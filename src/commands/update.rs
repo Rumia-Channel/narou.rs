@@ -1265,13 +1265,7 @@ async fn update_general_lastup_other(
 /// value is clamped to `[1, 256]`. A missing or invalid entry falls
 /// back to the registry default of `4`.
 fn load_update_max_parallel_domains() -> usize {
-    let raw = load_local_setting_value("update.max-parallel-domains");
-    let parsed = raw.and_then(|v| match v {
-        serde_yaml::Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        serde_yaml::Value::String(s) => s.parse::<i64>().ok(),
-        _ => None,
-    });
-    parsed.map(|n| n.clamp(1, 256) as usize).unwrap_or(4)
+    narou_rs::server_profile::effective_download_parallel()
 }
 
 /// Look up each target's `record.domain` from the global DB. A

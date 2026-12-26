@@ -1,0 +1,635 @@
+name: Container image
+
+# Builds, smoke-tests and publishes the narou.rs OCI image.
+#
+#   pull_request   relevant paths only: fmt/clippy/tests/worker checks + native per-arch
+#                  image build and smoke test. Never logs in to GHCR and never pushes.
+#   push develop   same checks, then pushes develop + sha-<short> after every job is green.
+#   push main      pushes stable + sha-<short> only after every job is green (no PR).
+#   push v* / N*   pushes the sanitized version tag + sha-<short> after every job is green.
+#   workflow_dispatch  build + smoke only (no registry login, no push).
+#
+# Architecture builds run natively (amd64 on ubuntu-latest, arm64 on ubuntu-24.04-arm)
+# and are pushed by digest; the manifest job merges them only after all checks pass.
+# A final QEMU job pulls the published arm64 image on an amd64 runner and checks /readyz.
+
+on:
+  push:
+    branches: [develop, main]
+    tags: ["v*", "[0-9]*"]
+  pull_request:
+    paths:
+      - "Containerfile"
+      - ".dockerignore"
+      - ".github/workflows/container.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".cargo/**"
+      - "src/**"
+      - "webnovel/**"
+      - "preset/**"
+      - "assets/**"
+      - "vendor/**"
+      - "scripts/**"
+      - "epub_wasm/**"
+      - "transfer_wasm/**"
+      - "worker_entry/**"
+      - "relay/**"
+      - "tests/**"
+      - "docs/container.md"
+      - "docs/ghcr.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  IMAGE_NAME: ghcr.io/rumia-channel/narou-rs
+  # Registry login + push happen only for push events. PRs and manual runs build locally.
+  PUSH_IMAGES: ${{ github.event_name == 'push' }}
+
+jobs:
+  fmt:
+    name: Rust formatting
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full history is needed to diff the changed Rust files for this event.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Gate rustfmt on added and previously-clean Rust files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${PR_BASE}" || true
+            fi
+            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              echo "::warning::PR base commit ${PR_BASE} is not available locally; skipping the changed-file rustfmt gate"
+              exit 0
+            fi
+            base_commit="$(git merge-base "${PR_BASE}" HEAD)"
+          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            base_commit="${PUSH_BEFORE}"
+          elif git rev-parse --verify -q HEAD^ >/dev/null; then
+            base_commit="$(git rev-parse HEAD^)"
+          else
+            echo "::notice::No base commit available; skipping the changed-file rustfmt gate"
+            exit 0
+          fi
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "${base_commit}..HEAD" -- '*.rs' | grep -v '^vendor/' || true)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No added or modified Rust files since ${base_commit}"
+            exit 0
+          fi
+          # The existing tree is not rustfmt-clean. Gate strictly on newly added
+          # files and on modified files that were already clean at the base commit;
+          # pre-existing drifted files are reported as a warning instead of forcing
+          # an unrelated whole-file reformat.
+          strict=()
+          legacy=()
+          for file in "${files[@]}"; do
+            if ! git cat-file -e "${base_commit}:${file}" 2>/dev/null; then
+              strict+=("${file}")
+              continue
+            fi
+            tmpdir="$(mktemp -d)"
+            git show "${base_commit}:${file}" | tr -d '\r' > "${tmpdir}/base.rs"
+            if rustfmt --edition 2024 --check --quiet "${tmpdir}/base.rs" >/dev/null 2>&1; then
+              strict+=("${file}")
+            else
+              legacy+=("${file}")
+            fi
+            rm -rf "${tmpdir}"
+          done
+          if [ "${#legacy[@]}" -gt 0 ]; then
+            echo "::warning::rustfmt gate skipped for modified files that were already unformatted at ${base_commit}: ${legacy[*]}"
+          fi
+          if [ "${#strict[@]}" -eq 0 ]; then
+            echo "No newly added or previously-clean Rust files require formatting."
+            exit 0
+          fi
+          printf 'rustfmt checking: %s\n' "${strict[@]}"
+          rustfmt --edition 2024 --check "${strict[@]}"
+      - name: Full workspace rustfmt (advisory)
+        run: |
+          set +e
+          out="$(cargo fmt --all -- --check 2>&1)"
+          rc=$?
+          set -e
+          if [ "${rc}" -eq 0 ]; then
+            echo "Workspace is rustfmt-clean."
+            exit 0
+          fi
+          count="$(printf '%s\n' "${out}" | grep -c '^Diff in ' || true)"
+          echo "::warning::cargo fmt --all -- --check reports ${count} diff hunks in pre-existing code (advisory only; added and previously-clean modified Rust files are gated strictly above)."
+          printf '%s\n' "${out}" | grep '^Diff in ' | head -n 15 || true
+          exit 0
+      - name: Validate generic deployment examples
+        run: node scripts/validate-deploy-examples.mjs
+
+  clippy:
+    name: Clippy (all targets, all features)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: container-rust
+          # Only native-tests saves this shared key (avoids parallel cache saves).
+          save-if: false
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  native-tests:
+    name: Native tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: container-rust
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Build transfer and GPL browser EPUB WASM artifacts
+        run: |
+          node scripts/build-transfer-wasm.mjs --install-bindgen --assert-lean
+          node scripts/build-epub-wasm.mjs --install-bindgen
+      - name: Run workspace tests
+        env:
+          # Enable glibc heap checks so corrupted memory aborts loudly (same as platform.yml).
+          MALLOC_CHECK_: "3"
+          MALLOC_PERTURB_: "165"
+          # Workspace feature unification enables lite in native tests; require
+          # the artifacts build.rs embeds instead of silently emitting None.
+          NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+          NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
+        run: cargo test --workspace --all-targets --no-fail-fast
+
+  worker-compat:
+    name: Worker compatibility (wasm checks + Node tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: container-rust
+          save-if: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+      - name: Check shared core with the Worker runtime
+        run: cargo check -p narou_rs --target wasm32-unknown-unknown --no-default-features --features worker-runtime
+      - name: Check Worker entry for wasm32
+        run: cargo check --locked -p narou_worker --target wasm32-unknown-unknown
+      - name: Worker self-contained Node tests
+        run: node --test worker_entry/tests/transfer_trace.test.mjs worker_entry/tests/transfer_transport.test.mjs worker_entry/tests/ui_latency.test.mjs
+
+  image:
+    name: Image and smoke (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compute image metadata
+        id: meta
+        env:
+          SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -eu
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          test -n "${version}"
+          short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          release_build=0
+          case "${GITHUB_REF}" in
+            refs/heads/main|refs/tags/*) release_build=1 ;;
+          esac
+          {
+            echo "version=${version}"
+            echo "short=${short}"
+            echo "revision=${SOURCE_REVISION}"
+            echo "release_build=${release_build}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        if: env.PUSH_IMAGES == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build image for local smoke test (no push)
+        id: build-load
+        if: env.PUSH_IMAGES != 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ matrix.platform }}
+          push: false
+          load: true
+          tags: narou-rs:ci-${{ matrix.arch }}
+          build-args: |
+            VARIANT=gpl
+            RELEASE_BUILD=${{ steps.meta.outputs.release_build }}
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ steps.meta.outputs.revision }}
+            LICENSES=GPL-3.0-only
+          cache-from: type=gha,scope=narou-container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=narou-container-${{ matrix.arch }}
+      - name: Build and push image by digest
+        id: build-push
+        if: env.PUSH_IMAGES == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VARIANT=gpl
+            RELEASE_BUILD=${{ steps.meta.outputs.release_build }}
+            VERSION=${{ steps.meta.outputs.version }}
+            REVISION=${{ steps.meta.outputs.revision }}
+            LICENSES=GPL-3.0-only
+          cache-from: type=gha,scope=narou-container-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=narou-container-${{ matrix.arch }}
+      - name: Resolve local smoke image
+        id: smoke-image
+        env:
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          set -eu
+          image="narou-rs:ci-${{ matrix.arch }}"
+          if [ "${PUSH_IMAGES}" = "true" ]; then
+            test -n "${DIGEST}"
+            docker pull "${IMAGE_NAME}@${DIGEST}"
+            docker tag "${IMAGE_NAME}@${DIGEST}" "${image}"
+          fi
+          docker image inspect "${image}" >/dev/null
+      - name: Smoke test image
+        env:
+          IMAGE: narou-rs:ci-${{ matrix.arch }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          suffix="${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-${EXPECTED_ARCH}"
+          name="narou-smoke-${suffix}"
+          auth_name="narou-smoke-auth-${suffix}"
+          fail_name="narou-smoke-failclosed-${suffix}"
+          s3_name="narou-smoke-s3-${suffix}"
+          password="$(openssl rand -hex 16)"
+          dvol="${name}-data"; cvol="${name}-config"; kvol="${name}-cache"; tvol="${name}-tmp"
+          cleanup() {
+            docker rm -f "${name}" "${auth_name}" "${fail_name}" "${s3_name}" >/dev/null 2>&1 || true
+            docker volume rm "${dvol}" "${cvol}" "${kvol}" "${tvol}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker volume create "${dvol}" >/dev/null
+          docker volume create "${cvol}" >/dev/null
+          docker volume create "${kvol}" >/dev/null
+          docker volume create "${tvol}" >/dev/null
+
+          echo "::group::Image configuration"
+          user="$(docker image inspect --format '{{.Config.User}}' "${IMAGE}")"
+          echo "Config.User: ${user}"
+          case "${user}" in 10001|10001:10001|narou|narou:narou) ;; *) echo "image must run as UID 10001, got: ${user}" >&2; exit 1 ;; esac
+          cmd="$(docker image inspect --format '{{json .Config.Cmd}}' "${IMAGE}")"
+          echo "Config.Cmd: ${cmd}"
+          for part in '"narou_rs"' '"web"' '"--no-browser"'; do
+            case "${cmd}" in *"${part}"*) ;; *) echo "unexpected image CMD: ${cmd}" >&2; exit 1 ;; esac
+          done
+          health="$(docker image inspect --format '{{json .Config.Healthcheck}}' "${IMAGE}")"
+          echo "Config.Healthcheck: ${health}"
+          case "${health}" in *"/healthz"*) ;; *) echo "image HEALTHCHECK does not probe /healthz: ${health}" >&2; exit 1 ;; esac
+          env_dump="$(docker image inspect --format '{{json .Config.Env}}' "${IMAGE}")"
+          if printf '%s' "${env_dump}" | grep -Eiq 'PASSWORD|SECRET|ACCESS_KEY|LOGIN_KEY|BASIC_AUTH|TOKEN'; then
+            echo "secret-like environment variable baked into image: ${env_dump}" >&2
+            exit 1
+          fi
+          echo "::endgroup::"
+
+          wait_ready_exec() {
+            local target="$1" deadline=$((SECONDS + 120))
+            until docker exec "${target}" curl -fsS --noproxy '*' --max-time 3 http://127.0.0.1:8080/readyz >/dev/null 2>&1; do
+              if [ "$(docker inspect --format '{{.State.Running}}' "${target}" 2>/dev/null || echo false)" != "true" ]; then
+                echo "container ${target} exited during startup" >&2
+                docker logs "${target}" 2>&1 | tail -n 60 >&2 || true
+                return 1
+              fi
+              if [ "${SECONDS}" -ge "${deadline}" ]; then
+                echo "timed out waiting for ${target} /readyz" >&2
+                docker logs "${target}" 2>&1 | tail -n 80 >&2 || true
+                return 1
+              fi
+              sleep 2
+            done
+          }
+          exec_curl() { docker exec "$1" curl -fsS --noproxy '*' --max-time 10 "http://127.0.0.1:8080$2"; }
+
+          echo "::group::Scenario 1: zero-secret loopback server (server profile, local storage)"
+          docker run -d --name "${name}" \
+            -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" -v "${tvol}:/tmp" \
+            -e NAROU_RS_BIND=127.0.0.1 \
+            -e NAROU_RS_CONTENT_BACKEND=sqlite \
+            -e NAROU_RS_ASSET_BACKEND=local \
+            "${IMAGE}" >/dev/null
+          wait_ready_exec "${name}"
+          test "$(docker exec "${name}" id -u)" = "10001"
+          test "$(docker exec "${name}" id -g)" = "10001"
+          docker exec "${name}" sh -ec 'for d in /data /data/library /config /cache /tmp; do test -w "$d" || { echo "not writable by UID 10001: $d" >&2; exit 1; }; done'
+          docker exec "${name}" sh -ec 'test -x /opt/narou-rs/bin/narou_rs && test ! -w /opt/narou-rs/bin/narou_rs && test ! -w /opt/narou-rs/bin/webnovel && test -r /opt/narou-rs/bin/webnovel/ncode.syosetu.com.yaml'
+          health_json="$(exec_curl "${name}" /healthz)"
+          HEALTH_JSON="${health_json}" python3 -c 'import json,os; d=json.loads(os.environ["HEALTH_JSON"]); assert d.get("status")=="ok", d; assert d.get("service")=="narou_rs", d'
+          ready_json="$(exec_curl "${name}" /readyz)"
+          READY_JSON="${ready_json}" python3 -c 'import json,os; d=json.loads(os.environ["READY_JSON"]); assert d.get("status")=="ready", d; assert d.get("service")=="narou_rs", d; assert d.get("profile")=="server", d'
+          version_json="$(exec_curl "${name}" /version)"
+          VERSION_JSON="${version_json}" EXPECTED_ARCH="${EXPECTED_ARCH}" python3 -c 'import json,os; d=json.loads(os.environ["VERSION_JSON"]); required=("name","version","version_string","profile","build_variant","release_build","local_build","container","os","arch"); missing=[k for k in required if k not in d]; assert not missing, (missing,d); assert d["profile"]=="server", d; assert d["container"] is True, d; assert d["os"]=="linux", d; assert d["build_variant"]=="gpl", d; arch=d["arch"]; allowed={"amd64":{"amd64","x86_64"},"arm64":{"arm64","aarch64"}}[os.environ["EXPECTED_ARCH"]]; assert arch in allowed, (arch,allowed)'
+          headers="$(docker exec "${name}" curl -sS --noproxy '*' -D - -o /dev/null http://127.0.0.1:8080/healthz)"
+          printf '%s' "${headers}" | grep -qi '^cache-control:.*no-store' || { echo "missing Cache-Control: no-store on /healthz: ${headers}" >&2; exit 1; }
+          # First boot bootstraps the library and copies the bundled webnovel definitions.
+          docker exec "${name}" sh -ec 'test -d /data/library/.narou && test -s /data/library/.narou/storage-backend && test -f /data/library/webnovel/ncode.syosetu.com.yaml'
+          # The default GPL image embeds transfer + browser EPUB WASM artifacts and serves them.
+          for asset in /assets/transfer/manifest.json /assets/epub-wasm/manifest.json; do
+            code="$(docker exec "${name}" curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080${asset}")"
+            test "${code}" = "200" || { echo "${asset} returned HTTP ${code}" >&2; exit 1; }
+          done
+          # Data and temporary files on all four volumes survive a graceful SIGTERM stop and restart.
+          docker exec "${name}" sh -ec 'printf keep > /data/library/smoke-persist.txt && printf keep > /config/smoke-persist.txt && printf keep > /cache/smoke-persist.txt && printf keep > /tmp/smoke-persist.txt'
+          docker stop -t 60 "${name}" >/dev/null
+          stop_code="$(docker inspect --format '{{.State.ExitCode}}' "${name}")"
+          echo "graceful stop exit code: ${stop_code}"
+          if [ "${stop_code}" != "0" ]; then docker logs "${name}" 2>&1 | tail -n 40 >&2 || true; echo "expected graceful SIGTERM shutdown to exit 0, got ${stop_code}" >&2; exit 1; fi
+          docker start "${name}" >/dev/null
+          wait_ready_exec "${name}"
+          docker exec "${name}" sh -ec 'test "$(cat /data/library/smoke-persist.txt)" = keep && test "$(cat /config/smoke-persist.txt)" = keep && test "$(cat /cache/smoke-persist.txt)" = keep && test "$(cat /tmp/smoke-persist.txt)" = keep'
+          docker stop -t 60 "${name}" >/dev/null
+          docker rm "${name}" >/dev/null
+          echo "::endgroup::"
+
+          echo "::group::Scenario 2: default external bind requires Basic auth (NAROU_WEB_USER/NAROU_WEB_PASSWORD)"
+          # Publish the same port number the server binds internally: Host
+          # validation intentionally requires the matching port (a host-only
+          # 18080 mapping would be rejected as Invalid Host before auth).
+          port=8080
+          docker run -d --name "${auth_name}" \
+            --read-only \
+            -v "${dvol}:/data" -v "${cvol}:/config" -v "${kvol}:/cache" -v "${tvol}:/tmp" \
+            -p "127.0.0.1:${port}:8080" \
+            -e NAROU_RS_CONTENT_BACKEND=sqlite \
+            -e NAROU_RS_ASSET_BACKEND=local \
+            -e NAROU_WEB_USER=smoke \
+            -e NAROU_WEB_PASSWORD="${password}" \
+            "${IMAGE}" >/dev/null
+          deadline=$((SECONDS + 120))
+          until curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${port}/readyz" >/dev/null 2>&1; do
+            if [ "$(docker inspect --format '{{.State.Running}}' "${auth_name}" 2>/dev/null || echo false)" != "true" ]; then
+              docker logs "${auth_name}" 2>&1 | tail -n 60 >&2 || true
+              echo "external-bind container exited during startup" >&2
+              exit 1
+            fi
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              docker logs "${auth_name}" 2>&1 | tail -n 80 >&2 || true
+              echo "timed out waiting for ${port}/readyz" >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          for path in /healthz /readyz /version; do
+            code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}${path}")"
+            test "${code}" = "200" || { echo "${path} must be reachable without credentials, got HTTP ${code}" >&2; exit 1; }
+          done
+          code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/")"
+          test "${code}" = "401" || { echo "expected HTTP 401 for unauthenticated /, got ${code}" >&2; exit 1; }
+          code="$(curl -sS --noproxy '*' -u "smoke:${password}" -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/")"
+          test "${code}" = "200" || { echo "expected HTTP 200 for Basic-authenticated /, got ${code}" >&2; exit 1; }
+          docker exec "${auth_name}" sh -ec 'printf tmp-ok > /tmp/readonly-write.txt && test "$(cat /tmp/readonly-write.txt)" = tmp-ok'
+          docker stop -t 60 "${auth_name}" >/dev/null
+          docker rm "${auth_name}" >/dev/null
+          echo "::endgroup::"
+
+          echo "::group::Scenario 3: external bind without credentials fails closed"
+          set +e
+          fail_log="$(timeout 45 docker run --rm --name "${fail_name}" \
+            -e NAROU_RS_CONTENT_BACKEND=sqlite \
+            -e NAROU_RS_ASSET_BACKEND=local \
+            "${IMAGE}" 2>&1)"
+          fail_rc=$?
+          set -e
+          if [ "${fail_rc}" -eq 0 ] || [ "${fail_rc}" -eq 124 ]; then
+            echo "expected fail-closed non-zero exit, got ${fail_rc}" >&2
+            printf '%s\n' "${fail_log}" >&2
+            exit 1
+          fi
+          printf '%s\n' "${fail_log}" | grep -Eiq 'basic|server-basic-auth|auth' || { echo "fail-closed exit ${fail_rc} did not report an authentication error" >&2; printf '%s\n' "${fail_log}" >&2; exit 1; }
+          echo "fail-closed exit code: ${fail_rc}"
+          echo "::endgroup::"
+
+          echo "::group::Scenario 4: server profile without S3 configuration fails closed"
+          set +e
+          s3_log="$(timeout 45 docker run --rm --name "${s3_name}" \
+            -e NAROU_WEB_USER=smoke \
+            -e NAROU_WEB_PASSWORD="${password}" \
+            "${IMAGE}" 2>&1)"
+          s3_rc=$?
+          set -e
+          if [ "${s3_rc}" -eq 0 ] || [ "${s3_rc}" -eq 124 ]; then
+            echo "expected fail-closed non-zero exit without S3 configuration, got ${s3_rc}" >&2
+            printf '%s\n' "${s3_log}" >&2
+            exit 1
+          fi
+          printf '%s\n' "${s3_log}" | grep -Eiq 's3|storage|backend|bucket|credential' || { echo "fail-closed exit ${s3_rc} did not report an S3/storage error" >&2; printf '%s\n' "${s3_log}" >&2; exit 1; }
+          echo "fail-closed exit code: ${s3_rc}"
+          echo "::endgroup::"
+          echo "Smoke tests passed for ${IMAGE} (${EXPECTED_ARCH})."
+      - name: Upload image digest
+        if: env.PUSH_IMAGES == 'true'
+        env:
+          DIGEST: ${{ steps.build-push.outputs.digest }}
+        run: |
+          set -eu
+          test -n "${DIGEST}"
+          mkdir -p dist
+          printf '%s\n' "${DIGEST}" > "dist/digest-${{ matrix.arch }}.txt"
+      - uses: actions/upload-artifact@v6
+        if: env.PUSH_IMAGES == 'true'
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: dist/digest-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 3
+
+  manifest:
+    name: Publish multi-arch manifest
+    needs: [fmt, clippy, native-tests, worker-compat, image]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: image-digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and verify multi-arch tags
+        run: |
+          set -euo pipefail
+          amd64="$(tr -d '\r\n' < digests/digest-amd64.txt)"
+          arm64="$(tr -d '\r\n' < digests/digest-arm64.txt)"
+          case "${amd64}" in sha256:*) ;; *) echo "invalid amd64 digest: ${amd64}" >&2; exit 1 ;; esac
+          case "${arm64}" in sha256:*) ;; *) echo "invalid arm64 digest: ${arm64}" >&2; exit 1 ;; esac
+          short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          test -n "${version}"
+          tags=("sha-${short}")
+          case "${GITHUB_REF}" in
+            refs/heads/develop)
+              tags=("develop" "sha-${short}")
+              ;;
+            refs/heads/main)
+              # stable is produced only for a push to main after every gate in this run is green.
+              tags=("stable" "sha-${short}")
+              ;;
+            refs/tags/*)
+              # Mirror release.yml: a version tag must match the Cargo.toml version
+              # (optionally v-prefixed and/or with a prerelease/build suffix).
+              escaped_version="$(printf '%s' "${version}" | sed 's/[.[\*^$()+?{}|]/\\&/g')"
+              if ! printf '%s' "${GITHUB_REF_NAME}" | grep -Eq "^(v)?${escaped_version}([-+][0-9A-Za-z.-]+)?$"; then
+                echo "tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version}" >&2
+                exit 1
+              fi
+              tag="$(printf '%s' "${GITHUB_REF_NAME}" | tr '+ ' '--')"
+              if ! printf '%s' "${tag}" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'; then
+                echo "cannot derive a valid OCI tag from ${GITHUB_REF_NAME}" >&2
+                exit 1
+              fi
+              tags=("${tag}" "sha-${short}")
+              ;;
+            *)
+              echo "refusing to publish unexpected ref ${GITHUB_REF}" >&2
+              exit 1
+              ;;
+          esac
+          args=()
+          for tag in "${tags[@]}"; do
+            args+=(--tag "${IMAGE_NAME}:${tag}")
+          done
+          docker buildx imagetools create "${args[@]}" "${IMAGE_NAME}@${amd64}" "${IMAGE_NAME}@${arm64}"
+          inspect="$(docker buildx imagetools inspect "${IMAGE_NAME}:${tags[0]}")"
+          printf '%s\n' "${inspect}"
+          printf '%s\n' "${inspect}" | grep -Eq 'Platform:[[:space:]]+linux/amd64' || { echo "manifest lacks linux/amd64" >&2; exit 1; }
+          printf '%s\n' "${inspect}" | grep -Eq 'Platform:[[:space:]]+linux/arm64' || { echo "manifest lacks linux/arm64" >&2; exit 1; }
+          echo "Published: ${tags[*]}"
+
+  cross-arch-smoke:
+    name: Cross-arch arm64 smoke (QEMU)
+    needs: [manifest]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run published linux/arm64 image under QEMU
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}:sha-$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          name="narou-arm64-smoke-${GITHUB_RUN_ID:-local}"
+          password="$(openssl rand -hex 16)"
+          # Publish the same port number the server binds internally: Host
+          # validation rejects a different public port (e.g. 18081 -> 8080)
+          # as Invalid Host before /readyz can answer.
+          port=18081
+          cleanup() { docker rm -f "${name}" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker run -d --name "${name}" --platform linux/arm64 \
+            -p "127.0.0.1:${port}:${port}" \
+            -e NAROU_RS_CONTENT_BACKEND=sqlite \
+            -e NAROU_RS_ASSET_BACKEND=local \
+            -e NAROU_RS_PORT="${port}" \
+            -e NAROU_WEB_USER=smoke \
+            -e NAROU_WEB_PASSWORD="${password}" \
+            "${image}" >/dev/null
+          deadline=$((SECONDS + 120))
+          until curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:${port}/readyz" >/dev/null 2>&1; do
+            if [ "$(docker inspect --format '{{.State.Running}}' "${name}" 2>/dev/null || echo false)" != "true" ]; then
+              docker logs "${name}" 2>&1 | tail -n 60 >&2 || true
+              echo "emulated arm64 container exited during startup" >&2
+              exit 1
+            fi
+            if [ "${SECONDS}" -ge "${deadline}" ]; then
+              docker logs "${name}" 2>&1 | tail -n 80 >&2 || true
+              echo "timed out waiting for emulated arm64 /readyz" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+          arch="$(docker exec "${name}" uname -m)"
+          echo "emulated container architecture: ${arch}"
+          test "${arch}" = "aarch64"
+          curl -fsS --noproxy '*' "http://127.0.0.1:${port}/healthz" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok" and d.get("service")=="narou_rs", d'
+          VERSION_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${port}/version")" python3 -c 'import json,os; d=json.loads(os.environ["VERSION_JSON"]); assert d.get("os")=="linux", d; assert d.get("profile")=="server", d; assert d.get("build_variant")=="gpl", d; assert d.get("arch") in ("aarch64","arm64"), d'
+          code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/")"
+          test "${code}" = "401" || { echo "expected HTTP 401 for unauthenticated / on arm64 image, got ${code}" >&2; exit 1; }
+          docker stop -t 60 "${name}" >/dev/null
+          echo "Emulated arm64 smoke test passed."

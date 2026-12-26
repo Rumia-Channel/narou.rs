@@ -11,6 +11,9 @@ permissions:
 jobs:
   fixture:
     name: Isolated transfer (${{ matrix.case_group }})
+    # VPS + Rootless Podman 環境へ移行したため、Cloudflare 実環境を利用する
+    # Transfer Fixture (使い捨ての Workers / D1 / Tail Worker の作成・削除) を無効化する。
+    if: false
     # Each group keeps its assertions, and owns disposable resources and cleanup.
     strategy:
       fail-fast: false

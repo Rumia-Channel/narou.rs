@@ -1,4 +1,5 @@
 mod browser_token;
+mod bundled;
 mod info_extraction;
 mod interpolate;
 mod loader;
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::Result;
 
 pub use browser_token::BrowserTokenSetting;
+pub use bundled::bundled_site_yaml;
 pub use serde_helpers::deserialize_yes_no_bool;
 pub use update_rules::{UpdateRule, allows_automatic_update};
 
@@ -705,7 +707,7 @@ impl SiteSetting {
 
         loader::dedup_paths(&mut load_dirs);
 
-        Ok(loader::load_all_from_dirs(load_dirs))
+        loader::load_all_from_dirs(load_dirs)
     }
 
     /// Parse and compile bundled site definitions from YAML strings.
@@ -1575,6 +1577,57 @@ toc_url: https://example.com/\k<ncode>
         assert!(!setting.is_login_wall("<h1>本文</h1>"));
     }
 
+    /// issue #76: 実行ファイルと同じ場所に旧版の webnovel/syosetu.org.yaml が
+    /// 残っていても、同梱版の方が新しければ旧版を同梱定義として採用しない。
+    /// 旧 1.9 は影付き行 (奇数話) を拾えず、保存 12 話が更新後 6 話に減った。
+    #[test]
+    fn stale_hameln_yaml_beside_binary_cannot_replace_compiled_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "narou_rs_site_setting_stale_hameln_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let stale_dir = root.join("webnovel");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(
+            stale_dir.join("syosetu.org.yaml"),
+            r#"name: ハーメルン
+domain: syosetu.org
+top_url: https://syosetu.org
+sitename: ハーメルン
+toc_url: https://syosetu.org/novel/\k<ncode>/
+version: 1.9
+subtitles: '<li class="episode-list__item">\s*<a href="\./(?<index>\d+?)\.html" class="episode-list__link">.*?</a>\s*</li>'
+"#,
+        )
+        .unwrap();
+
+        let settings = loader::load_all_from_dirs(vec![stale_dir]).unwrap();
+        let setting = settings.iter().find(|s| s.domain == "syosetu.org").unwrap();
+        assert!(
+            setting.version >= 2.1,
+            "旧 1.9 のファイルが同梱の現行定義を上書きしている: {}",
+            setting.version
+        );
+
+        let toc_source = concat!(
+            r#"<li class="episode-list__item"><a href="./1.html" class="episode-list__link episode-list__link--shaded"><span class="episode-list__mark"></span><span class="episode-list__title" >奇数話</span><time class="episode-list__date" itemprop="datePublished" datetime="2026-12-10T22:00Z">2026/12/10 22:00</time><span class="episode-list__revision" title="2026-12-13 09:15改稿">(<u>改</u>)</span></a></li>"#,
+            r#"<li class="episode-list__item"><a href="./2.html" class="episode-list__link"><span class="episode-list__mark"></span><span class="episode-list__title" >偶数話</span><time class="episode-list__date">2026/12/11 10:30</time><span class="episode-list__revision"> </span></a></li>"#,
+        );
+        let rows =
+            crate::downloader::toc::parse_subtitles(setting, toc_source, &HashMap::new()).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.index.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert_eq!(rows[0].subtitle, "奇数話");
+        assert_eq!(rows[0].subupdate.as_deref(), Some("2026-12-13 09:15"));
+        assert_eq!(rows[1].subtitle, "偶数話");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_user_definition_below_the_bundled_version_is_ignored() {
         // 同梱定義を更新したら version を上げる必要がある理由を固定する:
@@ -1606,7 +1659,7 @@ toc_url: https://example.com/\k<ncode>
             definition("2.3", "^https?://example\\.com/user/old/"),
         )
         .unwrap();
-        let settings = loader::load_all_from_dirs(vec![bundled.clone(), user.clone()]);
+        let settings = loader::load_all_from_dirs(vec![bundled.clone(), user.clone()]).unwrap();
         let setting = settings.iter().find(|s| s.name == "Example").unwrap();
         assert!(setting.matches_author_url("https://example.com/bundled/"));
         assert!(!setting.matches_author_url("https://example.com/user/old/"));
@@ -1617,7 +1670,7 @@ toc_url: https://example.com/\k<ncode>
             definition("2.4", "^https?://example\\.com/user/new/"),
         )
         .unwrap();
-        let settings = loader::load_all_from_dirs(vec![bundled, user]);
+        let settings = loader::load_all_from_dirs(vec![bundled, user]).unwrap();
         let setting = settings.iter().find(|s| s.name == "Example").unwrap();
         assert!(setting.matches_author_url("https://example.com/user/new/"));
         assert!(!setting.matches_author_url("https://example.com/bundled/"));
@@ -1660,7 +1713,7 @@ body_pattern: user
         )
         .unwrap();
 
-        let settings = loader::load_all_from_dirs(vec![bundled, user]);
+        let settings = loader::load_all_from_dirs(vec![bundled, user]).unwrap();
         let setting = settings.iter().find(|s| s.name == "Example").unwrap();
 
         assert_eq!(setting.domain, "example.com");
@@ -1706,7 +1759,7 @@ body_pattern: user
         )
         .unwrap();
 
-        let settings = loader::load_all_from_dirs(vec![bundled, user]);
+        let settings = loader::load_all_from_dirs(vec![bundled, user]).unwrap();
         let setting = settings.iter().find(|s| s.name == "Example").unwrap();
 
         assert_eq!(setting.sitename, "Bundled");

@@ -1,0 +1,9 @@
+# Sample rootless Podman volume for narou.rs persistent data (/data).
+# Copy alongside narou-rs.container into ~/.config/containers/systemd/.
+# /data holds .narou/ (SQLite DB, settings, queue, login key), 小説データ/, webnovel/.
+# Do not delete this volume if you want to keep the library.
+[Unit]
+Description=narou.rs data volume
+
+[Volume]
+Driver=local

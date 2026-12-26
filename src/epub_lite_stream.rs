@@ -456,7 +456,7 @@ impl RenderState {
                 if index > end { self.after_metadata = false; }
             }
             if !self.wrappers.is_empty() {
-                self.pending_lines.extend(self.wrappers.drain(..));
+                self.pending_lines.append(&mut self.wrappers);
                 self.pending_lines.push_back(line);
                 return Ok(self.pending_lines.pop_front());
             }

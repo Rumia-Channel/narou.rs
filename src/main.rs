@@ -208,6 +208,11 @@ async fn main() {
         let _ = std::env::set_current_dir(&dir);
     }
 
+    if let Err(error) = narou_rs::server_profile::apply_process_environment() {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    }
+
     let mut args: Vec<String> = std::env::args().skip(1).collect();
 
     let global_flags = cli::preprocess_args(&mut args);
@@ -331,6 +336,9 @@ async fn run_command(
                 | Commands::Alias { .. }
                 | Commands::Login { .. }
                 | Commands::Api { .. }
+                | Commands::Db {
+                    action: commands::db::DbAction::MigrateD1 { .. },
+                }
         )
     {
         if let Err(error) = narou_rs::db::init_database() {
@@ -350,6 +358,12 @@ async fn run_command(
     // 未初期化のディレクトリ (.narou/ が無い) には読み込む対象が無いので、警告を
     // 出さずに飛ばす。init はこの後で .narou/ を作る。
     if narou_rs::db::narou_root_exists()
+        && !matches!(
+            &cli.command,
+            Commands::Db {
+                action: commands::db::DbAction::MigrateD1 { .. },
+            }
+        )
         && let Err(error) =
             narou_rs::native::site_definitions::install_effective_site_settings().await
     {

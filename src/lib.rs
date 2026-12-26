@@ -47,6 +47,8 @@ pub mod illustration_refs;
 pub mod transfer;
 #[cfg(feature = "native-runtime")]
 pub mod logger;
+#[cfg(feature = "native-runtime")]
+pub mod server_profile;
 #[cfg(any(feature = "native-runtime", feature = "worker-runtime"))]
 pub mod login;
 #[cfg(feature = "native-runtime")]

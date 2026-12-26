@@ -33,3 +33,9 @@ Implemented and verified after the syosetu.org 403 report for `download https://
 - `src/downloader/novel_info.rs`
 - `src/main.rs` for global `--user-agent` plumbing from the preceding UA work
 - `Cargo.toml` includes `ua_generator`
+
+## 2026-12-26 — issue #76 (再発: 奇数話だけ欠落し 12 話 → 6 話)
+- 実ページ `https://syosetu.org/novel/292490/` は引き続き現行 12 行 (奇数行が `episode-list__link episode-list__link--shaded`、偶数行が素の `episode-list__link`)。同梱 `syosetu.org.yaml` 2.1 は 12 行すべてを抽出でき、新しいサイト構造変更ではない。
+- 再現条件: 公式 v0.7.6 のクリーンな初期化では 12 話取得できるが、v0.7.6 の exe をライブラリ直下に置き、その隣の `webnovel/syosetu.org.yaml` が旧 v0.7.1 の version 1.9 (影付き行を許容しない class 完全一致) だと、旧ファイルが「同梱 bundle」として読まれて版ゲートをすり抜け、偶数話のみ 6 話になる。
+- 修正: ルート `build.rs` が `webnovel/*.yaml` を `bundled_sites.rs` としてコンパイル時埋め込み。`site_setting::bundled_site_yaml()` を不変の同梱正本にし、native の `shipped_bundle()` は実行ファイル隣を読まない。`SiteSetting::load_all()` / `loader::load_all_from_dirs()` は埋め込み定義を土台にディスク定義を version gate 付きで重ね、`init` のシードも埋め込み定義を書く。利用者側の同版以上の編集は従来どおり上書きとして効く。
+- 回帰テスト: `stale_hameln_yaml_beside_binary_cannot_replace_compiled_bundle`, `shipped_bundle_ignores_stale_hameln_file_in_the_library`, `init_seeds_compiled_site_definitions_without_overwriting_existing_files`。

@@ -1,0 +1,8 @@
+# Sample rootless Podman volume for narou.rs cache (/cache).
+# Copy alongside narou-rs.container into ~/.config/containers/systemd/.
+# Cache data is regenerable; deleting it while the container is stopped is safe.
+[Unit]
+Description=narou.rs cache volume
+
+[Volume]
+Driver=local

@@ -106,10 +106,17 @@ pub fn start_queue_workers(
         // 異なるサイトのダウンロードを同時に走らせる。同一サイトファミリーは
         // pop 時の除外で直列化する (running_jobs の family を参照)。
         let mut lanes = Vec::new();
-        for _ in 0..PARALLEL_DOWNLOAD_WORKERS {
+        let download_workers = PARALLEL_DOWNLOAD_WORKERS
+            .min(crate::server_profile::effective_download_parallel())
+            .max(1);
+        for _ in 0..download_workers {
             lanes.push(WorkerLane::Default);
         }
-        lanes.push(WorkerLane::Secondary);
+        let convert_workers = crate::server_profile::effective_convert_parallel()
+            .clamp(1, 4);
+        for _ in 0..convert_workers {
+            lanes.push(WorkerLane::Secondary);
+        }
         lanes
     } else {
         vec![WorkerLane::All]

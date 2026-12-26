@@ -1,0 +1,54 @@
+# Generic rootless Podman Quadlet example for the narou.rs Native Server.
+#
+# This is a starting point for self-hosting, not a production configuration.
+# Copy the narou-rs*.volume files and this file into
+# ~/.config/containers/systemd/, copy narou-rs.env.example to
+# ~/.config/narou-rs/narou-rs.env (chmod 600) and edit it, then:
+#   systemctl --user daemon-reload
+#   systemctl --user start narou-rs
+# See README.md in this directory for details.
+[Unit]
+Description=narou.rs Native Server (sample)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=ghcr.io/rumia-channel/narou-rs:stable
+ContainerName=narou-rs
+# Only the host loopback interface is published. Do not expose this port to all
+# interfaces without TLS/authentication in front of it.
+PublishPort=127.0.0.1:8080:8080
+# Disk-backed named volumes for persistent data and temporary work files.
+Volume=narou-rs-data.volume:/data
+Volume=narou-rs-config.volume:/config
+Volume=narou-rs-cache.volume:/cache
+Volume=narou-rs-tmp.volume:/tmp
+EnvironmentFile=%h/.config/narou-rs/narou-rs.env
+ReadOnly=true
+# Podman's --read-only mode creates an automatic memory-backed tmpfs on /tmp
+# (and other runtime dirs) by default, which would hide the disk volume above.
+# Disable that default so /tmp stays on narou-rs-tmp.volume.
+ReadOnlyTmpfs=false
+# Auto-update is intentionally disabled in this sample. To opt in, uncomment:
+# AutoUpdate=registry
+# Optional process-count limit (this belongs in [Container], not [Service]):
+# PidsLimit=256
+# Podman waits up to 60s for the container to stop (default is 10s).
+# Keep systemd's outer timeout longer so systemd does not terminate Podman's
+# stop handling before Podman's own timeout/SIGKILL path completes.
+StopTimeout=60
+
+[Service]
+Restart=on-failure
+RestartSec=5
+# systemd waits up to 90s (> StopTimeout=60) for Podman's stop/cleanup.
+TimeoutStopSec=90
+# Optional resource limits (these belong in [Service], not [Container]).
+# They are tuning examples only, not required defaults. They are upper bounds,
+# not reservations; overly strict limits can cause OOM kills or CPU starvation.
+# MemoryHigh=512M
+# MemoryMax=768M
+# CPUQuota=150%
+
+[Install]
+WantedBy=default.target

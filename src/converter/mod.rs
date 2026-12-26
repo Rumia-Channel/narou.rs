@@ -1496,6 +1496,9 @@ pub fn clear_section_convert_cache(id: i64) -> Result<()> {
 
 #[cfg(feature = "native-runtime")]
 fn section_convert_cache_dir() -> Result<PathBuf> {
+    if let Some(dir) = crate::server_profile::cache_dir() {
+        return Ok(dir.join(SECTION_CONVERT_CACHE_DIR_NAME));
+    }
     crate::db::with_database(|db| {
         Ok(db
             .inventory()
@@ -1568,7 +1571,56 @@ fn save_section_convert_bucket(id: &str, bucket: &HashMap<String, CacheEntry>) -
         std::fs::create_dir_all(parent)?;
     }
     crate::native::object_store::atomic_write_bytes(&path, &encoded)?;
+    enforce_section_convert_cache_limit(&path);
     Ok(())
+}
+
+/// Best-effort cache capacity enforcement. Oldest section-cache files are
+/// removed first; failures are ignored so a full or read-only cache filesystem
+/// cannot turn a successful conversion into an error.
+#[cfg(feature = "native-runtime")]
+fn enforce_section_convert_cache_limit(written: &std::path::Path) {
+    let Some(limit) = crate::server_profile::cache_max_bytes_for_writes() else {
+        return;
+    };
+    let Some(dir) = written.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("yaml") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        total = total.saturating_add(metadata.len());
+        let modified = metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((modified, path));
+    }
+    if total <= limit {
+        return;
+    }
+    files.sort_by_key(|(modified, path)| (*modified, path.clone()));
+    for (_, path) in files {
+        if total <= limit {
+            break;
+        }
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(metadata.len());
+        }
+    }
 }
 
 

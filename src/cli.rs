@@ -101,8 +101,11 @@ pub fn preprocess_args(args: &mut Vec<String>) -> GlobalFlags {
 
     // narou.rb `take_command_name`: .narou が無いディレクトリでは
     // help/version/init 以外のコマンド名を help に置き換え、トップレベルの
-    // help を表示して正常終了する。
+    // help を表示して正常終了する。ただし Native Server プロファイルの
+    // `web` は例外: 初回起動で空ライブラリを自動作成するため、コマンドを
+    // そのまま渡す (run_web_server が server プロファイルを確認して初期化)。
     if !narou_rs::db::narou_root_exists()
+        && !is_server_bootstrap_command(args, narou_rs::server_profile::is_server())
         && let Some(name) = args.first()
         && !matches!(name.as_str(), "help" | "version" | "init")
     {
@@ -134,6 +137,13 @@ pub fn preprocess_args(args: &mut Vec<String>) -> GlobalFlags {
     }
 
     flags
+}
+
+/// Server profile may start `web` in an uninitialized directory so its
+/// documented first-boot bootstrap can create the empty library. Every other
+/// command (and all local-profile commands) keep narou.rb's help replacement.
+fn is_server_bootstrap_command(args: &[String], server_profile: bool) -> bool {
+    server_profile && args.first().is_some_and(|name| name == "web")
 }
 
 pub fn parse_error_message(error: &clap::Error) -> Option<String> {
@@ -340,6 +350,9 @@ fn is_terminal_stdin() -> bool {
 }
 
 #[cfg(test)]
+#[allow(unknown_lints, clippy::items_after_test_module)]
+// The CLI command definitions follow the pre-existing test module in this
+// legacy layout file; moving them would create a large formatting-only diff.
 mod tests {
     use super::*;
     use std::collections::HashMap;
@@ -453,6 +466,18 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn server_profile_web_is_allowed_before_library_initialization() {
+        // First-boot containers have no .narou yet. Only server-profile web
+        // may proceed so run_web_server can create the empty library; local
+        // CLI behaviour keeps the narou.rb help replacement.
+        let web = vec!["web".to_string(), "--no-browser".to_string()];
+        let list = vec!["list".to_string()];
+        assert!(is_server_bootstrap_command(&web, true));
+        assert!(!is_server_bootstrap_command(&web, false));
+        assert!(!is_server_bootstrap_command(&list, true));
     }
 
     #[test]
