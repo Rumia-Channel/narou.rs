@@ -596,18 +596,22 @@ jobs:
           image="${IMAGE_NAME}:sha-$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
           name="narou-arm64-smoke-${GITHUB_RUN_ID:-local}"
           password="$(openssl rand -hex 16)"
+          # Publish the same port number the server binds internally: Host
+          # validation rejects a different public port (e.g. 18081 -> 8080)
+          # as Invalid Host before /readyz can answer.
+          port=18081
           cleanup() { docker rm -f "${name}" >/dev/null 2>&1 || true; }
           trap cleanup EXIT
           docker run -d --name "${name}" --platform linux/arm64 \
-            -p 127.0.0.1:18081:8080 \
+            -p "127.0.0.1:${port}:${port}" \
             -e NAROU_RS_CONTENT_BACKEND=sqlite \
             -e NAROU_RS_ASSET_BACKEND=local \
+            -e NAROU_RS_PORT="${port}" \
             -e NAROU_WEB_USER=smoke \
             -e NAROU_WEB_PASSWORD="${password}" \
             "${image}" >/dev/null
-          # arm64 を QEMU で実行すると初回初期化に約 2 分かかるため、ネイティブと同じ 120 秒では足りない。
-          deadline=$((SECONDS + 300))
-          until curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:18081/readyz >/dev/null 2>&1; do
+          deadline=$((SECONDS + 120))
+          until curl -fsS --noproxy '*' --max-time 5 "http://127.0.0.1:${port}/readyz" >/dev/null 2>&1; do
             if [ "$(docker inspect --format '{{.State.Running}}' "${name}" 2>/dev/null || echo false)" != "true" ]; then
               docker logs "${name}" 2>&1 | tail -n 60 >&2 || true
               echo "emulated arm64 container exited during startup" >&2
@@ -623,9 +627,9 @@ jobs:
           arch="$(docker exec "${name}" uname -m)"
           echo "emulated container architecture: ${arch}"
           test "${arch}" = "aarch64"
-          curl -fsS --noproxy '*' http://127.0.0.1:18081/healthz | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok" and d.get("service")=="narou_rs", d'
-          VERSION_JSON="$(curl -fsS --noproxy '*' http://127.0.0.1:18081/version)" python3 -c 'import json,os; d=json.loads(os.environ["VERSION_JSON"]); assert d.get("os")=="linux", d; assert d.get("profile")=="server", d; assert d.get("build_variant")=="gpl", d; assert d.get("arch") in ("aarch64","arm64"), d'
-          code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' http://127.0.0.1:18081/)"
+          curl -fsS --noproxy '*' "http://127.0.0.1:${port}/healthz" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status")=="ok" and d.get("service")=="narou_rs", d'
+          VERSION_JSON="$(curl -fsS --noproxy '*' "http://127.0.0.1:${port}/version")" python3 -c 'import json,os; d=json.loads(os.environ["VERSION_JSON"]); assert d.get("os")=="linux", d; assert d.get("profile")=="server", d; assert d.get("build_variant")=="gpl", d; assert d.get("arch") in ("aarch64","arm64"), d'
+          code="$(curl -sS --noproxy '*' -o /dev/null -w '%{http_code}' "http://127.0.0.1:${port}/")"
           test "${code}" = "401" || { echo "expected HTTP 401 for unauthenticated / on arm64 image, got ${code}" >&2; exit 1; }
           docker stop -t 60 "${name}" >/dev/null
           echo "Emulated arm64 smoke test passed."
