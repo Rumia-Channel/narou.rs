@@ -1,16 +1,26 @@
 use std::path::PathBuf;
 
+use crate::error::Result;
+
 use super::SiteSetting;
 
-pub fn load_all_from_dirs(load_dirs: Vec<PathBuf>) -> Vec<SiteSetting> {
-    let mut settings = Vec::new();
+/// コンパイル時に埋め込んだ同梱定義を土台に、各ディレクトリの定義を重ねる。
+///
+/// 2 件目以降の同名定義は [`super::merge_user_definition_yaml`] を通るため、
+/// 同梱版より古いファイル（実行ファイル隣に残った旧 `webnovel/` を含む）は
+/// 土台を置き換えられない。
+pub fn load_all_from_dirs(load_dirs: Vec<PathBuf>) -> Result<Vec<SiteSetting>> {
+    let mut settings = Vec::with_capacity(super::bundled::BUNDLED_SITE_YAML.len());
+    for (_, yaml) in super::bundled::BUNDLED_SITE_YAML {
+        settings.push(serde_yaml::from_str::<SiteSetting>(yaml)?);
+    }
     for dir in load_dirs {
         load_settings_from_dir(dir, &mut settings);
     }
     for setting in &mut settings {
         setting.compile();
     }
-    settings
+    Ok(settings)
 }
 
 fn load_settings_from_dir(dir: PathBuf, settings: &mut Vec<SiteSetting>) {

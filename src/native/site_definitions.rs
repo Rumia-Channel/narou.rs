@@ -104,39 +104,22 @@ pub async fn store_for_current_library() -> Result<Arc<dyn SiteDefinitionStore>>
     }
 }
 
-/// 配布物の `webnovel/*.yaml` を bundle として読む（実行ファイル隣 + dev の manifest）。
+/// 配布物の `webnovel/*.yaml` を bundle として返す。
 ///
-/// ユーザーが `webnovel/` を差し替えていない設定でも一覧に出るようにするための
-/// 土台で、実効定義はここにユーザー定義を重ねて決める。
-fn shipped_bundle() -> Result<Vec<(String, String)>> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        dirs.push(parent.join("webnovel"));
-    }
-    #[cfg(debug_assertions)]
-    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("webnovel"));
-
-    let mut bundle = Vec::new();
-    for dir in dirs {
-        let store = FsSiteDefinitions::new(dir);
-        for name in futures::executor::block_on(store.list())? {
-            if bundle.iter().any(|(existing, _): &(String, String)| existing == &name) {
-                continue;
-            }
-            if let Some(yaml) = futures::executor::block_on(store.get(&name))? {
-                bundle.push((name, yaml));
-            }
-        }
-    }
-    Ok(bundle)
+/// 実行ファイル隣のファイルは利用者が編集でき、ライブラリ直下に実行ファイルを
+/// 置いた構成ではそのライブラリ自身の古い利用者定義でもある。版ゲートの土台が
+/// 可変ファイルに左右されないよう、正本はコンパイル時に埋め込んだ定義を使う。
+fn shipped_bundle() -> Vec<(String, String)> {
+    crate::downloader::site_setting::bundled_site_yaml()
+        .iter()
+        .map(|(name, yaml)| ((*name).to_string(), (*yaml).to_string()))
+        .collect()
 }
 
 /// 管理（Web UI / CLI）が使うサービス。保存方式に応じたストアを選ぶ。
 pub async fn site_definition_service() -> Result<SiteDefinitions> {
     Ok(SiteDefinitions::new(
-        shipped_bundle()?,
+        shipped_bundle(),
         store_for_current_library().await?,
     ))
 }
@@ -150,7 +133,7 @@ pub async fn site_definition_service() -> Result<SiteDefinitions> {
 /// [`crate::downloader::site_setting::effective_site_settings`] を使う。
 pub async fn install_effective_site_settings() -> Result<()> {
     let store = store_for_current_library().await?;
-    let service = SiteDefinitions::new(shipped_bundle()?, store);
+    let service = SiteDefinitions::new(shipped_bundle(), store);
     install_runtime_snapshot(&service).await
 }
 
@@ -328,6 +311,47 @@ mod tests {
         // 後始末: ファイル由来のスナップショットへ戻す (他テストと共有する状態)。
         crate::downloader::site_setting::install_effective_site_settings(
             SiteSetting::load_all().unwrap_or_default(),
+        );
+    }
+
+    #[tokio::test]
+    async fn shipped_bundle_ignores_stale_hameln_file_in_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("syosetu.org.yaml"),
+            "name: ハーメルン\nversion: 1.9\nsubtitles: 'disabled'\n",
+        )
+        .unwrap();
+        let service = SiteDefinitions::new(
+            shipped_bundle(),
+            Arc::new(FsSiteDefinitions::new(dir.path().to_path_buf())),
+        );
+
+        let effective = service.effective_runtime().await.unwrap();
+        let (_, yaml) = effective
+            .iter()
+            .find(|(name, _)| name == "syosetu.org.yaml")
+            .unwrap();
+        let setting = SiteSetting::load_bundled(&[yaml.as_str()])
+            .unwrap()
+            .remove(0);
+        assert!(
+            setting.version >= 2.1,
+            "stale library copy won: {}",
+            setting.version
+        );
+        let toc_source = concat!(
+            r#"<li class="episode-list__item"><a href="./1.html" class="episode-list__link episode-list__link--shaded"><span class="episode-list__mark"></span><span class="episode-list__title" >奇数話</span><time class="episode-list__date">2026/12/10 22:00</time><span class="episode-list__revision"></span></a></li>"#,
+            r#"<li class="episode-list__item"><a href="./2.html" class="episode-list__link"><span class="episode-list__mark"></span><span class="episode-list__title" >偶数話</span><time class="episode-list__date">2026/12/11 10:30</time><span class="episode-list__revision"></span></a></li>"#,
+        );
+        let rows =
+            crate::downloader::toc::parse_subtitles(&setting, toc_source, &Default::default())
+                .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.index.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
         );
     }
 }
