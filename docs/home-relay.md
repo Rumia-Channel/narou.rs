@@ -151,6 +151,8 @@ Windows の OS 標準 curl は Schannel を使用し、自宅回線のハーメ�
 
 ## 5. Worker に設定する
 
+> **注意 (2026-12-26)**: VPS + Rootless Podman 環境への移行に伴い、`.github/workflows/platform.yml` の `worker-deploy-develop` / `worker-deploy-production` は `if: false` で無効化されています。現在の GitHub Actions は Worker や Relay を実環境へ配備しません。以下は CI デプロイを復活させた場合の手順です。
+
 GitHub Actions の Secrets を更新します（本リポジトリの CI を使う場合）。
 
 | Secret | 値 |

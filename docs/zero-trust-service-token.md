@@ -2,6 +2,8 @@
 
 外部公開 API（`/api/v1`・`/api/v2`）を Cloudflare Workers で使うときは、Cloudflare Zero Trust（Access）の **Service Token** を必要とします。このトークンは**手動で作成**してください。CI では作成しません。
 
+> **注意 (2026-12-26)**: VPS + Rootless Podman 環境への移行に伴い、Cloudflare 実環境を操作する CI/CD は無効化されています。現在の GitHub Actions は Worker のデプロイや secret の投入を行いません。以下は CI デプロイを復活させた場合の手順です。
+
 ## なぜ CI では作らないか
 
 - Service Token は Cloudflare アカウントに対する資格情報です。CI が持つ `CLOUDFLARE_API_TOKEN`（アカウント管理権限）を使って自動発行させると、配備のたびに資格情報を自動発行（mint）できる状態になります。発行権限は運用者に限ったほうが安全です。

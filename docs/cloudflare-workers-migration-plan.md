@@ -4,6 +4,15 @@ v0.4.x 系で進めてきた Worker 対応を「本番で使える状態」ま�
 Phase 1-8 の抽象化（`docs/platform-abstraction.md`）で port の境界は既に引かれており、
 本計画はその上に載る**足回り・保存基盤・機能の穴埋め**を扱う。
 
+> [!IMPORTANT]
+> **2026-12-26: VPS + Rootless Podman 環境への移行に伴い、Cloudflare 実環境を操作する CI/CD を無効化している。**
+> `.github/workflows/platform.yml` の `worker-deploy-develop` / `worker-deploy-production` と、
+> Cloudflare 実環境を利用する `.github/workflows/transfer-fixture.yml`（呼び出し先の `fixture` / `cleanup` を含む）は、
+> 各 Job に `if: false` を指定して停止している。切り替え用の GitHub Variables は使わない。
+> 既存の Workers・D1・Queues・Relay などの Cloudflare リソースは変更も停止もしていない。
+> 復活させる場合は、各 Job に残した旧 `if` 条件のコメントを外し、`if: false` を削除する。
+> 以下は無効化前の設計・手順の記録であり、現在の CI から配備・fixture 実行は行われない。
+
 ## 実装状況 (2026-09-26 記録・後続完了分を反映)
 
 | Phase | 状態 |
@@ -12,11 +21,11 @@ Phase 1-8 の抽象化（`docs/platform-abstraction.md`）で port の境界は�
 | P0b 署名と S3 アダプタ | ✅ 完了 (`23338ec`, `ed87fcd`) |
 | P0c 保存先の振り分け (SplitStore) | ✅ 完了 (`SplitStore` + `asset_backend`、mock 2 系統で固定) |
 | P0d D1→S3 移行 | 挿絵の既存 API に加え、本文・履歴用の独立した `/api/admin/content-migration` を実装。本文を D1 の列へ展開する旧計画は撤回 |
-| P0e 契約テスト + CI デプロイ | ✅ 契約テストは CI (`worker-contract`)、配備は `develop` / `main` の push 後に環境別に自動 (`worker-deploy-*`) |
+| P0e 契約テスト + CI デプロイ | ✅ 契約テストは CI (`worker-contract`) で継続。配備 (`worker-deploy-*`) は実装済みだが、上記のとおり現在は無効化 |
 | P1 取得系を閉じる | ✅ 完了（URL 検証・Cookie・設定・サイト定義差し替えまで解消済み。§2.2 参照） |
 | P2 変換を Worker へ | ✅ 完了（`ConvertService` および要求時 EPUB ストリーミング生成が動作。MOBI 等の外部プロセス依存は 501 / `blocked` で明示拒否） |
 | P3 Web UI 移植 | ✅ 完了（`[assets]` 配信、フロント呼出 API 一式、`PUSH_HUB` による `/ws` 進捗配信、Cookie 認証を実装済み） |
-| P4 運用 | ◐ 進行中（S3 必須配備・契約テスト・自動配備・読み取り負荷対策まで実装済み。バックアップ／復旧運用は継続整備） |
+| P4 運用 | ◐ 進行中（S3 必須配備・契約テスト・自動配備・読み取り負荷対策まで実装済み。自動配備は現在無効化。バックアップ／復旧運用は継続整備） |
 
 ### P1 の内訳 (2026-09-26 時点の実測)
 
@@ -333,6 +342,8 @@ EPUB や外部 API の要求は管理 Worker を中継せず、既存 URL・Acce
 DNS レコード・Access アプリケーション・認証ポリシーは変更しない。
 公開ドメインを持たない develop 検証では、配信用の `workers.dev` URL を直接使う。
 読み取り専用の範囲とメモリ上限は [`external-api.md`](external-api.md#workers-の配信用-worker) を参照。
+
+> **現在は無効化済み**: VPS + Rootless Podman 環境への移行に伴い、下記のデプロイジョブは `if: false` で停止している（冒頭の注記参照）。以下の表と secret 一覧は復活させる場合の設定である。
 
 トリガーは `.github/workflows/platform.yml`:
 

@@ -177,8 +177,11 @@ jobs:
     runs-on: ubuntu-latest
     environment: *cache-environment
     timeout-minutes: 45
-    env: &require-codec
+    env:
       NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
+      # `cargo test --workspace` は narou_worker の worker-runtime 経由で narou_rs の lite も有効にする。
+      # browser EPUB の埋込み契約テストを実行するため、epub-codec artifact も検証して受け取る。
+      NAROU_RS_REQUIRE_EPUB_ARTIFACTS: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -192,6 +195,10 @@ jobs:
         with:
           name: transfer-codec
           path: target/transfer-artifacts
+      - uses: actions/download-artifact@v7
+        with:
+          name: epub-codec
+          path: target/epub-artifacts
       - name: Regression - SQLite converter settings (issue 22)
         run: cargo test -p narou_rs --lib converter_reads_sqlite_backed_default_and_force_settings
       - name: Regression - latest list ordering (issue 21)
@@ -211,7 +218,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: *cache-environment
     timeout-minutes: 45
-    env: *require-codec
+    env: &require-codec
+      NAROU_RS_REQUIRE_TRANSFER_ARTIFACTS: "1"
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -416,9 +424,14 @@ jobs:
   # target 名から導出して冪等に作る。変換用の binding と物理名も CI が生成する。
   worker-deploy-develop:
     name: Deploy Worker (develop)
-    if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/develop')
-      || (github.event_name == 'workflow_dispatch' && inputs.target == 'develop')
+    # VPS + Rootless Podman 環境へ移行したため、Cloudflare 実環境へのデプロイを無効化する。
+    # この Job は Workers のデプロイ、D1 / Queues の作成・更新、Secrets の更新、
+    # Custom Domain / Routes の反映、Relay の実環境操作、デプロイ後の Smoke Test を行う。
+    # 旧条件 (復活させる場合は下のコメントを外す):
+    # if: >-
+    #   (github.event_name == 'push' && github.ref == 'refs/heads/develop')
+    #   || (github.event_name == 'workflow_dispatch' && inputs.target == 'develop')
+    if: false
     # 外部リレーの配置・更新は本体の検証と配備から独立して管理する。
     needs: [regressions, checks, native, native-gpl, browser, wasm, worker, worker-contract, license]
     runs-on: ubuntu-latest
@@ -504,10 +517,15 @@ jobs:
 
   worker-deploy-production:
     name: Deploy Worker (production)
-    if: >-
-      github.ref == 'refs/heads/main'
-      && (github.event_name == 'push'
-          || (github.event_name == 'workflow_dispatch' && inputs.target == 'production'))
+    # VPS + Rootless Podman 環境へ移行したため、Cloudflare 実環境へのデプロイを無効化する。
+    # この Job は Workers のデプロイ、D1 / Queues の作成・更新、Secrets の更新、
+    # Custom Domain / Routes の反映、Relay の実環境操作、デプロイ後の Smoke Test を行う。
+    # 旧条件 (復活させる場合は下のコメントを外す):
+    # if: >-
+    #   github.ref == 'refs/heads/main'
+    #   && (github.event_name == 'push'
+    #       || (github.event_name == 'workflow_dispatch' && inputs.target == 'production'))
+    if: false
     needs: [regressions, checks, native, native-gpl, browser, wasm, worker, worker-contract, license]
     runs-on: ubuntu-latest
     concurrency:

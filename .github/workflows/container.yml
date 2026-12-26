@@ -568,8 +568,8 @@ jobs:
           docker buildx imagetools create "${args[@]}" "${IMAGE_NAME}@${amd64}" "${IMAGE_NAME}@${arm64}"
           inspect="$(docker buildx imagetools inspect "${IMAGE_NAME}:${tags[0]}")"
           printf '%s\n' "${inspect}"
-          printf '%s\n' "${inspect}" | grep -q 'Platform: linux/amd64' || { echo "manifest lacks linux/amd64" >&2; exit 1; }
-          printf '%s\n' "${inspect}" | grep -q 'Platform: linux/arm64' || { echo "manifest lacks linux/arm64" >&2; exit 1; }
+          printf '%s\n' "${inspect}" | grep -Eq 'Platform:[[:space:]]+linux/amd64' || { echo "manifest lacks linux/amd64" >&2; exit 1; }
+          printf '%s\n' "${inspect}" | grep -Eq 'Platform:[[:space:]]+linux/arm64' || { echo "manifest lacks linux/arm64" >&2; exit 1; }
           echo "Published: ${tags[*]}"
 
   cross-arch-smoke:
