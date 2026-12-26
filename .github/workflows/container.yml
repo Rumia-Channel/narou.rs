@@ -422,8 +422,7 @@ jobs:
             -e NAROU_WEB_USER=smoke \
             -e NAROU_WEB_PASSWORD="${password}" \
             "${IMAGE}" >/dev/null
-          # arm64 を QEMU で実行すると初回初期化に約 2 分かかるため、ネイティブと同じ 120 秒では足りない。
-          deadline=$((SECONDS + 300))
+          deadline=$((SECONDS + 120))
           until curl -fsS --noproxy '*' --max-time 3 "http://127.0.0.1:${port}/readyz" >/dev/null 2>&1; do
             if [ "$(docker inspect --format '{{.State.Running}}' "${auth_name}" 2>/dev/null || echo false)" != "true" ]; then
               docker logs "${auth_name}" 2>&1 | tail -n 60 >&2 || true
@@ -606,7 +605,8 @@ jobs:
             -e NAROU_WEB_USER=smoke \
             -e NAROU_WEB_PASSWORD="${password}" \
             "${image}" >/dev/null
-          deadline=$((SECONDS + 120))
+          # arm64 を QEMU で実行すると初回初期化に約 2 分かかるため、ネイティブと同じ 120 秒では足りない。
+          deadline=$((SECONDS + 300))
           until curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:18081/readyz >/dev/null 2>&1; do
             if [ "$(docker inspect --format '{{.State.Running}}' "${name}" 2>/dev/null || echo false)" != "true" ]; then
               docker logs "${name}" 2>&1 | tail -n 60 >&2 || true
