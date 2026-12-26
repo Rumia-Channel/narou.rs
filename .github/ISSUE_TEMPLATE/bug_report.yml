@@ -6,7 +6,7 @@ body:
     attributes:
       label: narou.rs のバージョン
       description: CLI では `narou_rs version` で確認できます。分からない場合は「不明」と入力してください。
-      placeholder: "例: v0.7.6"
+      placeholder: "例: v0.7.7"
     validations:
       required: true
 

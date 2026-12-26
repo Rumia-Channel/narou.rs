@@ -14,7 +14,7 @@
 #   --build-arg FEATURES='lite,...' overrides the cargo feature list; it must stay
 #                                 consistent with VARIANT (lite/worker-runtime = GPL).
 #   --build-arg RELEASE_BUILD=1   marks the binary as a release build (clean version).
-#   --build-arg VERSION=0.7.6 REVISION=<sha> LICENSES=GPL-3.0-only  OCI labels.
+#   --build-arg VERSION=0.7.7 REVISION=<sha> LICENSES=GPL-3.0-only  OCI labels.
 #
 # The build stage compiles for the target platform selected by --platform (buildx /
 # podman) or the host architecture for a plain `podman build`. Cross-architecture

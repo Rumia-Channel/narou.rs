@@ -87,7 +87,7 @@ docker build -f Containerfile -t ghcr.io/rumia-channel/narou-rs:local .
 podman build \
   --build-arg VARIANT=gpl \
   --build-arg RELEASE_BUILD=1 \
-  --build-arg VERSION=0.7.6 \
+  --build-arg VERSION=0.7.7 \
   --build-arg REVISION="$(git rev-parse HEAD)" \
   --build-arg LICENSES=GPL-3.0-only \
   -t ghcr.io/rumia-channel/narou-rs:local .

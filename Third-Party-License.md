@@ -1322,7 +1322,7 @@ limitations under the License.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_rs 0.7.6
+- narou_rs 0.7.7
 
 ```text
 BSD 2-Clause License
@@ -1355,8 +1355,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### BSD 2-Clause &quot;Simplified&quot; License (`BSD-2-Clause`)
 
 Used by:
-- narou_relay 0.7.6
-- narou_transfer_wasm 0.7.6
+- narou_relay 0.7.7
+- narou_transfer_wasm 0.7.7
 
 ```text
 Copyright (c) <year> <owner> 
@@ -1615,8 +1615,8 @@ PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 - aozora_epub3_lite 0.2.2
-- narou_epub_wasm 0.7.6
-- narou_worker 0.7.6
+- narou_epub_wasm 0.7.7
+- narou_worker 0.7.7
 
 ```text
 GNU GENERAL PUBLIC LICENSE

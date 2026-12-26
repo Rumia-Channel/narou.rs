@@ -3,7 +3,7 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
-## 未リリース (develop) — Native Server 向け実行プロファイルと S3 正本バックエンド
+## v0.7.7 — Native Server の自己ホスト対応、仮想小説 EPUB の高速化、Cloudflare CI の停止
 
 - Native に `server` 実行プロファイルを追加しました（`NAROU_RS_PROFILE=server` / `server-profile: server`）。ヘッドレスで起動し、空のライブラリは初回に自動作成、SQLite を管理 DB の標準とし、本文・挿絵・変換素材は S3 互換ストレージを正本にできます。従来の Local / Cloudflare Workers の既定と互換性は維持します。
 - Native の S3 コンテンツバックエンド (`s3.content-backend=s3` / `NAROU_RS_CONTENT_BACKEND=s3`) を追加しました。Cloudflare Workers が S3 に保存した既存の `content_objects` / `transfer_object_refs` / 挿絵プール / `content/<nonce>.bin` をキー・prefix・圧縮形式・ハッシュ・ID・参照関係を変えずに読みます。S3 転送のタイムアウト・上限付きリトライ・同時接続数も設定できます。
@@ -12,6 +12,14 @@
 - 運用向けに `GET /healthz`、`GET /readyz`、`GET /version` を追加し、SIGTERM での graceful shutdown と server プロファイルでの未完了ジョブ復旧を行います。SQLite オンラインバックアップ（`narou_rs_backup`）・S3 設定・D1 移行・バックアップ/リストア・Dantalian API 契約・推奨リソースのドキュメントと、Multi-stage `Containerfile` / GHCR 配布 workflow を追加しました。
 - 汎用の自己ホスト向け Quadlet サンプルを `deploy/examples/quadlet/` に整理しました。`/data`・`/config`・`/cache`・`/tmp` を名前付き Volume にし、`/tmp` は 256MiB の tmpfs ではなくディスクベースにしています。Podman の `--read-only` が既定で作る自動 tmpfs を止める `ReadOnlyTmpfs=false` も設定し、`/tmp` が実際にディスク Volume になることを rootless Podman で確認しました。停止待ちは `[Container] StopTimeout=60`、`[Service] TimeoutStopSec=90` とし、systemd が Podman の停止処理を途中で打ち切らないよう後者を長く取っています。サンプルには特定ホスト向けのリソース上限や AutoUpdate を既定で入れず、任意設定と注意点をドキュメントに分けました。S3 資格情報は `S3_ACCESS_KEY_ID_FILE` / `S3_SECRET_ACCESS_KEY_FILE` でも読み込めます。
 - Native Server の初回起動で、未初期化ディレクトリの `web` が CLI のヘルプ表示に置き換えられてコンテナが終了する問題を修正しました。`server` プロファイルでは非対話で空ライブラリを初期化し、AozoraEpub3 の対話設定やブラウザ起動確認で待たず、UI ブートストラップトークンをログへ出力しません。コンテナ CI の native-tests に WASM artifact 構築、smoke に全 4 Volume の `/tmp` 書込み・永続化確認を追加し、workspace clippy の既存 lint も修正しました。
+- **仮想小説の EPUB 配信を高速化しました**。メンバーごとの本文・挿絵を 1 パスで読み込んで参照とハッシュを固定し、読み取りリースをまとめて更新・失効時は再取得します。通常作品のブラウザ EPUB plan でも本文・挿絵の存在確認をまとめ、仮想小説の plan はメタデータだけで生成して結果を S3 にキャッシュし、古いものを latest-K で回収します（plan schema 3 / WASM ABI 2）。
+- **EPUB 内の重複画像を内容ハッシュで統合するようにしました**。同じ挿絵が複数のファイル名で含まれていても 1 件にまとめ、参照を代表画像へ付け替えます。明示的な表紙は重複除去の前に表紙として確保するため、本文と同じ画像でも表紙が失われません。Native GPL・Workers・ブラウザ WASM の EPUB 生成に適用されます。
+- **同梱のサイト定義を実行ファイルへ埋め込むようにしました**。ライブラリや実行ファイル隣に古い `webnovel/syosetu.org.yaml` が残っていても、埋め込み済みの新しい定義を土台にして利用者定義を重ねるため、古いハーメルン定義による目次の取りこぼしを防ぎます。
+- **ncode 条件で仮想小説を検索できる範囲を広げました**。作品一覧の `ncode` フィルターでも、バーチャル小説は所属メンバーの ncode に一致するようになりました（Native SQLite / YAML・Workers・外部 API・MCP）。
+- **CLI・Web UI・ドキュメントの日本語表記を整理しました**。Rust 拡張コマンドのヘルプ、仮想小説の用語、実行時メッセージ、新機能ツアー、設定説明、運用ガイド、issue テンプレートの表記と説明を統一しました。
+- **Cloudflare 実環境への CI/CD 操作を停止しました**。VPS + Rootless Podman 環境への移行に伴い、`worker-deploy-develop` / `worker-deploy-production` と Cloudflare を使う Transfer fixture を `if: false` で無効化しました。Native・Workers・WASM・ブラウザ EPUB のビルドとローカルテスト、OCI ビルド/GHCR 配布、GitHub Release は継続します。Container CI のマルチアーキテクチャ manifest 検査と QEMU arm64 スモーク、Platform CI の EPUB 埋込みテストも修正しました。
+
+変更一覧は [v0.7.6...v0.7.7](https://github.com/Rumia-Channel/narou.rs/compare/v0.7.6...v0.7.7) を参照してください。
 
 ## v0.7.6 — GPL 版へのブラウザ EPUB エンジン同梱と全ソースのブラウザ変換
 
