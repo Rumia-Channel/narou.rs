@@ -3,6 +3,13 @@
 各バージョンの主な変更点です。網羅的な差分は各節の compare リンクを参照してください。
 コマンド互換性や未完了項目は [`COMMANDS.md`](COMMANDS.md)、導入と操作は [`README.md`](README.md) を参照してください。
 
+## v0.7.8 — Container CI の rustfmt 修正とリリース前検証の共通化
+
+- `src/commands/init.rs` の rustfmt 差分を修正し、Container image CI の formatting ゲートを通過するようにしました。既存の無関係なファイルへ広げた整形は行っていません。
+- Container CI の変更ファイル向け rustfmt ゲートを `scripts/check-rustfmt-gate.sh` に共通化しました。新規追加ファイルと変更前に整形済みだったファイルだけを厳格検査する既存の規則を保ち、`--base` で未コミット・untracked の Rust 変更も含めたローカル事前検証ができます。版数・ライセンス更新後に `scripts/check-release-preflight.sh` で同じゲートとライセンス表記の同期を確認する手順をリリース手順書と GHCR ドキュメントへ追加しました。
+
+変更一覧は [v0.7.7...v0.7.8](https://github.com/Rumia-Channel/narou.rs/compare/v0.7.7...v0.7.8) を参照してください。
+
 ## v0.7.7 — Native Server の自己ホスト対応、仮想小説 EPUB の高速化、Cloudflare CI の停止
 
 - Native に `server` 実行プロファイルを追加しました（`NAROU_RS_PROFILE=server` / `server-profile: server`）。ヘッドレスで起動し、空のライブラリは初回に自動作成、SQLite を管理 DB の標準とし、本文・挿絵・変換素材は S3 互換ストレージを正本にできます。従来の Local / Cloudflare Workers の既定と互換性は維持します。
