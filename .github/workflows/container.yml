@@ -52,8 +52,9 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_MULTIPLEXING: "false"
   IMAGE_NAME: ghcr.io/rumia-channel/narou-rs
-  # Registry login + push happen only for push events. PRs and manual runs build locally.
-  PUSH_IMAGES: ${{ github.event_name == 'push' }}
+  # Registry login + push happen only for push events in the upstream repository.
+  # PRs, forks and manual runs build locally without pushing.
+  PUSH_IMAGES: ${{ github.event_name == 'push' && github.repository == 'Rumia-Channel/narou.rs' }}
 
 jobs:
   fmt:
@@ -503,7 +504,7 @@ jobs:
   manifest:
     name: Publish multi-arch manifest
     needs: [fmt, clippy, native-tests, worker-compat, image]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.repository == 'Rumia-Channel/narou.rs'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -575,7 +576,7 @@ jobs:
   cross-arch-smoke:
     name: Cross-arch arm64 smoke (QEMU)
     needs: [manifest]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.repository == 'Rumia-Channel/narou.rs'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
