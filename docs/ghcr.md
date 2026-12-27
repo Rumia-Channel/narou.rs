@@ -23,7 +23,7 @@
 |---|---|---|
 | `stable` | `main` への push で、fmt / clippy / Native tests / Worker 互換テスト / 両アーキテクチャのビルド・スモーク / マニフェスト検証が**すべて成功**した後にのみ更新 | リリース検証済みブランチ `main` の最新コミット。PR や未検証コミットからは作られない |
 | `develop` | `develop` への push で、同じ全ゲート成功後にのみ更新 | 開発版の最新コミット |
-| `vX.Y.Z` (プッシュされたタグ名) | `v*` または数字で始まるリリースタグの push で、全ゲート成功後、かつタグが `Cargo.toml` のバージョンと一致する場合にのみ更新 | リリース版。`+` は `-` に置換して OCI タグとして有効な形にする (例: `v0.7.7+build.1` → `v0.7.7-build.1`) |
+| `vX.Y.Z` (プッシュされたタグ名) | `v*` または数字で始まるリリースタグの push で、全ゲート成功後、かつタグが `Cargo.toml` のバージョンと一致する場合にのみ更新 | リリース版。`+` は `-` に置換して OCI タグとして有効な形にする (例: `v0.7.8+build.1` → `v0.7.8-build.1`) |
 | `sha-<short>` | 成功したすべての非 PR push (`develop` / `main` / バージョンタグ) | コミット SHA の先頭 7 桁による不変な識別子。全ゲート成功後にのみ作成 |
 
 - **`latest` タグはありません**。通常運用では `stable` または固定のバージョンタグ / digest を使用してください。
@@ -73,7 +73,7 @@ docker pull --platform linux/arm64 ghcr.io/rumia-channel/narou-rs:stable
 podman pull --arch arm64 ghcr.io/rumia-channel/narou-rs:stable
 
 # バージョン固定
-docker pull ghcr.io/rumia-channel/narou-rs:v0.7.7
+docker pull ghcr.io/rumia-channel/narou-rs:v0.7.8
 ```
 
 multi-arch マニフェストの中身と digest を確認する:
@@ -100,7 +100,7 @@ docker image inspect ghcr.io/rumia-channel/narou-rs:stable \
 | `org.opencontainers.image.source` / `url` | `https://github.com/Rumia-Channel/narou.rs` |
 | `org.opencontainers.image.documentation` | `https://github.com/Rumia-Channel/narou.rs/blob/develop/docs/container.md` |
 | `org.opencontainers.image.revision` | ビルド元コミット SHA |
-| `org.opencontainers.image.version` | `Cargo.toml` のバージョン (例 `0.7.7`) |
+| `org.opencontainers.image.version` | `Cargo.toml` のバージョン (例 `0.7.8`) |
 | `org.opencontainers.image.licenses` | `GPL-3.0-only` (GPL 配布イメージ) |
 | `org.opencontainers.image.base.name` | `docker.io/library/debian:stable-slim` |
 | `io.github.narou-rs.variant` | `gpl` |
@@ -124,7 +124,7 @@ PR のパスフィルタは `Containerfile`、`.dockerignore`、このワーク�
 
 | ジョブ | 内容 |
 |---|---|
-| `fmt` | 新規追加された Rust ファイルと、変更前の時点で整形済みだった変更ファイルに `rustfmt --edition 2024 --check` を厳格適用 (変更前から未整形だった既存ファイルは警告のみで、無関係な全ファイル再整形を強制しない)。ワークスペース全体の `cargo fmt --all -- --check` は既存の未整形コードがあるため助言的 (advisory) に結果のみ表示 |
+| `fmt` | 新規追加された Rust ファイルと、変更前の時点で整形済みだった変更ファイルに `rustfmt --edition 2024 --check` を厳格適用 (変更前から未整形だった既存ファイルは警告のみで、無関係な全ファイル再整形を強制しない)。ゲート本体は `scripts/check-rustfmt-gate.sh` に共通化し、CI は `EVENT_NAME` / `PR_BASE` / `PUSH_BEFORE` から基準を決める。リリース前は版数・ライセンス表記の更新後に `bash scripts/check-release-preflight.sh --base <統合前の origin/main コミット>` を実行し、同じゲートで未コミット・untracked の Rust 変更も含めて事前確認する。明示的に修正した既存ファイルは `rustfmt --edition 2024 --check <file>` でも確認する。ワークスペース全体の `cargo fmt --all -- --check` は既存の未整形コードがあるため助言的 (advisory) に結果のみ表示 |
 | `clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | `native-tests` | `cargo test --workspace --all-targets --no-fail-fast` (`MALLOC_CHECK_=3`, `MALLOC_PERTURB_=165`) |
 | `worker-compat` | Worker ランタイム互換の wasm コンパイル確認 (`narou_rs` の `worker-runtime`、`narou_worker`) と workerd 不要の自己完結 Node テスト (`transfer_trace`, `transfer_transport`, `ui_latency`)。完全な workerd 契約テスト群は `platform.yml` が担当 |
@@ -165,9 +165,9 @@ PR のパスフィルタは `Containerfile`、`.dockerignore`、このワーク�
 
    ```sh
    docker buildx imagetools inspect ghcr.io/rumia-channel/narou-rs:stable
-   docker buildx imagetools inspect ghcr.io/rumia-channel/narou-rs:v0.7.7
-   docker pull ghcr.io/rumia-channel/narou-rs:v0.7.7
-   docker run --rm --entrypoint narou_rs ghcr.io/rumia-channel/narou-rs:v0.7.7 --version
+   docker buildx imagetools inspect ghcr.io/rumia-channel/narou-rs:v0.7.8
+   docker pull ghcr.io/rumia-channel/narou-rs:v0.7.8
+   docker run --rm --entrypoint narou_rs ghcr.io/rumia-channel/narou-rs:v0.7.8 --version
    ```
 
    `cross-arch-smoke` ジョブが green であることも確認します。
