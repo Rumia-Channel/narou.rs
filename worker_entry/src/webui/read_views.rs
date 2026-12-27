@@ -43,6 +43,9 @@ use worker::{console_log, Env, Fetch, Headers, Method, Request, RequestInit, Res
 use crate::composition::WorkerRuntime;
 
 use narou_rs::application::settings_view::MAX_WEB_TEXT_INPUT_BYTES;
+use narou_rs::application::version_compare::{
+    RELEASES_ATOM_URL, RELEASES_PAGE_URL, parse_latest_release_from_atom,
+};
 use narou_rs::application::web_payloads::{VersionInfoPayload, version_update_available};
 use narou_rs::application::webui::diff::{
     DIFF_CLEAN_FAILED, diff_cleaned_message, diff_content_label, diff_list_entry,
@@ -61,11 +64,6 @@ use super::{api_response, configured_tag_color, json_error, max_web_targets, que
 /// alias 行の scope/key は `narou_rs::application::aliases` が持つ。
 const INVENTORY_SCOPE: &str = "inv";
 const NOTEPAD_KEY: &str = "notepad";
-/// native `src/web/misc.rs::version_latest` と同じ参照先。
-const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/Rumia-Channel/narou.rs/releases/latest";
-const RELEASES_PAGE_URL: &str =
-    "https://github.com/Rumia-Channel/narou.rs/releases/latest";
 /// native `narou_rs::version::NAME`。
 const APP_NAME: &str = "narou.rs";
 
@@ -807,7 +805,7 @@ async fn version_latest() -> worker::Result<Response> {
     let mut init = RequestInit::new();
     init.with_method(Method::Get);
     init.with_headers(headers);
-    let request = Request::new_with_init(RELEASES_API_URL, &init)
+    let request = Request::new_with_init(RELEASES_ATOM_URL, &init)
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
     let response = Fetch::Request(request).send().await;
     let url_fallback = RELEASES_PAGE_URL;
@@ -815,22 +813,24 @@ async fn version_latest() -> worker::Result<Response> {
 
     match response {
         Ok(mut resp) if (200..=299).contains(&resp.status_code()) => {
-            let json_text = resp.text().await.unwrap_or_default();
-            let json: serde_json::Value = serde_json::from_str(&json_text).unwrap_or_default();
-            let latest = json["tag_name"]
-                .as_str()
-                .or_else(|| json["name"].as_str())
-                .map(narou_rs::application::version_compare::version_core)
-                .unwrap_or_default();
-            let current_plain = narou_rs::application::version_compare::version_core(WORKER_VERSION);
-            let update_available = version_update_available(&latest, &current_plain);
-            Response::from_json(&info.latest(
-                &latest,
-                update_available,
-                json["html_url"].as_str().unwrap_or(url_fallback),
-                Some(SELF_UPDATE_UNAVAILABLE_REASON),
-                false,
-            ))
+            let text = resp.text().await.unwrap_or_default();
+            match parse_latest_release_from_atom(&text) {
+                Some((latest, url)) => {
+                    let current_plain = narou_rs::application::version_compare::version_core(WORKER_VERSION);
+                    let update_available = version_update_available(&latest, &current_plain);
+                    Response::from_json(&info.latest(
+                        &latest,
+                        update_available,
+                        &url,
+                        Some(SELF_UPDATE_UNAVAILABLE_REASON),
+                        false,
+                    ))
+                }
+                None => Response::from_json(&info.latest_failure(
+                    "latest version response could not be parsed",
+                    url_fallback,
+                )),
+            }
         }
         Ok(resp) => Response::from_json(&info.latest_failure(
             &format!("latest version request failed: {}", resp.status_code()),
