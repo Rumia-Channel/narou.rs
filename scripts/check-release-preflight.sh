@@ -54,6 +54,8 @@ done
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${root}"
+# Keep Python output deterministic when Git Bash on Windows invokes native Python.
+export PYTHONUTF8=1
 python_bin="${PYTHON:-python}"
 "${python_bin}" scripts/sync-license-versions.py --check
 "${python_bin}" scripts/check-license-table.py
