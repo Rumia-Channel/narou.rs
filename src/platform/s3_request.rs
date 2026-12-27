@@ -512,8 +512,13 @@ fn unescape_xml(value: &str) -> String {
 
 /// `encoding-type=url` 応答の percent-encoding を戻す。UTF-8 として読めない
 /// バイトはそのまま残す (キーは UTF-8 前提のため実害は無い)。
+///
+/// S3 の url エンコーディングは form 形式なので、空白は `%20` ではなく `+`
+/// で返る (AWS でも Wasabi でも同じ)。`+` を空白へ戻さないとスペースを含む
+/// キーが論理キーと一致せず、keyset 走査が scope 外と誤判定する。リテラルの
+/// `+` は wire 上 `%2B` なので、この変換で別キーと衝突することはない。
 fn percent_decode(value: &str) -> String {
-    if !value.contains('%') {
+    if !value.contains('%') && !value.contains('+') {
         return value.to_string();
     }
     let mut out = Vec::with_capacity(value.len());
@@ -534,6 +539,11 @@ fn percent_decode(value: &str) -> String {
                 index += 3;
                 continue;
             }
+        }
+        if bytes[index] == b'+' {
+            out.push(b' ');
+            index += 1;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -738,6 +748,37 @@ mod tests {
             page.next_token.as_deref(),
             Some("1ueGcxLPRx1Tr/XYExHnhbYLgveDs2J/wm36Hy4vbOwM=")
         );
+    }
+
+    #[test]
+    fn list_response_decodes_form_encoded_keys() {
+        // encoding-type=url の実際の wire 形式: 空白は `+`、非 ASCII は
+        // percent-encoding、リテラルの `+` は `%2B` で返る (Wasabi/AWS 共通)。
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>narou-library</Name>
+  <Prefix>narou/develop/novels/</Prefix>
+  <KeyCount>2</KeyCount>
+  <MaxKeys>100</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>narou/develop/novels/Pixiv/a104027632+%E3%83%81%E3%83%AA%E3%82%A2%E3%82%AA/%E6%9C%AC%E6%96%87/0001+%E7%AC%AC%E4%B8%80%E8%A9%B1.yaml</Key>
+    <Size>479</Size>
+  </Contents>
+  <Contents>
+    <Key>narou/develop/novels/site/plus%2Bplus/toc.yaml</Key>
+    <Size>10</Size>
+  </Contents>
+</ListBucketResult>"#;
+
+        let page = parse_list_objects_v2(xml).unwrap();
+        assert_eq!(page.objects.len(), 2);
+        assert_eq!(
+            page.objects[0].key,
+            "narou/develop/novels/Pixiv/a104027632 チリアオ/本文/0001 第一話.yaml"
+        );
+        // %2B はリテラルの `+` へ戻り、空白と混同しない。
+        assert_eq!(page.objects[1].key, "narou/develop/novels/site/plus+plus/toc.yaml");
     }
 
     #[test]
