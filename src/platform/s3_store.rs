@@ -1317,6 +1317,39 @@ mod tests {
     }
 
     #[test]
+    fn list_page_matches_namespace_containing_spaces() {
+        let http = Arc::new(MockHttpClient::new());
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <EncodingType>url</EncodingType>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>narou/test/novels/a104027632+%E3%83%81%E3%83%AA%E3%82%A2%E3%82%AA/toc.yaml</Key>
+    <Size>321</Size>
+  </Contents>
+  <Contents>
+    <Key>narou/test/novels/another+title/toc.yaml</Key>
+    <Size>654</Size>
+  </Contents>
+</ListBucketResult>"#;
+        let store = store(http.clone());
+        let request = ObjectListRequest::new(
+            ObjectPrefix::new("novels/a104027632 チリアオ").unwrap(),
+            std::num::NonZeroUsize::new(10).unwrap(),
+        );
+        let url = store.location.list_url(request.prefix.as_ref(), 10, None);
+        http.add_text(&url, 200, body);
+
+        let page = futures::executor::block_on(ObjectStore::list_page(&store, &request)).unwrap();
+        assert_eq!(page.objects.len(), 1);
+        assert_eq!(
+            page.objects[0].key.as_ref(),
+            "novels/a104027632 チリアオ/toc.yaml"
+        );
+        assert_eq!(page.objects[0].size, 321);
+    }
+
+    #[test]
     fn list_page_rejects_non_listing_success_bodies() {
         for body in [
             "",
