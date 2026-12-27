@@ -5,6 +5,7 @@ use axum::{
 };
 use reqwest::header::USER_AGENT;
 use serde::Deserialize;
+use crate::application::version_compare::{RELEASES_ATOM_URL, RELEASES_PAGE_URL, parse_latest_release_from_atom};
 use crate::application::web_payloads::version_update_available;
 use crate::application::webui::mutations::{MutationNotice, mutation_events};
 use crate::application::webui::notepad::{
@@ -46,44 +47,43 @@ pub async fn version_current(State(_state): State<AppState>) -> Json<serde_json:
 
 pub async fn version_latest(State(_state): State<AppState>) -> Json<serde_json::Value> {
     let info = version::version_info();
-    let repo = "Rumia-Channel/narou.rs";
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .expect("reqwest client");
 
-    let resp = client.get(url).header(USER_AGENT, "narou.rs").send().await;
+    let resp = client
+        .get(RELEASES_ATOM_URL)
+        .header(USER_AGENT, "narou.rs")
+        .send()
+        .await;
 
     match resp {
         Ok(resp) if resp.status().is_success() => {
-            let json_text = resp.text().await.unwrap_or_default();
-            let json: serde_json::Value = serde_json::from_str(&json_text).unwrap_or_default();
-            let latest = json["tag_name"]
-                .as_str()
-                .or_else(|| json["name"].as_str())
-                .map(version::version_core)
-                .unwrap_or_default();
-            let current_plain = version::version_core(&info.version);
-            let update_available = version_update_available(&latest, &current_plain);
-            Json(info.latest(
-                &latest,
-                update_available,
-                json["html_url"]
-                    .as_str()
-                    .unwrap_or("https://github.com/Rumia-Channel/narou.rs/releases/latest"),
-                version::self_update_unavailable_reason(),
-                crate::native::self_update::variant_choice_required(),
-            ))
+            let text = resp.text().await.unwrap_or_default();
+            match parse_latest_release_from_atom(&text) {
+                Some((latest, url)) => {
+                    let current_plain = version::version_core(&info.version);
+                    let update_available = version_update_available(&latest, &current_plain);
+                    Json(info.latest(
+                        &latest,
+                        update_available,
+                        &url,
+                        version::self_update_unavailable_reason(),
+                        crate::native::self_update::variant_choice_required(),
+                    ))
+                }
+                None => Json(info.latest_failure(
+                    "latest version response could not be parsed",
+                    RELEASES_PAGE_URL,
+                )),
+            }
         }
         Ok(resp) => Json(info.latest_failure(
             &format!("latest version request failed: {}", resp.status()),
-            "https://github.com/Rumia-Channel/narou.rs/releases/latest",
+            RELEASES_PAGE_URL,
         )),
-        Err(e) => Json(info.latest_failure(
-            &e.to_string(),
-            "https://github.com/Rumia-Channel/narou.rs/releases/latest",
-        )),
+        Err(e) => Json(info.latest_failure(&e.to_string(), RELEASES_PAGE_URL)),
     }
 }
 

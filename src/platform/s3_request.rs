@@ -268,9 +268,10 @@ pub fn parse_list_objects_v2(xml: &str) -> Result<S3ListPage> {
         let key = element_text(body, "Key").ok_or_else(|| {
             NarouError::Platform("ListObjectsV2 <Contents> has no <Key>".to_string())
         })?;
-        // encoding-type=url を要求しているので、キーは percent-encoded。
-        // デコードしないと論理キーと一致せず、保存物が見えなくなる。
-        let key = percent_decode(&key);
+        // encoding-type=url のキーはフォーム形式 URL エンコード。
+        // スペースは `+`、リテラルの `+` は `%2B` で返るため、
+        // デコードしないと論理キーや prefix と一致せず、保存物が見えなくなる。
+        let key = decode_list_object_key(&key);
         let size = element_text(body, "Size")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(0);
@@ -510,30 +511,45 @@ fn unescape_xml(value: &str) -> String {
     out
 }
 
-/// `encoding-type=url` 応答の percent-encoding を戻す。UTF-8 として読めない
-/// バイトはそのまま残す (キーは UTF-8 前提のため実害は無い)。
+/// `encoding-type=url` 応答のキーを戻す。AWS S3 / Wasabi はフォーム形式で
+/// エンコードし、空白を `+`、リテラルの `+` を `%2B` として返す。
+fn decode_list_object_key(value: &str) -> String {
+    decode_url_component(value, true)
+}
+
+/// 不透明な継続トークンの `%XX` を戻す。トークン内の `+` はリテラルとして保つ。
 fn percent_decode(value: &str) -> String {
-    if !value.contains('%') {
+    decode_url_component(value, false)
+}
+
+/// URL エンコードされた 1 成分を戻す。UTF-8 として読めないバイトは置換する。
+fn decode_url_component(value: &str, plus_as_space: bool) -> String {
+    if !value.contains('%') && !(plus_as_space && value.contains('+')) {
         return value.to_string();
     }
     let mut out = Vec::with_capacity(value.len());
     let bytes = value.as_bytes();
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
     let mut index = 0usize;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = |b: u8| -> Option<u8> {
-                match b {
-                    b'0'..=b'9' => Some(b - b'0'),
-                    b'a'..=b'f' => Some(b - b'a' + 10),
-                    b'A'..=b'F' => Some(b - b'A' + 10),
-                    _ => None,
-                }
-            };
-            if let (Some(h), Some(l)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push((h << 4) | l);
-                index += 3;
-                continue;
-            }
+        if plus_as_space && bytes[index] == b'+' {
+            out.push(b' ');
+            index += 1;
+            continue;
+        }
+        if bytes[index] == b'%' && index + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push((h << 4) | l);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -746,6 +762,42 @@ mod tests {
         let page = parse_list_objects_v2(xml).unwrap();
         assert!(page.objects.is_empty());
         assert_eq!(page.next_token, None);
+    }
+
+    #[test]
+    fn list_response_decodes_form_urlencoded_keys_with_literal_pluses() {
+        // AWS S3 and Wasabi encode spaces in encoding-type=url listings as `+`.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <EncodingType>url</EncodingType>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>opaque+token%2Fnext</NextContinuationToken>
+  <Contents>
+    <Key>narou/develop/novels/a104027632+%E3%83%81%E3%83%AA%E3%82%A2%E3%82%AA/toc.yaml</Key>
+    <Size>10</Size>
+  </Contents>
+  <Contents>
+    <Key>narou/develop/novels/site/A+%26+B/%E7%AC%AC1%E8%A9%B1+%E5%A7%8B%E3%82%81.yaml</Key>
+    <Size>20</Size>
+  </Contents>
+  <Contents>
+    <Key>narou/develop/novels/site/C%2B%2B+%E5%85%A5%E9%96%80.yaml</Key>
+    <Size>30</Size>
+  </Contents>
+</ListBucketResult>"#;
+
+        let page = parse_list_objects_v2(xml).unwrap();
+        let keys: Vec<&str> = page.objects.iter().map(|object| object.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "narou/develop/novels/a104027632 チリアオ/toc.yaml",
+                "narou/develop/novels/site/A & B/第1話 始め.yaml",
+                "narou/develop/novels/site/C++ 入門.yaml",
+            ]
+        );
+        // The continuation token is opaque; a literal `+` in it must survive.
+        assert_eq!(page.next_token.as_deref(), Some("opaque+token/next"));
     }
 }
 
