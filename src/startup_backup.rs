@@ -620,11 +620,11 @@ fn backup_metadata_snapshot(inventory: &crate::db::inventory::Inventory, records
             let backend: String = row.get(3).map_err(crate::native::sqlite::sqlite_error)?;
             let expected: String = row.get(4).map_err(crate::native::sqlite::sqlite_error)?;
             let actual: Option<String> = row.get(5).map_err(crate::native::sqlite::sqlite_error)?;
-            if !valid_backup_sha(&sha256) {
-                return Err(NarouError::Platform(format!("backup canonical reference proof missing or changed: {key}")));
-            }
             if backend == "deleted" {
                 continue;
+            }
+            if !valid_backup_sha(&sha256) {
+                return Err(NarouError::Platform(format!("backup canonical reference proof missing or changed: {key}")));
             }
             if backend == "d1"
                 && (expected.is_empty() || actual.as_deref() != Some(expected.as_str()))
@@ -1365,6 +1365,24 @@ mod tests {
                 assert_eq!(fs::read(snapshot.path().join("小説データ/site/retained/user.bin")).unwrap(), b"preexisting retained data");
             });
         }
+    }
+
+    #[test]
+    fn library_backup_ignores_deleted_reference_tombstones_without_live_bytes() {
+        with_backup_library(true, |root| {
+            let stores = local_backup_stores(root);
+            write_registered_backup_content(&stores);
+            let key = "novels/site/registered/.download_resume";
+            let state = crate::native::sqlite::state::active_for(&root.join(".narou")).unwrap();
+            state.conn_ref().lock().execute(
+                "INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at,blob_generation) VALUES(?1,'',0,'','deleted','2026-12-27T00:00:00Z','')",
+                [key],
+            ).unwrap();
+            let output = tempfile::tempdir().unwrap();
+            let path = create_library_backup(root, output.path()).unwrap();
+            let mut archive = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+            assert!(archive.by_name("小説データ/site/registered/.download_resume").is_err());
+        });
     }
 
     #[test]
