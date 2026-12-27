@@ -124,7 +124,7 @@ PR のパスフィルタは `Containerfile`、`.dockerignore`、このワーク�
 
 | ジョブ | 内容 |
 |---|---|
-| `fmt` | 新規追加された Rust ファイルと、変更前の時点で整形済みだった変更ファイルに `rustfmt --edition 2024 --check` を厳格適用 (変更前から未整形だった既存ファイルは警告のみで、無関係な全ファイル再整形を強制しない)。ワークスペース全体の `cargo fmt --all -- --check` は既存の未整形コードがあるため助言的 (advisory) に結果のみ表示 |
+| `fmt` | 新規追加された Rust ファイルと、変更前の時点で整形済みだった変更ファイルに `rustfmt --edition 2024 --check` を厳格適用 (変更前から未整形だった既存ファイルは警告のみで、無関係な全ファイル再整形を強制しない)。ゲート本体は `scripts/check-rustfmt-gate.sh` に共通化し、CI は `EVENT_NAME` / `PR_BASE` / `PUSH_BEFORE` から基準を決める。リリース前は版数・ライセンス表記の更新後に `bash scripts/check-release-preflight.sh --base <統合前の origin/main コミット>` を実行し、同じゲートで未コミット・untracked の Rust 変更も含めて事前確認する。明示的に修正した既存ファイルは `rustfmt --edition 2024 --check <file>` でも確認する。ワークスペース全体の `cargo fmt --all -- --check` は既存の未整形コードがあるため助言的 (advisory) に結果のみ表示 |
 | `clippy` | `cargo clippy --workspace --all-targets --all-features -- -D warnings` |
 | `native-tests` | `cargo test --workspace --all-targets --no-fail-fast` (`MALLOC_CHECK_=3`, `MALLOC_PERTURB_=165`) |
 | `worker-compat` | Worker ランタイム互換の wasm コンパイル確認 (`narou_rs` の `worker-runtime`、`narou_worker`) と workerd 不要の自己完結 Node テスト (`transfer_trace`, `transfer_transport`, `ui_latency`)。完全な workerd 契約テスト群は `platform.yml` が担当 |

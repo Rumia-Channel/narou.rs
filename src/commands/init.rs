@@ -20,8 +20,7 @@ fn cmd_init_with_options(
     line_height: Option<f64>,
     configure_aozora: bool,
 ) -> Result<()> {
-    let cwd = narou_rs::server_profile::library_root()
-        .unwrap_or(std::env::current_dir()?);
+    let cwd = narou_rs::server_profile::library_root().unwrap_or(std::env::current_dir()?);
     let already_root = find_existing_narou_root(&cwd);
     let root = already_root.clone().unwrap_or(cwd);
 

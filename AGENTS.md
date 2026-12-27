@@ -157,6 +157,7 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 - **0.0.x（パッチ版）では、依存更新 (`cargo update`) は必須ではない。** 依存を変更しない場合も、版数更新と同じコミットで `Cargo.lock` / `about-probe/Cargo.lock` と `Third-Party-License*.md` の自プロジェクトの版数を同期する。タグを push する前に、`about.hbs` の手順でライセンス生成結果が CI と一致することを確認する。
   - **依存グラフを変更しない版数更新**では `python scripts/sync-license-versions.py`（Python 3.11+）で両ノーティスを一括更新する。各クレートの `Cargo.toml` を参照し、`Used by:` の自プロジェクトの版数だけを書き換える。差分の有無だけを確認する場合は `--check`。依存変更時の `cargo-about` による再生成やロックファイルの更新はこのツールでは行わない。
 - パッチ版でも `cargo clippy --workspace --all-targets --all-features -- -D warnings` と `cargo test --workspace` による確認は行う（依存更新を伴わないなら clippy の警告対応は不要だが、既存の警告がないことを確認する）。
+- **リリース前に Container CI と同じ rustfmt ゲートをローカルで実行する。** Container CI の `fmt` Job は `scripts/check-rustfmt-gate.sh` を呼び、ローカルでは `bash scripts/check-release-preflight.sh --base <統合前の origin/main コミット>` で同じゲートとライセンス版数・依存表の検査を実行する。版数・ライセンス表記の更新直後（コミット前）と、リリースコミット後・`main` 統合前に再実行する。ゲートは未コミット・untracked の Rust 変更も含め、新規追加ファイルと base 時点で整形済みだった変更ファイルだけを厳格検査し、既存の未整形ファイルを巻き込まない。明示的に修正した既存ファイルは `rustfmt --edition 2024 --check <file>` でも確認する。
 - 依存更新はリリースとは独立した単位でよい。依存更新だけのコミットをリリースのコミットに混在させない。
 
 ## 依存関係の脆弱性監査 (2026-12)
@@ -175,6 +176,7 @@ narou.rb（Ruby製の日本のWeb小説管理・電子書籍変換ソフトウ�
 - 機能ブランチでは適切な動作テストを済ませてから `develop` に統合する。統合後も `develop` 上で必要なテストを再実行する。
 - `main` への統合は、ユーザーが明示的に依頼した場合、またはリリース作業として明確に合意された場合だけ行う。`develop` は削除せず残す。
 - `main` へ統合する前に、`develop` が clean であること、必要なテストが通っていること、バージョン更新や `VERSION.md` の変更履歴などリリースに必要な差分が揃っていることを確認する。
+- **リリース時は `main` の Container CI 成功を確認してからタグを作る。** `develop` を push した後に `main` へ統合して push し、`main` push で起動した `Container image` の成功を確認する。タグ作成前に未完了の `Release` run がないことも確認し、タグ push 後は Release だけでなく、タグ起動の Container image（manifest と QEMU arm64 smoke を含む）および GHCR の `stable` / バージョン / `sha-*` タグ・両アーキテクチャの公開も確認する。
 - **変更履歴は `VERSION.md` に置く**。`README.md` には変更履歴の本文を書かず、`VERSION.md` への参照だけを置く。リリース時は `VERSION.md` の先頭へ新しいバージョンの節を追加し、`README.md` は触らない (バージョン更新そのものは `Cargo.toml` / `worker_entry/Cargo.toml` / `Cargo.lock` / `about-probe/Cargo.lock` / `Third-Party-License*.md` に行う)。
 - **版数の基準は GitHub の tag / Release とする**。ローカルの `Cargo.toml` や `VERSION.md` に未リリースの次版が書かれていても、それを公開済みとしてさらに版数を進めない。ユーザーから「バージョンを上げて」と指示されたら、GitHub の最新 tag / Release の次の版をリリースする（例: ローカルが 0.4.18 でも GitHub の最新が v0.4.17 なら v0.4.18 でリリースする）。公開前に追加する機能・修正・ツアーは同じ未リリース版へまとめる。ユーザーが版数を指定した場合はその指定を優先する（2026-10-17: 公開済み v0.4.12 に対する次版は v0.4.13）。
 - タグ作成はユーザーがバージョン番号を明示した場合だけ行う。`main` へ統合した後、`main` 上でのみタグ作成を許可する。タグは `main` のリリースコミットを指すようにし、作成後に push する。

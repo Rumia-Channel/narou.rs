@@ -73,59 +73,8 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
-              git fetch --no-tags --depth=1 origin "${PR_BASE}" || true
-            fi
-            if ! git cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
-              echo "::warning::PR base commit ${PR_BASE} is not available locally; skipping the changed-file rustfmt gate"
-              exit 0
-            fi
-            base_commit="$(git merge-base "${PR_BASE}" HEAD)"
-          elif [ "${EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE}" ] && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
-            base_commit="${PUSH_BEFORE}"
-          elif git rev-parse --verify -q HEAD^ >/dev/null; then
-            base_commit="$(git rev-parse HEAD^)"
-          else
-            echo "::notice::No base commit available; skipping the changed-file rustfmt gate"
-            exit 0
-          fi
-          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "${base_commit}..HEAD" -- '*.rs' | grep -v '^vendor/' || true)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No added or modified Rust files since ${base_commit}"
-            exit 0
-          fi
-          # The existing tree is not rustfmt-clean. Gate strictly on newly added
-          # files and on modified files that were already clean at the base commit;
-          # pre-existing drifted files are reported as a warning instead of forcing
-          # an unrelated whole-file reformat.
-          strict=()
-          legacy=()
-          for file in "${files[@]}"; do
-            if ! git cat-file -e "${base_commit}:${file}" 2>/dev/null; then
-              strict+=("${file}")
-              continue
-            fi
-            tmpdir="$(mktemp -d)"
-            git show "${base_commit}:${file}" | tr -d '\r' > "${tmpdir}/base.rs"
-            if rustfmt --edition 2024 --check --quiet "${tmpdir}/base.rs" >/dev/null 2>&1; then
-              strict+=("${file}")
-            else
-              legacy+=("${file}")
-            fi
-            rm -rf "${tmpdir}"
-          done
-          if [ "${#legacy[@]}" -gt 0 ]; then
-            echo "::warning::rustfmt gate skipped for modified files that were already unformatted at ${base_commit}: ${legacy[*]}"
-          fi
-          if [ "${#strict[@]}" -eq 0 ]; then
-            echo "No newly added or previously-clean Rust files require formatting."
-            exit 0
-          fi
-          printf 'rustfmt checking: %s\n' "${strict[@]}"
-          rustfmt --edition 2024 --check "${strict[@]}"
+        # Keep this gate identical to the local release preflight check.
+        run: bash scripts/check-rustfmt-gate.sh
       - name: Full workspace rustfmt (advisory)
         run: |
           set +e
