@@ -50,12 +50,9 @@ pub fn version_at_most(current: &str, boundary: &str) -> bool {
 /// GitHub Releases の Atom フィード。
 /// `api.github.com` の未認証レート制限 (60 回/時/IP) に掛からず最新リリースを参照できる
 /// (native `src/web/misc.rs` と Worker の共有定数)。
-pub const RELEASES_ATOM_URL: &str =
-    "https://github.com/Rumia-Channel/narou.rs/releases.atom";
-pub const RELEASES_PAGE_URL: &str =
-    "https://github.com/Rumia-Channel/narou.rs/releases/latest";
-const RELEASE_TAG_PREFIX: &str =
-    "https://github.com/Rumia-Channel/narou.rs/releases/tag/";
+pub const RELEASES_ATOM_URL: &str = "https://github.com/Rumia-Channel/narou.rs/releases.atom";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Rumia-Channel/narou.rs/releases/latest";
+const RELEASE_TAG_PREFIX: &str = "https://github.com/Rumia-Channel/narou.rs/releases/tag/";
 
 /// Atom フィードの先頭エントリから (バージョンコア, リリース URL) を取り出す。
 /// 先頭以外のエントリや別ホストのリンクは採用しない。
