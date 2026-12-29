@@ -438,7 +438,7 @@ fn build_transport(setting: &MailSetting) -> std::result::Result<SmtpTransport, 
     let tls_mode = smtp_tls_mode(via_options, port)?;
 
     let mut builder = SmtpTransport::builder_dangerous(&host).port(port);
-    if let Some(tls) = smtp_tls(via_options, tls_mode, domain.as_deref().unwrap_or(&host))? {
+    if let Some(tls) = smtp_tls(via_options, tls_mode, &host)? {
         builder = builder.tls(tls);
     }
 
