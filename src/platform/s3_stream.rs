@@ -83,6 +83,40 @@ impl S3Store {
         } else { Ok(response) }
     }
 
+    /// Confirm existence and size after an ambiguous 416 with a plain GET.
+    /// Some S3-compatible stores (Wasabi) answer `Range: bytes=0-0` on a real
+    /// zero-byte object with a header-less 416, just like a missing key. The
+    /// body stream is never polled: only status and headers are inspected.
+    pub(super) async fn probe_object_without_range(
+        &self,
+        key: &ObjectKey,
+        url: &str,
+    ) -> Result<Option<ObjectMetadata>> {
+        let response = self.stream_get(url, &[]).await?;
+        match response.status {
+            200 => metadata_from_response(key, &response).map(Some),
+            404 => Ok(None),
+            status => Err(NarouError::Platform(format!(
+                "S3 object probe failed with status {status}"
+            ))),
+        }
+    }
+
+    /// Layout-aware existence probe for range reads (including legacy pool fallback).
+    pub(super) async fn probe_object_metadata(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Option<ObjectMetadata>> {
+        let response = self.stream_get_object(key, &[]).await?;
+        match response.status {
+            200 => metadata_from_response(key, &response).map(Some),
+            404 => Ok(None),
+            status => Err(NarouError::Platform(format!(
+                "S3 object probe failed with status {status}"
+            ))),
+        }
+    }
+
     pub(super) async fn stream_read(&self, key: &ObjectKey) -> Result<Option<AssetStream>> {
         self.renew_stage_progress(key).await?;
         let response = self.stream_get_object(key, &[]).await?;
@@ -120,13 +154,25 @@ impl S3Store {
         let response = self.stream_get_object(key, &[("range", &header)]).await?;
         match response.status {
             404 => return Ok(None),
-            // Wasabi 等は存在しないキーへの Range GET でも 416 を返す。
-            // `bytes */N` (N>0) は存在するオブジェクトへの範囲超過なので
-            // エラーを維持し、`bytes */0`・Content-Range 不明・先頭からの
-            // 読み取りは「読むもの無し」として欠落に畳む。
-            416 if range.start == 0
-                || range_416_total(&response).is_none_or(|total| total == 0) => return Ok(None),
-            416 => return Err(NarouError::Platform("asset range exceeds object".into())),
+            416 => {
+                // `bytes */N` (N>0) is an existing non-empty object and the
+                // requested range is outside it. Ambiguous responses
+                // (`bytes */0` or no Content-Range, as Wasabi returns for
+                // missing keys and for zero-byte objects) need a plain GET
+                // so a present empty object is not mistaken for a missing key.
+                if range_416_total(&response).is_some_and(|total| total > 0) {
+                    return Err(NarouError::Platform("asset range exceeds object".into()));
+                }
+                let Some(metadata) = self.probe_object_metadata(key).await? else {
+                    return Ok(None);
+                };
+                if range.start > metadata.size || range.end > metadata.size {
+                    return Err(NarouError::Platform("asset range exceeds object".into()));
+                }
+                return Err(NarouError::Platform(
+                    "S3 range GET was unsatisfiable for an existing object".into(),
+                ));
+            }
             _ => {}
         }
 
@@ -344,14 +390,39 @@ impl S3Store {
 /// 416 (Range Not Satisfiable) の Content-Range `bytes */N` からオブジェクト
 /// サイズ N を取り出す。`bytes */0` = 0 バイト(または不在)、`bytes */N` (N>0) =
 /// 存在するが範囲外。Content-Range が無い・`bytes */*`・他形式など、サイズが
-/// 読めない 416 は `None` を返す — 存在するオブジェクトならサーバーは長さを
-/// 知って `bytes */N` を付けられるので、サイズ不明の 416 は「不在」寄りに扱う。
+/// 読めない 416 は `None` を返す。`None`/`Some(0)` は不在と 0 バイト実体を
+/// 区別できないため、呼び出し側は通常 GET で実在とサイズを確認する。
 pub(super) fn range_416_total(response: &HttpStreamResponse) -> Option<u64> {
     if response.status != 416 { return None; }
     response
         .header("content-range")
         .and_then(|value| value.strip_prefix("bytes */"))
         .and_then(|total| total.parse::<u64>().ok())
+}
+
+/// True when a 416 cannot distinguish a missing key from a zero-byte object.
+pub(super) fn ambiguous_range_416(response: &HttpStreamResponse) -> bool {
+    response.status == 416 && matches!(range_416_total(response), None | Some(0))
+}
+
+/// Extract metadata from status and headers only. Never polls the body.
+pub(super) fn metadata_from_response(
+    key: &ObjectKey,
+    response: &HttpStreamResponse,
+) -> Result<ObjectMetadata> {
+    let size = metadata_size(response)?;
+    Ok(ObjectMetadata {
+        key: key.clone(),
+        size,
+        etag: response
+            .header("etag")
+            .map(|value| value.trim_matches('"').to_string()),
+        content_type: response.header("content-type").map(str::to_string),
+        last_modified: response
+            .header("last-modified")
+            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
+            .map(|value| value.with_timezone(&chrono::Utc)),
+    })
 }
 
 /// Metadata uses only headers, even when an intermediary changes Range. Never
@@ -361,8 +432,8 @@ pub(super) fn metadata_size(response: &HttpStreamResponse) -> Result<u64> {
         200 => response.header("content-length").and_then(|value| value.parse().ok())
             .ok_or_else(|| NarouError::Platform("S3 metadata omitted a valid Content-Length".into())),
         206 => content_range(response).map(|(_, total)| total),
-        // `bytes */0` = 0 バイト。それ以外の 416 は stat の呼び出し側が
-        // 不在・範囲外へ振り分けるので、ここではエラーとして残す。
+        // `bytes */0` = 0 バイト。それ以外の 416 は呼び出し側が
+        // 不在・範囲外・実在確認へ振り分けるので、ここではエラーとして残す。
         416 if range_416_total(response) == Some(0) => Ok(0),
         status => Err(NarouError::Platform(format!("S3 metadata GET failed with status {status}"))),
     }

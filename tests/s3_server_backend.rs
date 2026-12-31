@@ -83,6 +83,7 @@ struct FakeState {
     objects: BTreeMap<String, Vec<u8>>,
     requests: Vec<(String, String)>,
     fail_puts: bool,
+    wasabi_empty_range_416: bool,
 }
 
 struct FakeS3 {
@@ -205,6 +206,11 @@ impl FakeS3 {
                                     let (start, end) = spec.split_once('-').unwrap();
                                     let start: usize = start.parse().unwrap();
                                     let end: usize = if end.is_empty() { bytes.len().saturating_sub(1) } else { end.parse().unwrap() };
+                                    // Wasabi answers Range bytes=0-0 on a zero-byte object with
+                                    // 416 and no Content-Range header (unlike the normal branch below).
+                                    if bytes.is_empty() && guard.wasabi_empty_range_416 {
+                                        return StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+                                    }
                                     if bytes.is_empty() || start > end || start >= bytes.len() {
                                         return (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{}", bytes.len()))]).into_response();
                                     }
@@ -262,6 +268,10 @@ impl FakeS3 {
 
     fn set_fail_puts(&self, fail: bool) {
         self.state.lock().unwrap().fail_puts = fail;
+    }
+
+    fn set_wasabi_empty_range_416(&self, enabled: bool) {
+        self.state.lock().unwrap().wasabi_empty_range_416 = enabled;
     }
 }
 
@@ -776,6 +786,96 @@ fn transfer_refs_resolve_s3_raw_deleted_and_local_d1_backends() {
             .to_string();
         assert!(error.contains("mismatch"), "{error}");
     });
+}
+
+#[test]
+fn zero_byte_s3_transfer_refs_survive_wasabi_headerless_416() {
+    let _env = clean_env();
+    let s3 = FakeS3::start();
+    s3.set_wasabi_empty_range_416(true);
+    configure_s3(s3.address, "s3", "local");
+    let temp = fresh_sqlite_library();
+    let root = temp.path();
+
+    let empty_key = "novels/site/title/本文/cache/2026.01.01@00.00.00/.version";
+    let empty_blob = "content/zero-version.bin";
+    let empty_sha = hex::encode(Sha256::digest(b""));
+    s3.put_prebuilt(
+        &format!("/bucket/fixture/{empty_blob}"),
+        Vec::new(),
+    );
+
+    let missing_key = "novels/site/title/本文/cache/2026.01.02@00.00.00/.version";
+    let missing_blob = "content/missing-version.bin";
+    let bad_sha_key = "novels/site/title/本文/cache/2026.01.03@00.00.00/.version";
+    let bad_sha_blob = "content/bad-sha-version.bin";
+    s3.put_prebuilt(
+        &format!("/bucket/fixture/{bad_sha_blob}"),
+        Vec::new(),
+    );
+    {
+        let db = narou_rs::native::sqlite::state::active_for(&root.join(".narou")).unwrap();
+        let conn = db.conn();
+        let conn = conn.lock();
+        let insert = |object_key: &str, blob_key: &str, sha: &str| {
+            conn.execute(
+                "INSERT INTO transfer_object_refs(object_key,blob_key,size,sha256,backend,updated_at,blob_generation) VALUES (?1,?2,0,?3,'s3',?4,'')",
+                rusqlite::params![object_key, blob_key, sha, "2026-12-25T00:00:00.000000Z"],
+            )
+            .unwrap();
+        };
+        insert(empty_key, empty_blob, &empty_sha);
+        insert(missing_key, missing_blob, &empty_sha);
+        insert(bad_sha_key, bad_sha_blob, &"0".repeat(64));
+    }
+
+    let stores = NativeStores::for_narou_root(root).unwrap();
+    let runtime = runtime();
+    runtime.block_on(async {
+        // The exact failure path from compressed conversion: a zero-byte raw
+        // reference read as a small object and as a full asset stream.
+        assert_eq!(
+            stores.objects.read_small(&key(empty_key)).await.unwrap().unwrap(),
+            Vec::<u8>::new()
+        );
+        let stream = stores
+            .assets
+            .read_stream_range(&key(empty_key), 0..u64::MAX)
+            .await
+            .unwrap()
+            .expect("a zero-byte S3 reference must not be reported missing");
+        assert!(collect(stream).is_empty());
+        let metadata = stores.objects.stat(&key(empty_key)).await.unwrap().unwrap();
+        assert_eq!(metadata.size, 0);
+
+        // A genuinely missing blob still fails as an immutable reference loss.
+        let error = stores
+            .objects
+            .read_small(&key(missing_key))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("immutable transfer reference is missing"), "{error}");
+
+        // Integrity verification still applies to zero-byte payloads.
+        let error = stores
+            .objects
+            .read_small(&key(bad_sha_key))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mismatch"), "{error}");
+    });
+
+    let requests = &s3.state.lock().unwrap().requests;
+    let empty_gets = requests
+        .iter()
+        .filter(|(method, path)| method == "GET" && path.contains("zero-version.bin"))
+        .count();
+    assert!(
+        empty_gets >= 4,
+        "each zero-byte read must send the range probe and a plain existence GET: {requests:?}"
+    );
 }
 
 #[test]
