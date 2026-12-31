@@ -262,6 +262,7 @@ podman exec narou-rs narou_rs db vacuum
 | `TZ` | 例: `Asia/Tokyo` (`tzdata` 入り) |
 
 その他の互換/容量設定 (`NAROU_RS_KEEP_TXT`, `NAROU_RS_SECTION_CACHE`, `NAROU_RS_MIRROR_FILES`, `NAROU_RS_LEGACY_YAML` など) は [`narou-rs.env.example`](../deploy/examples/quadlet/narou-rs.env.example) と [運用ガイド §3](native-server-operations.md#3-環境変数) を参照してください。CORS (`external-api.allowed-origins`) は環境変数ではなく保存されるグローバル設定です。
+環境変数で指定した値は保存済み設定より優先されます。そのためコンテナ内の Web UI では、実際に指定されている環境変数で固定される設定 (`server-profile` / `server-bind` / `server-port` / `server-ws-port` / `cache.dir` / `cache.max-bytes` / `tmp.dir` / `logging.level` / `download.parallel` / `convert.parallel` / `convert.epub-engine` / `convert.keep-txt` / `convert.section-cache` / `sqlite.mirror-files`、`NAROU_WEB_PASSWORD` 等を指定した場合の `server-basic-auth.*`、`NAROU_RS_BROWSER_TOKEN` 指定時の `download.browser-token`) と `self-update.variant` が無効表示になり、`POST /api/global_setting` でも変更を拒否されます。変更する場合は環境変数を更新してコンテナを再作成してください。
 
 ### 5.3 fail-closed な起動
 
