@@ -507,9 +507,7 @@ fn resolve_target_to_id(
 
 fn sort_update_ids_by_key(ids: &mut [i64], key: &str) {
     let novels = narou_rs::native::novel_repository::NativeNovelRepository::new();
-    let targets: Vec<_> = ids.iter().copied().map(narou_rs::platform::NovelId).collect();
-    let records: HashMap<_, _> = novels.get_many_current_sync(&targets).unwrap_or_default()
-        .into_iter().flatten().map(|record| (record.id, record)).collect();
+    let records: HashMap<_, _> = novels.sort_metadata_by_ids_sync(ids, key).unwrap_or_default();
 
     ids.sort_by(|a, b| {
         let Some(a_record) = records.get(a) else {
@@ -558,15 +556,16 @@ fn get_novel_title(id: i64) -> String {
 
 fn repair_empty_titles() {
     let novels = narou_rs::native::novel_repository::NativeNovelRepository::new();
-    let Ok(ids) = novels.scan_ids_sync(&narou_rs::platform::NovelFilter::all(), None, usize::MAX) else { return; };
-    let Ok(records) = novels.get_many_current_sync(&ids) else { return; };
+    let Ok(ids) = novels.ids_with_empty_title_or_author_sync() else { return; };
+    if ids.is_empty() { return; }
     let root = narou_rs::db::with_database(|database| database.archive_root().parent().map(std::path::Path::to_path_buf)
         .ok_or_else(|| narou_rs::error::NarouError::Platform("archive has no library root".into())));
     let objects = match root.and_then(|root| narou_rs::native::materialization::read_store(&root)) {
         Ok(objects) => objects,
         Err(error) => { tracing::warn!("title repair cannot read the library: {error}"); return; }
     };
-    for record in records.into_iter().flatten() {
+    for id in ids {
+        let Ok(Some(record)) = novels.get_current_sync(id.into()) else { continue; };
         if !record.title.is_empty() && !record.author.is_empty() { continue; }
         let result = (|| -> narou_rs::error::Result<()> {
             let write = narou_rs::native::materialization::capture_write_for_record(&record)?;
@@ -1131,36 +1130,34 @@ type NarouApiTargetMap = HashMap<String, Vec<(i64, String)>>;
 fn partition_novels_by_api_support(site_settings: &[SiteSetting], automatic: bool) -> (NarouApiTargetMap, Vec<i64>) {
     let frozen_ids = load_frozen_ids();
     let novels = narou_rs::native::novel_repository::NativeNovelRepository::new();
-    let ids = novels
-        .scan_ids_sync(&narou_rs::platform::NovelFilter::all(), None, usize::MAX)
-        .unwrap_or_default();
-    let ids: Vec<_> = ids.into_iter().filter(|id| !frozen_ids.contains(&id.0)).collect();
-    let mut records: Vec<(i64, String, Option<String>)> = Vec::new();
-    for r in novels.get_many_current_sync(&ids).unwrap_or_default().into_iter().flatten() {
-        let setting = site_settings.iter().find(|s| s.matches_url(&r.toc_url));
-        if automatic && !narou_rs::downloader::site_setting::allows_automatic_update(site_settings, &r) {
-            continue;
-        }
-        let ncode = r
-            .ncode
-            .or_else(|| {
-                setting
-                    .and_then(|s| s.extract_url_captures(&r.toc_url))
-                    .and_then(|captures| captures.get("ncode").cloned())
-            })
-            .unwrap_or_default();
-        let api_url = setting.and_then(|s| s.narou_api_url.clone());
-        records.push((r.id, ncode, api_url));
-    }
 
     let mut narou: HashMap<String, Vec<(i64, String)>> = HashMap::new();
     let mut other: Vec<i64> = Vec::new();
-
-    for (id, ncode, api_url) in records {
-        match (api_url, ncode.is_empty()) {
-            (Some(api_url), false) => narou.entry(api_url).or_default().push((id, ncode)),
-            _ => other.push(id),
+    let result = novels.visit_update_metadata_rows_sync(|record| {
+        if frozen_ids.contains(&record.id) {
+            return Ok(());
         }
+        let setting = site_settings.iter().find(|site| site.matches_url(&record.toc_url));
+        if automatic && !record.allows_automatic_update(site_settings) {
+            return Ok(());
+        }
+        let ncode = record
+            .ncode
+            .clone()
+            .or_else(|| {
+                setting
+                    .and_then(|site| site.extract_url_captures(&record.toc_url))
+                    .and_then(|captures| captures.get("ncode").cloned())
+            })
+            .unwrap_or_default();
+        match (setting.and_then(|site| site.narou_api_url.clone()), ncode.is_empty()) {
+            (Some(api_url), false) => narou.entry(api_url).or_default().push((record.id, ncode)),
+            _ => other.push(record.id),
+        }
+        Ok(())
+    });
+    if result.is_err() {
+        return (HashMap::new(), Vec::new());
     }
 
     (narou, other)
@@ -1329,10 +1326,7 @@ fn load_update_max_parallel_domains() -> usize {
 /// compromised.
 fn collect_record_domains(target_ids: &[i64]) -> narou_rs::error::Result<HashMap<i64, String>> {
     let novels = narou_rs::native::novel_repository::NativeNovelRepository::new();
-    let ids: Vec<_> = target_ids.iter().copied().map(narou_rs::platform::NovelId).collect();
-    Ok(novels.get_many_current_sync(&ids)?.into_iter().flatten()
-        .filter_map(|record| record.domain.filter(|domain| !domain.is_empty()).map(|domain| (record.id, domain)))
-        .collect())
+    novels.domains_by_ids_sync(target_ids)
 }
 
 /// ダウンロードを直列化するサイトファミリー。
@@ -1903,12 +1897,106 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_projections_preserve_order_frozen_rules_domains_and_sorting() {
+        use super::SiteSetting;
+        let yaml = format!("{}\nupdate_rules:\n  - match: {{ncode: '^n0003'}}\n    automatic: skip\n",
+            include_str!("../../webnovel/ncode.syosetu.com.yaml"));
+        let sites = SiteSetting::load_bundled(&[&yaml]).unwrap();
+        let api_url = sites.iter().find_map(|site| site.narou_api_url.clone()).unwrap();
+        for sqlite in [false, true] {
+            let base = Utc.with_ymd_and_hms(2026, 4, 17, 12, 0, 0).unwrap();
+            let make = |id: i64, title: &str, toc_url: &str, ncode: Option<&str>, domain: Option<&str>| {
+                let mut record = sample_record(base + Duration::seconds(id));
+                record.id = id;
+                record.title = title.into();
+                record.file_title = title.into();
+                record.author = format!("author-{id}");
+                record.toc_url = toc_url.into();
+                record.ncode = ncode.map(str::to_owned);
+                record.domain = domain.map(str::to_owned);
+                record
+            };
+            let records = vec![
+                make(1, "zeta", "https://ncode.syosetu.com/n0001aa/", None, Some("ncode.syosetu.com")),
+                make(2, "alpha", "https://ncode.syosetu.com/n0002aa/", Some("n0002aa"), Some("")),
+                make(3, "middle", "https://ncode.syosetu.com/n0003aa/", Some("n0003aa"), None),
+                make(4, "beta", "https://example.org/book/4", None, Some("example.org")),
+                make(5, "gamma", "https://example.org/book/5", None, None),
+            ];
+            with_update_database(sqlite, records, &[2], || {
+                let (manual, manual_other) = super::partition_novels_by_api_support(&sites, false);
+                assert_eq!(
+                    manual.get(&api_url),
+                    Some(&vec![(1, "n0001aa".to_string()), (3, "n0003aa".to_string())]),
+                );
+                assert_eq!(manual_other, vec![4, 5]);
+                let (automatic, automatic_other) = super::partition_novels_by_api_support(&sites, true);
+                assert_eq!(automatic.get(&api_url), Some(&vec![(1, "n0001aa".to_string())]));
+                assert_eq!(automatic_other, vec![4, 5]);
+                let domains = super::collect_record_domains(&[1, 2, 3, 4, 5, 99]).unwrap();
+                assert_eq!(domains.len(), 2, "sqlite={sqlite}");
+                assert_eq!(domains.get(&1).map(String::as_str), Some("ncode.syosetu.com"));
+                assert_eq!(domains.get(&4).map(String::as_str), Some("example.org"));
+                let mut ids = vec![4, 3, 2, 1, 5];
+                super::sort_update_ids_by_key(&mut ids, "title");
+                assert_eq!(ids, vec![2, 4, 5, 3, 1], "sqlite={sqlite}");
+            });
+        }
+    }
+
     struct DatabaseRestore(Option<narou_rs::db::Database>);
 
     impl Drop for DatabaseRestore {
         fn drop(&mut self) {
             *narou_rs::db::DATABASE.lock() = self.0.take();
         }
+    }
+
+    fn with_update_database(
+        sqlite: bool,
+        records: Vec<NovelRecord>,
+        frozen: &[i64],
+        command: impl FnOnce(),
+    ) {
+        let _global = crate::test_support::global_state_guard();
+        let _legacy = (!sqlite).then(crate::test_support::legacy_yaml_guard);
+        let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let temp = tempfile::Builder::new()
+            .prefix("update-projection-")
+            .tempdir_in(target)
+            .unwrap();
+        let _cwd = crate::test_support::set_current_dir_for_test(temp.path());
+        let _database = DatabaseRestore(narou_rs::db::DATABASE.lock().take());
+        std::fs::create_dir(temp.path().join(".narou")).unwrap();
+        if sqlite {
+            std::fs::write(temp.path().join(".narou/storage-backend"), "sqlite").unwrap();
+        }
+        let mut db = narou_rs::db::Database::with_root(temp.path().to_path_buf()).unwrap();
+        db.update_records(move |mut map| {
+            for record in records {
+                map.insert(record.id, record);
+            }
+            Ok((map, ()))
+        })
+        .unwrap();
+        if !frozen.is_empty() {
+            db.inventory()
+                .update_yaml::<(), HashMap<i64, serde_yaml::Value>, _>(
+                    "freeze",
+                    narou_rs::db::inventory::InventoryScope::Local,
+                    |mut state| {
+                        for &id in frozen {
+                            state.insert(id, serde_yaml::Value::Bool(true));
+                        }
+                        Ok((state, ()))
+                    },
+                )
+                .unwrap();
+        }
+        *narou_rs::db::DATABASE.lock() = Some(db);
+        command();
     }
 
     fn with_stale_command_database(

@@ -5,17 +5,48 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde::ser::SerializeMap;
 
 use crate::db::NovelRecord;
+
+#[derive(Clone, Copy)]
+pub(crate) struct AutomaticUpdateMetadata<'a> {
+    pub(crate) ncode: Option<&'a str>,
+    pub(crate) title: &'a str,
+    pub(crate) author: &'a str,
+    pub(crate) toc_url: &'a str,
+    pub(crate) display_url: &'a str,
+    pub(crate) domain: Option<&'a str>,
+}
+
+impl<'a> AutomaticUpdateMetadata<'a> {
+    pub(crate) fn from_record(record: &'a NovelRecord) -> Self {
+        Self {
+            ncode: record.ncode.as_deref(),
+            title: &record.title,
+            author: &record.author,
+            toc_url: &record.toc_url,
+            display_url: record.display_url(),
+            domain: record.domain.as_deref(),
+        }
+    }
+}
+
 /// Resolve saved works using page/API URL first, retaining domain-only legacy records.
 pub fn allows_automatic_update(sites: &[super::SiteSetting], record: &NovelRecord) -> bool {
-    if crate::virtual_novel::is_virtual_record(record) {
+    allows_automatic_update_metadata(sites, &AutomaticUpdateMetadata::from_record(record))
+}
+
+pub(crate) fn allows_automatic_update_metadata(
+    sites: &[super::SiteSetting],
+    metadata: &AutomaticUpdateMetadata<'_>,
+) -> bool {
+    if metadata.ncode.is_some_and(crate::virtual_novel::is_virtual_ncode) {
         return false;
     }
-    let display_url = record.display_url();
+    let display_url = metadata.display_url;
     sites.iter()
-        .find(|site| site.matches_url(&record.toc_url)
-            || (display_url != record.toc_url && site.matches_url(display_url)))
-        .or_else(|| sites.iter().find(|site| record.domain.as_deref() == Some(site.domain.as_str())))
-        .is_none_or(|site| site.allows_automatic_update(record))
+        .find(|site| site.matches_url(metadata.toc_url)
+            || (display_url != metadata.toc_url && site.matches_url(display_url)))
+        .or_else(|| sites.iter().find(|site| metadata.domain == Some(site.domain.as_str())))
+        .is_none_or(|site| site.allows_automatic_update_metadata(metadata))
 }
 
 
@@ -45,13 +76,13 @@ enum AutomaticUpdate {
 }
 
 impl UpdateRule {
-    pub(super) fn decision(&self, record: &NovelRecord) -> Option<bool> {
+    pub(super) fn decision_metadata(&self, metadata: &AutomaticUpdateMetadata<'_>) -> Option<bool> {
         self.conditions.iter().all(|(field, pattern)| {
             let value = match field {
-                UpdateField::Ncode => record.ncode.as_deref(),
-                UpdateField::Title => Some(record.title.as_str()),
-                UpdateField::Author => Some(record.author.as_str()),
-                UpdateField::Url => Some(record.display_url()),
+                UpdateField::Ncode => metadata.ncode,
+                UpdateField::Title => Some(metadata.title),
+                UpdateField::Author => Some(metadata.author),
+                UpdateField::Url => Some(metadata.display_url),
             };
             value.is_some_and(|value| pattern.is_match(value))
         }).then_some(matches!(self.automatic, AutomaticUpdate::Allow))
@@ -98,7 +129,10 @@ mod tests {
     #[test]
     fn rules_match_metadata_and_preserve_first_match_precedence() {
         let rules: Vec<UpdateRule> = serde_yaml::from_str("- match: {ncode: '^a', author: '^Writer$'}\n  automatic: allow\n- match: {ncode: '^a'}\n  automatic: skip\n").unwrap();
-        let decision = |record: &NovelRecord| rules.iter().find_map(|rule| rule.decision(record)).unwrap_or(true);
+        let decision = |record: &NovelRecord| {
+            let metadata = AutomaticUpdateMetadata::from_record(record);
+            rules.iter().find_map(|rule| rule.decision_metadata(&metadata)).unwrap_or(true)
+        };
         let mut single = record(Some("a123"));
         assert!(decision(&single));
         single.author = "Other".to_string();
@@ -106,16 +140,25 @@ mod tests {
         assert!(decision(&record(Some("c123"))));
         assert!(decision(&record(None)));
         let restored: Vec<UpdateRule> = serde_yaml::from_str(&serde_yaml::to_string(&rules).unwrap()).unwrap();
-        assert_eq!(restored[1].decision(&single), Some(false));
+        assert_eq!(
+            restored[1].decision_metadata(&AutomaticUpdateMetadata::from_record(&single)),
+            Some(false),
+        );
     }
 
     #[test]
     fn url_condition_uses_the_original_page_when_available() {
         let rule: UpdateRule = serde_yaml::from_str("match: {url: '/artworks/', title: '^Picture$'}\nautomatic: skip\n").unwrap();
         let mut single = record(Some("a123"));
-        assert_eq!(rule.decision(&single), None);
+        assert_eq!(
+            rule.decision_metadata(&AutomaticUpdateMetadata::from_record(&single)),
+            None,
+        );
         single.set_original_url("https://images.example/artworks/123");
-        assert_eq!(rule.decision(&single), Some(false));
+        assert_eq!(
+            rule.decision_metadata(&AutomaticUpdateMetadata::from_record(&single)),
+            Some(false),
+        );
     }
 
     #[test]

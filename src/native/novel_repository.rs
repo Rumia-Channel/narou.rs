@@ -15,12 +15,63 @@
 //! archive-root path access remain on `db::DATABASE` / `db::paths` (Phase 4
 //! targets).
 
+use std::collections::HashMap;
+
 use crate::db::NovelRecord;
 use crate::error::{NarouError, Result};
 use crate::platform::repository::{NovelLookup, record_matches_filter};
 use crate::platform::{
     NovelFilter, NovelId, NovelMutation, NovelQuery, NovelRepository, PlatformFuture,
 };
+
+/// Compact metadata required to classify one update target without decoding
+/// its full `NovelRecord` (tags, unknown fields, episode metadata, and so on).
+#[derive(Debug, Clone)]
+pub struct UpdateMetadataRow {
+    pub id: i64,
+    pub toc_url: String,
+    pub ncode: Option<String>,
+    pub title: String,
+    pub author: String,
+    pub domain: Option<String>,
+    pub original_url: Option<String>,
+}
+
+impl UpdateMetadataRow {
+    pub(crate) fn from_record(record: &NovelRecord) -> Self {
+        Self {
+            id: record.id,
+            toc_url: record.toc_url.clone(),
+            ncode: record.ncode.clone(),
+            title: record.title.clone(),
+            author: record.author.clone(),
+            domain: record.domain.clone(),
+            original_url: record.original_url().map(str::to_owned),
+        }
+    }
+
+    pub fn display_url(&self) -> &str {
+        self.original_url
+            .as_deref()
+            .filter(|url| NovelRecord::is_page_url(url))
+            .unwrap_or(&self.toc_url)
+    }
+
+    pub fn allows_automatic_update(
+        &self,
+        sites: &[crate::downloader::site_setting::SiteSetting],
+    ) -> bool {
+        let metadata = crate::downloader::site_setting::AutomaticUpdateMetadata {
+            ncode: self.ncode.as_deref(),
+            title: &self.title,
+            author: &self.author,
+            toc_url: &self.toc_url,
+            display_url: self.display_url(),
+            domain: self.domain.as_deref(),
+        };
+        crate::downloader::site_setting::allows_automatic_update_metadata(sites, &metadata)
+    }
+}
 
 fn initialize_attributes(mutations: &mut [NovelMutation]) {
     let sites = crate::downloader::site_setting::effective_site_settings();
@@ -87,6 +138,93 @@ impl NativeNovelRepository {
     pub fn get_many_current_sync(&self,ids:&[NovelId])->Result<Vec<Option<NovelRecord>>>{if ids.is_empty(){return Ok(Vec::new());}
         if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::many_snapshot_conn(conn,ids))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::many_snapshot_conn(connection,ids),None=>{let records=inventory.read_novel_records()?;Ok(ids.iter().map(|id|records.get(&id.0).cloned()).collect())}}))}
     pub fn query_current_sync(&self,query:&NovelQuery)->Result<Vec<NovelRecord>>{if let Some(result)=with_native_sqlite_reader(|conn|crate::native::sqlite::SqliteNovelRepository::query_snapshot_conn(conn,query))?{return Ok(result);}crate::db::with_database(|db|db.with_library_metadata_snapshot(|inventory,connection|match connection.filter(|_|!db.metadata_is_yaml_in_snapshot(connection)){Some(connection)=>crate::native::sqlite::SqliteNovelRepository::query_snapshot_conn(connection,query),None=>Ok(crate::platform::repository::query_records(inventory.read_novel_records()?.values(),query))}))}
+
+    /// IDs that still need title/author repair, ordered by ID. SQLite reads
+    /// only the candidate IDs; YAML/compat modes use their existing snapshot.
+    pub fn ids_with_empty_title_or_author_sync(&self) -> Result<Vec<i64>> {
+        if let Some(result) = with_native_sqlite_reader(|conn| {
+            crate::native::sqlite::update_metadata::empty_title_or_author_ids(conn)
+        })? {
+            return Ok(result);
+        }
+        crate::db::with_database(|db| db.with_library_metadata_snapshot(|inventory, connection| {
+            match connection.filter(|_| !db.metadata_is_yaml_in_snapshot(connection)) {
+                Some(connection) => crate::native::sqlite::update_metadata::empty_title_or_author_ids(connection),
+                None => Ok(inventory.read_novel_records()?.values()
+                    .filter(|record| record.title.is_empty() || record.author.is_empty())
+                    .map(|record| record.id)
+                    .collect()),
+            }
+        }))
+    }
+
+    /// Stream compact update-classification metadata in ascending ID order.
+    /// Each row is dropped before the next is decoded; no full library or
+    /// intermediate per-row tuple vector is retained.
+    pub fn visit_update_metadata_rows_sync(
+        &self,
+        mut visit: impl FnMut(UpdateMetadataRow) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(result) = with_native_sqlite_reader(|conn| {
+            crate::native::sqlite::update_metadata::visit_update_metadata_rows(conn, &mut visit)
+        })? {
+            return Ok(result);
+        }
+        crate::db::with_database(|db| db.with_library_metadata_snapshot(|inventory, connection| {
+            match connection.filter(|_| !db.metadata_is_yaml_in_snapshot(connection)) {
+                Some(connection) => crate::native::sqlite::update_metadata::visit_update_metadata_rows(connection, &mut visit),
+                None => {
+                    let records = inventory.read_novel_records()?;
+                    for record in records.values() {
+                        visit(UpdateMetadataRow::from_record(record))?;
+                    }
+                    Ok(())
+                }
+            }
+        }))
+    }
+
+    /// Partial records carrying only the fields needed to compare `key`.
+    pub fn sort_metadata_by_ids_sync(&self, ids: &[i64], key: &str) -> Result<HashMap<i64, NovelRecord>> {
+        if let Some(result) = with_native_sqlite_reader(|conn| {
+            crate::native::sqlite::update_metadata::sort_metadata_by_ids(conn, ids, key)
+        })? {
+            return Ok(result);
+        }
+        crate::db::with_database(|db| db.with_library_metadata_snapshot(|inventory, connection| {
+            match connection.filter(|_| !db.metadata_is_yaml_in_snapshot(connection)) {
+                Some(connection) => crate::native::sqlite::update_metadata::sort_metadata_by_ids(connection, ids, key),
+                None => {
+                    let records = inventory.read_novel_records()?;
+                    Ok(ids.iter().filter_map(|id| records.get(id).map(|record| (*id, record.clone()))).collect())
+                }
+            }
+        }))
+    }
+
+    /// Non-empty stored domains for the requested IDs only.
+    pub fn domains_by_ids_sync(&self, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        if let Some(result) = with_native_sqlite_reader(|conn| {
+            crate::native::sqlite::update_metadata::domains_by_ids(conn, ids)
+        })? {
+            return Ok(result);
+        }
+        crate::db::with_database(|db| db.with_library_metadata_snapshot(|inventory, connection| {
+            match connection.filter(|_| !db.metadata_is_yaml_in_snapshot(connection)) {
+                Some(connection) => crate::native::sqlite::update_metadata::domains_by_ids(connection, ids),
+                None => {
+                    let requested: std::collections::HashSet<i64> = ids.iter().copied().collect();
+                    let records = inventory.read_novel_records()?;
+                    Ok(records.values()
+                        .filter(|record| requested.contains(&record.id))
+                        .filter_map(|record| record.domain.as_ref()
+                            .filter(|domain| !domain.is_empty())
+                            .map(|domain| (record.id, domain.clone())))
+                        .collect())
+                }
+            }
+        }))
+    }
 
     /// Metadata-only list snapshots share the publication/compatibility lock
     /// order so neither SQLite nor YAML/compat mode needs per-novel reader
