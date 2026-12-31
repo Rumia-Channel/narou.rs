@@ -223,17 +223,19 @@ fn env_fixed_restriction(
 fn always_unavailable(name: &str) -> Option<&'static str> {
     match name {
         "concurrency.format-queue-text" | "concurrency.format-queue-style" => {
-            Some("この設定は現在の Web サーバーでは使用されていません")
+            Some("キュー表示の書式設定は現在使用されていません")
         }
-        "color-parser" => Some("ANSI カラー方式の設定は現行実装では使用されていません"),
-        "download.relay-sites" => Some(
-            "Native 版では取得リレーのサイト指定は使用されません (Cloudflare Workers 版専用です)",
-        ),
+        "color-parser" => {
+            Some("ANSI カラーの表示方式は自動で処理されるため、この設定は使用されません")
+        }
+        "download.relay-sites" => {
+            Some("Cloudflare Workers 版専用の設定のため、ネイティブ版では使用されません")
+        }
         "server-digest-auth.enable"
         | "server-digest-auth.user"
         | "server-digest-auth.password"
         | "server-digest-auth.hashed-password" => {
-            Some("Digest 認証はこのサーバーでは実装されていません。Basic 認証を使用してください")
+            Some("Digest 認証には対応していません。Basic 認証を使用してください")
         }
         _ => None,
     }
@@ -243,45 +245,49 @@ fn always_unavailable(name: &str) -> Option<&'static str> {
 fn deployment_unavailable(name: &str, caps: &RuntimeCapabilities) -> Option<&'static str> {
     match name {
         "convert.copy-to" | "convert.copy-zip-to" => {
-            Some("コンテナ / サーバー運用ではホストのフォルダへコピーできません")
+            Some("コンテナ・サーバー環境ではローカルフォルダへのコピー機能は使用できません")
         }
-        "convert.copy-to-grouping" => {
-            Some("convert.copy-to と同様に、コンテナ / サーバー運用では使用できません")
-        }
-        "convert.copy_to" => {
-            Some("非推奨の旧設定です。コンテナ / サーバー運用では convert.copy-to も使用できません")
-        }
+        "convert.copy-to-grouping" => Some(
+            "コンテナ・サーバー環境ではローカルフォルダへのコピーを行わないため、この設定は使用されません",
+        ),
+        "convert.copy_to" => Some(
+            "非推奨の旧設定名です。コンテナ・サーバー環境ではローカルフォルダへのコピー機能も使用できません",
+        ),
         "device" => Some(
-            "コンテナ / サーバー運用では端末別の出力形式を使用しません。EPUB はダウンロードまたはブラウザ変換で取得します",
+            "コンテナ・サーバー環境では端末別のファイル出力を行いません。EPUB はダウンロード時に生成されます",
         ),
-        "convert.multi-device" => Some("コンテナ / サーバー運用では端末別の複数変換を使用しません"),
+        "convert.multi-device" => {
+            Some("コンテナ・サーバー環境では複数端末向けの同時変換は行いません")
+        }
         "convert.no-epub" | "convert.no-mobi" | "convert.no-strip" | "convert.no-zip"
-        | "convert.make-zip" => {
-            Some("端末別変換を使用しないコンテナ / サーバー運用では効果がありません")
-        }
-        "convert.add-dc-subject-to-epub" | "convert.dc-subject-exclude-tags" => Some(
-            "サーバー側の EPUB ファイル変換を行わないコンテナ / サーバー運用では効果がありません",
+        | "convert.make-zip" => Some(
+            "コンテナ・サーバー環境では端末別のファイル出力を行わないため、この設定は使用されません",
         ),
-        "convert.no-open" => {
-            Some("コンテナ / サーバー運用では保存フォルダを開く処理を実行しません")
-        }
+        "convert.add-dc-subject-to-epub" | "convert.dc-subject-exclude-tags" => Some(
+            "コンテナ・サーバー環境では変換時の EPUB ファイル出力を行わないため、この設定は使用されません",
+        ),
+        "convert.no-open" => Some(
+            "コンテナ・サーバー環境では変換後に保存フォルダを開かないため、この設定は使用されません",
+        ),
         "send.without-freeze" | "send.backup-bookmark" => {
-            Some("コンテナ / サーバー運用では端末への送信を使用しません")
+            Some("コンテナ・サーバー環境では端末への送信機能は使用できません")
         }
-        "hotentry" | "hotentry.auto-mail" => {
-            Some("コンテナ / サーバー運用では hotentry の端末送信・メール連携を使用しません")
-        }
+        "hotentry" | "hotentry.auto-mail" => Some(
+            "コンテナ・サーバー環境では新着まとめ (hotentry) の送信・メール連携は使用できません",
+        ),
         "difftool" | "difftool.arg" => {
-            Some("コンテナ / サーバー運用では外部差分ツールを起動できません")
+            Some("コンテナ・サーバー環境では外部の差分ツールを起動できません")
         }
         "download.browser-token" => Some(
-            "コンテナ / サーバー環境では Chromium 系ブラウザによるトークン自動更新を利用できません",
+            "コンテナ・サーバー環境ではブラウザを起動する認証トークンの自動取得は利用できません",
         ),
-        "aozoraepub3dir" if caps.embedded_epub_engine && !caps.external_aozora_available => {
-            Some("組み込み EPUB エンジンを使用するため、外部 AozoraEpub3 の設定は不要です")
-        }
+        "aozoraepub3dir" if caps.embedded_epub_engine && !caps.external_aozora_available => Some(
+            "外部 AozoraEpub3 が配置されておらず組み込み EPUB エンジンを使用するため、変更できません",
+        ),
         "convert.epub-engine" if caps.embedded_epub_engine && !caps.external_aozora_available => {
-            Some("組み込み EPUB エンジンを使用するため、エンジン切り替えは不要です")
+            Some(
+                "外部 AozoraEpub3 が配置されていないため、組み込み EPUB エンジンに固定されています",
+            )
         }
         _ => None,
     }
@@ -302,36 +308,36 @@ pub fn restriction_for(
     }
     if name == "self-update.variant" && caps.container {
         return Some(SettingRestriction::unavailable(
-            "コンテナ環境では自動アップデートを実行できないため、この設定は変更しても効きません",
+            "コンテナ環境では自動アップデートを利用できないため、この設定は使用されません",
         ));
     }
     if name == "convert.browser-epub" {
         if !caps.s3_used() {
             return Some(SettingRestriction::unavailable(
-                "S3 バックエンドを使用しない構成ではブラウザ EPUB 変換は利用できません",
+                "S3 バックエンドを使用していないため、ブラウザでの EPUB 変換は利用できません",
             ));
         }
         if !caps.browser_epub_engine {
             return Some(SettingRestriction::unavailable(
-                "このビルドにはブラウザ EPUB エンジン (epub_wasm) が含まれていません",
+                "このビルドにはブラウザ EPUB 変換エンジン (epub_wasm) が同梱されていません",
             ));
         }
     }
     if !caps.sqlite_storage {
         if name == "sqlite.mirror-files" {
             return Some(SettingRestriction::unavailable(
-                "YAML 管理では SQLite 用ミラー設定は使用されません",
+                "YAML 管理モードでは SQLite 用のファイルミラー設定は使用されません",
             ));
         }
         if name == "narou-compat" {
             return Some(SettingRestriction::unavailable(
-                "YAML 管理では narou-compat 設定は使用されません",
+                "YAML 管理モードでは SQLite 用の互換出力設定 (narou-compat) は使用されません",
             ));
         }
     }
     if name == "update.max-parallel-domains" && download_parallel_configured {
         return Some(SettingRestriction::unavailable(
-            "download.parallel が設定されているため、この設定は使われません",
+            "download.parallel が設定されている場合はそちらが優先されるため、この設定は使用されません",
         ));
     }
     if caps.managed_deployment() {
@@ -341,7 +347,7 @@ pub fn restriction_for(
             && s3_backends_pinned_to_non_s3(env)
         {
             return Some(SettingRestriction::unavailable(
-                "S3 バックエンドを使用しない構成ではこの設定は使われません",
+                "S3 バックエンドを使用しない構成に固定されているため、この設定は使用されません",
             ));
         }
         if let Some(note) = deployment_unavailable(name, caps) {

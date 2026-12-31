@@ -667,7 +667,7 @@ pub fn setting_variables() -> SettingVariables {
             "update.interval",
             vis(
                 VarType::Float,
-                "更新時に各作品間で指定した秒数待機する(処理時間を含む)。最低2.5秒以上",
+                "更新時に各作品間で指定した秒数待機する(処理時間を含む)。下限は2.5秒",
             ),
         ),
         (
@@ -875,7 +875,7 @@ pub fn setting_variables() -> SettingVariables {
         (
             "s3.asset-backend",
             invis_sel(
-                "挿絵の保存先。local: ライブラリ内に保存 / s3: S3 互換ストレージ (Wasabi など) へ保存",
+                "挿絵の保存先。local: ライブラリ内に保存 / s3: S3 互換ストレージへ保存 (server プロファイルの既定は s3)。環境変数 NAROU_RS_ASSET_BACKEND でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
                 vec!["local", "s3"],
             ),
         ),
@@ -883,55 +883,55 @@ pub fn setting_variables() -> SettingVariables {
             "s3.endpoint",
             invis(
                 VarType::String,
-                "S3 互換ストレージのエンドポイント URL (例: https://s3.ap-northeast-1.wasabisys.com)。環境変数 S3_ENDPOINT でも指定できる",
+                "S3 互換ストレージのエンドポイント URL (例: https://s3.ap-northeast-1.wasabisys.com)。環境変数 S3_ENDPOINT でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.bucket",
             invis(
                 VarType::String,
-                "S3 のバケット名。環境変数 S3_BUCKET でも指定可",
+                "S3 のバケット名。環境変数 S3_BUCKET でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.region",
             invis(
                 VarType::String,
-                "S3 のリージョン (署名に必須)。環境変数 S3_REGION でも指定可",
+                "S3 のリージョン (署名に必須)。環境変数 S3_REGION でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.prefix",
             invis(
                 VarType::String,
-                "バケット内の接頭辞 (例: narou/library)。環境変数 S3_PREFIX でも指定可",
+                "バケット内のキー接頭辞 (例: narou/library)。環境変数 S3_PREFIX でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.access-key-id",
             invis(
                 VarType::String,
-                "S3 のアクセスキー ID。環境変数 S3_ACCESS_KEY_ID でも指定可",
+                "S3 のアクセスキー ID。環境変数 S3_ACCESS_KEY_ID または S3_ACCESS_KEY_ID_FILE でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.secret-access-key",
             invis(
                 VarType::String,
-                "S3 のシークレットアクセスキー。環境変数 S3_SECRET_ACCESS_KEY でも指定可",
+                "S3 のシークレットアクセスキー。環境変数 S3_SECRET_ACCESS_KEY または S3_SECRET_ACCESS_KEY_FILE でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "server-profile",
             sel(
-                "実行プロファイル。local: 従来のローカル利用 / server: VPS・コンテナ向けヘッドレス運用 (SQLite + S3 既定)。環境変数 NAROU_RS_PROFILE が優先される",
+                "実行プロファイル。local: 通常のローカル利用 / server: VPS・コンテナ向けのサーバー運用 (SQLite + S3 が既定)。環境変数 NAROU_RS_PROFILE が指定されている場合はそちらが優先される",
                 vec!["local", "server"],
             ),
         ),
         (
             "s3.content-backend",
             sel(
-                "本文・変換素材などコンテンツの保存先。sqlite: 従来どおり SQLite / s3: S3 互換ストレージを正本にする (server プロファイルの既定は s3)。環境変数 NAROU_RS_CONTENT_BACKEND でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
+                "本文・変換素材などの保存先。sqlite: SQLite に保存 / s3: S3 互換ストレージを正本にする (server プロファイルの既定は s3)。環境変数 NAROU_RS_CONTENT_BACKEND でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
                 vec!["sqlite", "s3"],
             ),
         ),
@@ -939,48 +939,48 @@ pub fn setting_variables() -> SettingVariables {
             "s3.timeout-seconds",
             vis(
                 VarType::Integer,
-                "S3 1 リクエストのタイムアウト秒数 (既定 60)。環境変数 NAROU_RS_S3_TIMEOUT_SECONDS でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
+                "S3 の 1 リクエストあたりのタイムアウト秒数 (既定 60)。環境変数 NAROU_RS_S3_TIMEOUT_SECONDS でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.max-retries",
             vis(
                 VarType::Integer,
-                "S3 の一時失敗に対する再試行の上限回数 (既定 3)。環境変数 NAROU_RS_S3_MAX_RETRIES でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
+                "S3 の一時的な通信失敗に対する最大再試行回数 (既定 3)。環境変数 NAROU_RS_S3_MAX_RETRIES でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "s3.max-connections",
             vis(
                 VarType::Integer,
-                "S3 への同時接続数の上限 (既定 4)。環境変数 NAROU_RS_S3_MAX_CONNECTIONS でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
+                "S3 への最大同時接続数 (既定 4)。環境変数 NAROU_RS_S3_MAX_CONNECTIONS でも指定できる (ローカル実行では設定値、コンテナ・サーバー環境では環境変数を優先)",
             ),
         ),
         (
             "cache.dir",
             vis(
                 VarType::Directory,
-                "キャッシュの保存先ディレクトリ (任意)。環境変数 NAROU_RS_CACHE_DIR が優先される",
+                "キャッシュの保存先ディレクトリ (任意)。環境変数 NAROU_RS_CACHE_DIR が指定されている場合はそちらが優先される",
             ),
         ),
         (
             "cache.max-bytes",
             vis(
                 VarType::Integer,
-                "キャッシュ容量の上限 (バイト、既定 512 MiB)。環境変数 NAROU_RS_CACHE_MAX_BYTES が優先される",
+                "キャッシュ容量の上限 (バイト数、server プロファイルの既定は 512 MiB)。環境変数 NAROU_RS_CACHE_MAX_BYTES が指定されている場合はそちらが優先される",
             ),
         ),
         (
             "tmp.dir",
             vis(
                 VarType::Directory,
-                "一時ファイルの保存先ディレクトリ (任意)。環境変数 NAROU_RS_TMP_DIR が優先される",
+                "一時ファイルの保存先ディレクトリ (任意)。環境変数 NAROU_RS_TMP_DIR が指定されている場合はそちらが優先される",
             ),
         ),
         (
             "logging.level",
             sel(
-                "標準出力・標準エラーへのトレースログレベル (既定 info)。環境変数 NAROU_RS_LOG_LEVEL が優先される",
+                "標準出力・標準エラー出力のログレベル (既定 info)。環境変数 NAROU_RS_LOG_LEVEL が指定されている場合はそちらが優先される",
                 vec!["error", "warn", "info", "debug", "trace", "off"],
             ),
         ),
@@ -988,14 +988,14 @@ pub fn setting_variables() -> SettingVariables {
             "download.parallel",
             vis(
                 VarType::Integer,
-                "更新・取得のドメイン並列数の上限 (既定 2)。環境変数 NAROU_RS_DOWNLOAD_PARALLEL が優先される",
+                "ダウンロード・更新時の同時接続ドメイン数の上限 (server プロファイルの既定は 2。設定時は update.max-parallel-domains より優先)。環境変数 NAROU_RS_DOWNLOAD_PARALLEL が指定されている場合はそちらが優先される",
             ),
         ),
         (
             "convert.parallel",
             vis(
                 VarType::Integer,
-                "変換・EPUB 生成の並列数の上限 (既定 1)。環境変数 NAROU_RS_CONVERT_PARALLEL が優先される",
+                "変換・EPUB 生成の並列数の上限 (既定 1)。環境変数 NAROU_RS_CONVERT_PARALLEL が指定されている場合はそちらが優先される",
             ),
         ),
         (
@@ -1280,7 +1280,7 @@ pub fn setting_variables() -> SettingVariables {
             "convert.browser-epub",
             vis(
                 VarType::Boolean,
-                "ブラウザでの EPUB 作成機能を有効にする (Worker 用、既定 true)。false の場合は従来のサーバー側 EPUB 生成へフォールバックする",
+                "ブラウザでの EPUB 変換機能を有効にする (S3 バックエンド利用時・Workers 版で利用可、既定 true)。false の場合はサーバー側で EPUB を生成する",
             ),
         ),
         (
