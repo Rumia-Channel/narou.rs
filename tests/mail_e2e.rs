@@ -4,9 +4,10 @@
 //! `send_mail` can exercise the real `lettre` SMTP transport stack without any
 //! network dependency. The plain SMTP path is selected by the same explicit
 //! opt-in that production users have to set (`allow_insecure: true` +
-//! `enable_starttls_auto: false`); TLS handshakes are deliberately out of
-//! scope because they require a self-signed certificate fixture that does not
-//! add coverage beyond what unit tests already provide.
+//! `enable_starttls_auto: false`); full TLS handshakes are deliberately out
+//! of scope here because they require a self-signed certificate fixture. The
+//! TLS server name selected from `address` (not the EHLO `domain`) is covered
+//! by a unit test in `src/mail.rs` that inspects the ClientHello SNI.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};

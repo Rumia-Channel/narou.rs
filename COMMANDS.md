@@ -719,7 +719,7 @@ narou setting name         # 読み取り
 - target 省略時は `.narou/freeze.yaml` を優先しつつ `frozen` タグも補助的に認識して凍結以外の全小説を対象にし、`last_mail_date` と `new_arrivals_date` を比較して未送信分だけ送る
 - `hotentry` 特別扱い、tag 展開、alias / タイトル / URL / Nコード解決に対応
 - 送信中は `メールを送信しています...` の進捗表示を行い、成功時に `last_mail_date` を更新する
-- `smtp` 経路では preset に含まれる `via_options.domain` を EHLO 名へ反映し、`authentication` は `:plain` / `:login` / `:xoauth2` を受理する
+- `smtp` 経路では preset に含まれる `via_options.domain` を EHLO 名へ反映し（TLS の SNI・証明書検証は `via_options.address` のホスト名を使う）、`authentication` は `:plain` / `:login` / `:xoauth2` を受理する
 - `smtp` の TLS 解釈は Ruby/Pony 寄りに拡張しつつ、narou.rs では既定で TLS 必須にした。`ssl` / `tls` / `enable_starttls` / `enable_starttls_auto` は継続受理し、`allow_insecure: true` / `mail.smtp.allow_insecure` と `tls_skip_verify: true` / `mail.smtp.tls_skip_verify` を明示した場合だけ平文SMTP・opportunistic STARTTLS・証明書検証無効化を許可する
 - message 生成では `reply_to` / `cc` / `bcc` を受理し、複数宛先は YAML sequence またはカンマ区切り文字列で解釈する
 - 添付ファイル名は `mail_setting.yaml` の `attachment_filename_pattern` / `attachment_filename_replacement`、または local setting の `mail.attachment-filename-pattern` / `mail.attachment-filename-replacement` で正規表現置換できる。`mail_setting.yaml` 側を優先し、未設定時は従来どおり変換済みファイル名をそのまま使う
@@ -730,7 +730,7 @@ narou setting name         # 読み取り
 
 **補注 (完了一覧の「不足動作」ではなく実装上の事実)**:
 - narou.rs の `mail` 実装は `via: smtp` のみ対応で、Ruby版 Mailer/Pony が持つ sendmail 等の代替経路は未対応。`mail_setting.yaml` の `via` に smtp 以外を指定すると明示的にエラーを返す
-- 実 SMTP end-to-end は `tests/mail_e2e.rs` で自動検証済み。TLS ハンドシェイク (STARTTLS / Wrapper / 証明書検証) は再現に自己署名証明書が必要なため、平文経路のみ自動テストでカバーしている
+- 実 SMTP end-to-end は `tests/mail_e2e.rs` で自動検証済み。TLS ハンドシェイク全体 (STARTTLS / Wrapper / 証明書検証) は再現に自己署名証明書が必要なため平文経路のみ自動テストでカバーしているが、TLS ClientHello の SNI が `domain` ではなく `address` を使うことは `src/mail.rs` の単体テストで検証している
 
 ---
 
