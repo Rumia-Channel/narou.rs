@@ -152,7 +152,7 @@ pub async fn export_yaml_async(out: Option<PathBuf>, in_place: bool) -> Result<P
             let mut records: std::collections::BTreeMap<i64, _> = db
                 .all_records()
                 .iter()
-                .map(|(&id, record)| (id, record.clone()))
+                .map(|(&id, record)| (id, record.as_ref().clone()))
                 .collect();
             for (&id, record) in &mut records {
                 record.id = id;

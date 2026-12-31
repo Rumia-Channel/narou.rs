@@ -57,7 +57,24 @@ impl IndexStore {
     }
 
     pub fn reconcile(&mut self, database: &HashMap<i64, super::NovelRecord>) {
-        let new_fingerprint = compute_fingerprint(database);
+        self.reconcile_entries(database.iter().map(|(&id, record)| (id, record)).collect());
+    }
+
+    #[cfg(feature = "native-runtime")]
+    pub fn reconcile_shared(
+        &mut self,
+        database: &HashMap<i64, super::database::SharedRecord>,
+    ) {
+        self.reconcile_entries(
+            database
+                .iter()
+                .map(|(&id, record)| (id, record.as_ref()))
+                .collect(),
+        );
+    }
+
+    fn reconcile_entries(&mut self, mut entries: Vec<(i64, &super::NovelRecord)>) {
+        let new_fingerprint = compute_fingerprint(entries.iter().map(|(_, record)| *record));
         if self.data.fingerprint.as_deref() == Some(&new_fingerprint) {
             return;
         }
@@ -66,13 +83,9 @@ impl IndexStore {
         self.data.by_title.clear();
         self.data.meta.clear();
 
-        let mut sorted_ids: Vec<i64> = database.keys().copied().collect();
-        sorted_ids.sort();
-
-        for id in sorted_ids {
-            if let Some(record) = database.get(&id) {
-                self.store_entry(id, record);
-            }
+        entries.sort_by_key(|(id, _)| *id);
+        for (id, record) in entries {
+            self.store_entry(id, record);
         }
         self.dirty = true;
     }
@@ -207,10 +220,12 @@ fn normalize_title(title: &str) -> Option<String> {
     Some(trimmed.to_lowercase())
 }
 
-fn compute_fingerprint(database: &HashMap<i64, super::NovelRecord>) -> String {
+fn compute_fingerprint<'a>(
+    records: impl IntoIterator<Item = &'a super::NovelRecord>,
+) -> String {
     use sha2::{Digest, Sha256};
 
-    let mut entries: Vec<&super::NovelRecord> = database.values().collect();
+    let mut entries: Vec<&super::NovelRecord> = records.into_iter().collect();
     entries.sort_by_key(|r| r.id);
 
     let mut hasher = Sha256::new();

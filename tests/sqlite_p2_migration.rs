@@ -85,7 +85,7 @@ let temp = tempfile::tempdir().unwrap();
         .all_records()
         .iter()
         .map(|(&id, record)| {
-            let mut normalized = record.clone();
+            let mut normalized = record.as_ref().clone();
             normalized.id = id;
             (id, normalized)
         })

@@ -95,11 +95,11 @@ pub(crate) fn replace_records_conn(
 /// semantics of [`replace_records_conn`].
 pub(crate) fn apply_record_diff_conn(
     conn: &Connection,
-    before: &BTreeMap<i64, NovelRecord>,
+    before: &BTreeMap<i64, crate::db::database::SharedRecord>,
     after: &BTreeMap<i64, NovelRecord>,
 ) -> Result<()> {
     for (&id, record) in after {
-        if before.get(&id) == Some(record) {
+        if before.get(&id).is_some_and(|before| before.as_ref() == record) {
             continue;
         }
         upsert_record_conn_with_id(conn, id, record)?;

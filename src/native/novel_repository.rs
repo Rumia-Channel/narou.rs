@@ -272,7 +272,10 @@ impl NativeNovelRepository {
 
     pub fn query_sync(&self, query: &NovelQuery) -> Result<Vec<NovelRecord>> {
         crate::db::with_database(|db| {
-            Ok(crate::platform::repository::query_records(db.all_records().values(), query))
+            Ok(crate::platform::repository::query_records(
+                db.all_records().values().map(|record| record.as_ref()),
+                query,
+            ))
         })
     }
 
@@ -306,7 +309,7 @@ impl NativeNovelRepository {
                         .to_lowercase()
                         .trim_end_matches('/')
                         .ends_with(&format!("/{ncode}"))
-            }).cloned())
+            }).map(|record| record.as_ref().clone()))
         })
     }
 }
