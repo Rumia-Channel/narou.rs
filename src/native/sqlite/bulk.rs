@@ -29,6 +29,8 @@ pub(crate) fn load_all_records(
         let record = record_from_row(row)?;
         map.insert(record.id, record);
     }
+    #[cfg(test)]
+    crate::db::memory_probe::record_load_all(map.len());
     Ok(map)
 }
 

@@ -26,6 +26,7 @@ mod repository;
 
 pub use repository::{SqliteFreezeStore, SqliteNovelRepository};
 pub(crate) use read_pool::{ReadPool, READ_POOL_SIZE};
+pub(crate) use repository::upsert_record_conn;
 
 use std::sync::Arc;
 
