@@ -716,6 +716,8 @@ ZIP 書式・用途別ファイル表は [`docs/transfer-archive-format.md`](doc
 | `/api/global_setting` | GET | ✅ |
 | `/api/global_setting` | POST | ✅ |
 
+`GET /api/global_setting` の各項目は、実行構成 (コンテナ / サーバープロファイル、S3 / ローカルバックエンド、SQLite / YAML、組込み / ブラウザ EPUB エンジン、環境変数による上書き、`download.parallel` など他設定による遮蔽) に応じて `ineffective` / `ineffective_note` / `ineffective_label` が付き、Web UI では無効表示になります。無効な設定は `POST /api/global_setting` でも保存を拒否します。S3 環境変数はコンテナ / サーバープロファイルで保存済み `s3.*` 設定より優先されます。
+
 ### 6.7 ユーティリティ
 
 | エンドポイント | メソッド | Rust |

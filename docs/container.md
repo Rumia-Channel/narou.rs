@@ -262,7 +262,7 @@ podman exec narou-rs narou_rs db vacuum
 | `TZ` | 例: `Asia/Tokyo` (`tzdata` 入り) |
 
 その他の互換/容量設定 (`NAROU_RS_KEEP_TXT`, `NAROU_RS_SECTION_CACHE`, `NAROU_RS_MIRROR_FILES`, `NAROU_RS_LEGACY_YAML` など) は [`narou-rs.env.example`](../deploy/examples/quadlet/narou-rs.env.example) と [運用ガイド §3](native-server-operations.md#3-環境変数) を参照してください。CORS (`external-api.allowed-origins`) は環境変数ではなく保存されるグローバル設定です。
-環境変数で指定した値は保存済み設定より優先されます。そのためコンテナ内の Web UI では、実際に指定されている環境変数で固定される設定 (`server-profile` / `server-bind` / `server-port` / `server-ws-port` / `cache.dir` / `cache.max-bytes` / `tmp.dir` / `logging.level` / `download.parallel` / `convert.parallel` / `convert.epub-engine` / `convert.keep-txt` / `convert.section-cache` / `sqlite.mirror-files`、`NAROU_WEB_PASSWORD` 等を指定した場合の `server-basic-auth.*`、`NAROU_RS_BROWSER_TOKEN` 指定時の `download.browser-token`) と `self-update.variant` が無効表示になり、`POST /api/global_setting` でも変更を拒否されます。変更する場合は環境変数を更新してコンテナを再作成してください。
+コンテナ / サーバープロファイルでは、環境変数で指定した値が保存済み設定より優先されます (S3 の `s3.*` / `S3_*` も含む)。Web UI は実行構成から各設定の有効性を判定し、変更しても効かない項目を理由付きで無効表示し、`POST /api/global_setting` でも拒否します。対象は固定された環境変数の設定だけでなく、環境変数でバックエンドを固定して S3 を使わない構成の S3 接続設定、コンテナ / サーバー構成で使わないローカルコピー (`convert.copy-to` 等)・端末別変換 (`device` / `convert.multi-device` 等)・送信 / hotentry・外部差分ツール・ブラウザトークン、組み込み EPUB エンジン構成の外部 AozoraEpub3 設定、YAML 管理時の SQLite 専用設定、`download.parallel` に遮蔽された `update.max-parallel-domains`、S3 バックエンドや WASM エンジンが無い場合の `convert.browser-epub` などです。判定は `src/web/settings_restrictions.rs` に集約しています。変更する場合は環境変数やバックエンド構成を更新し、必要に応じてコンテナを再作成してください。
 
 ### 5.3 fail-closed な起動
 

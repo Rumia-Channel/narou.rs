@@ -21,6 +21,7 @@ pub mod push;
 pub mod pid_file;
 pub mod scheduler;
 pub mod server_security;
+mod settings_restrictions;
 pub mod sort_state;
 pub mod state;
 pub mod storage;
