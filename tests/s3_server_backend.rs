@@ -800,19 +800,13 @@ fn zero_byte_s3_transfer_refs_survive_wasabi_headerless_416() {
     let empty_key = "novels/site/title/本文/cache/2026.01.01@00.00.00/.version";
     let empty_blob = "content/zero-version.bin";
     let empty_sha = hex::encode(Sha256::digest(b""));
-    s3.put_prebuilt(
-        &format!("/bucket/fixture/{empty_blob}"),
-        Vec::new(),
-    );
+    s3.put_prebuilt(&format!("/bucket/fixture/{empty_blob}"), Vec::new());
 
     let missing_key = "novels/site/title/本文/cache/2026.01.02@00.00.00/.version";
     let missing_blob = "content/missing-version.bin";
     let bad_sha_key = "novels/site/title/本文/cache/2026.01.03@00.00.00/.version";
     let bad_sha_blob = "content/bad-sha-version.bin";
-    s3.put_prebuilt(
-        &format!("/bucket/fixture/{bad_sha_blob}"),
-        Vec::new(),
-    );
+    s3.put_prebuilt(&format!("/bucket/fixture/{bad_sha_blob}"), Vec::new());
     {
         let db = narou_rs::native::sqlite::state::active_for(&root.join(".narou")).unwrap();
         let conn = db.conn();
@@ -835,7 +829,12 @@ fn zero_byte_s3_transfer_refs_survive_wasabi_headerless_416() {
         // The exact failure path from compressed conversion: a zero-byte raw
         // reference read as a small object and as a full asset stream.
         assert_eq!(
-            stores.objects.read_small(&key(empty_key)).await.unwrap().unwrap(),
+            stores
+                .objects
+                .read_small(&key(empty_key))
+                .await
+                .unwrap()
+                .unwrap(),
             Vec::<u8>::new()
         );
         let stream = stores
@@ -855,7 +854,10 @@ fn zero_byte_s3_transfer_refs_survive_wasabi_headerless_416() {
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("immutable transfer reference is missing"), "{error}");
+        assert!(
+            error.contains("immutable transfer reference is missing"),
+            "{error}"
+        );
 
         // Integrity verification still applies to zero-byte payloads.
         let error = stores
