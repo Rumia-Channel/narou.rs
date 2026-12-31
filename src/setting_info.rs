@@ -667,7 +667,7 @@ pub fn setting_variables() -> SettingVariables {
             "update.interval",
             vis(
                 VarType::Float,
-                "更新時に各作品間で指定した秒数待機する(処理時間を含む)",
+                "更新時に各作品間で指定した秒数待機する(処理時間を含む)。最低2.5秒以上",
             ),
         ),
         (

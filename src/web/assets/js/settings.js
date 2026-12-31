@@ -219,17 +219,20 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
   }
 
   function renderSettingItem(setting) {
-    const ineffective = setting.worker_ineffective === true;
+    const ineffective = setting.ineffective === true || setting.worker_ineffective === true;
+    const note = setting.ineffective_note || setting.worker_note || '';
+    const badge = setting.ineffective_label
+      || (setting.worker_ineffective === true ? 'Worker では無効' : 'この環境では無効');
     // disabled 属性に加えて行自体にも理由を title で出す (コントロールの
     // ツールチップはブラウザによって disabled で出ないため)。
     const reason = ineffective
-      ? (setting.worker_note || 'この設定はこの環境では無効です')
+      ? (note || 'この設定はこの環境では無効です')
       : '';
     let html = '<div class="list-group-item' + (ineffective ? ' setting-worker-ineffective' : '') +
                '" data-setting="' + escapeAttr(setting.name) + '"' +
                (ineffective ? ' aria-disabled="true" title="' + escapeAttr(reason) + '"' : '') + '>';
     html += '<h4 class="list-group-item-heading">' + escapeHtml(setting.name) +
-            (ineffective ? ' <small class="text-muted">(Worker では無効)</small>' : '') + '</h4>';
+            (ineffective ? ' <small class="text-muted">(' + escapeHtml(badge) + ')</small>' : '') + '</h4>';
     html += '<div class="list-group-item-text">';
     html += renderControl(setting, ineffective);
 
@@ -237,9 +240,9 @@ import { confirmDialog, promptDialog } from './ui/dialog.js';
     if (setting.help) {
       html += '<p class="setting-help">' + renderHelpHtml(setting.help) + '</p>';
     }
-    // Worker では経路が無い項目への注記 (API の worker_note)。
-    if (setting.worker_note) {
-      html += '<p class="setting-help">⚠ ' + escapeHtml(setting.worker_note) + '</p>';
+    // この環境では無効な項目への注記 (API の note)。
+    if (note) {
+      html += '<p class="setting-help">⚠ ' + escapeHtml(note) + '</p>';
     }
     if (setting.requires_restart) {
       html += '<p class="setting-help">変更するとサーバーを再起動します。</p>';

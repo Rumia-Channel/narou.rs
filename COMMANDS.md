@@ -285,7 +285,7 @@ narou.rb はコマンド名の先頭1文字または2文字でコマンドを一
 - `modified` タグ管理: 更新成功時に自動削除、`--gl` で変更検出時に自動付与
 - `end` タグ管理: 更新・`--gl other` で完結状態に合わせて `end` タグを同期
 - `_convert_failure` フラグ: 変換失敗時に記録、次回更新で再変換を試行
-- `update.interval` 設定対応（最低2.5秒、YAMLの数値/文字列を許容）。直近の更新開始時刻をサイトドメイン単位で保持し、同一ドメインへの連続更新時だけ待機する。Web UI などの直列更新でも異なるドメイン間では待機時間を引き継がず、ドメイン不明の小説は共通の安全側バケットとして扱う
+- `update.interval` 設定対応（最低2.5秒、YAMLの数値/文字列を許容）。直近の更新開始時刻を全作品で共有し、サイトドメインや直列／並列の実行経路をまたいでも各作品の開始間隔として待機する。`--gl other` の他サイト確認も同じ設定値を使う
 - `update.strong` 設定対応。同日更新時は保存済み `本文/*.yaml` の本文要素と取得本文をハッシュ比較し、実質同一なら更新扱いにしない
 - Ruby版同様 `.narou/section_hash_cache.yaml` を永続化し、strong update 時の既存 section digest を再利用する
 - カクヨムは各話の `publishedAt` を初回掲載日時、`editedAt`（無い場合は `publishedAt`）を `subupdate` として扱い、本文改稿のみの通常 Update でも対象話を更新する
@@ -491,7 +491,7 @@ narou setting name         # 読み取り
 | `hotentry` | boolean | hotentry 自動生成 |
 | `concurrency` | boolean | 並列DL+変換 |
 | `logging` | boolean | ログ保存 (コンソール出力を `log/` にも追記) |
-| `update.interval` | float | 同一サイトドメインの小説間ウェイト (秒、最小2.5) |
+| `update.interval` | float | 更新時の作品開始間隔 (秒、全ドメイン共通、最小2.5) |
 | `update.strong` | boolean | 同日更新時の内容チェック |
 | `update.disabled-author-tracking` | boolean | 一括更新・定期更新後の追跡作者からの新作品追加を停止（Native / Worker 共通） |
 | `update.convert-only-new-arrival` | boolean | 新着時のみ変換 |
@@ -719,7 +719,7 @@ narou setting name         # 読み取り
 - target 省略時は `.narou/freeze.yaml` を優先しつつ `frozen` タグも補助的に認識して凍結以外の全小説を対象にし、`last_mail_date` と `new_arrivals_date` を比較して未送信分だけ送る
 - `hotentry` 特別扱い、tag 展開、alias / タイトル / URL / Nコード解決に対応
 - 送信中は `メールを送信しています...` の進捗表示を行い、成功時に `last_mail_date` を更新する
-- `smtp` 経路では preset に含まれる `via_options.domain` を EHLO 名へ反映し、`authentication` は `:plain` / `:login` / `:xoauth2` を受理する
+- `smtp` 経路では preset に含まれる `via_options.domain` を EHLO 名へ反映し（TLS の SNI・証明書検証は `via_options.address` のホスト名を使う）、`authentication` は `:plain` / `:login` / `:xoauth2` を受理する
 - `smtp` の TLS 解釈は Ruby/Pony 寄りに拡張しつつ、narou.rs では既定で TLS 必須にした。`ssl` / `tls` / `enable_starttls` / `enable_starttls_auto` は継続受理し、`allow_insecure: true` / `mail.smtp.allow_insecure` と `tls_skip_verify: true` / `mail.smtp.tls_skip_verify` を明示した場合だけ平文SMTP・opportunistic STARTTLS・証明書検証無効化を許可する
 - message 生成では `reply_to` / `cc` / `bcc` を受理し、複数宛先は YAML sequence またはカンマ区切り文字列で解釈する
 - 添付ファイル名は `mail_setting.yaml` の `attachment_filename_pattern` / `attachment_filename_replacement`、または local setting の `mail.attachment-filename-pattern` / `mail.attachment-filename-replacement` で正規表現置換できる。`mail_setting.yaml` 側を優先し、未設定時は従来どおり変換済みファイル名をそのまま使う
@@ -730,7 +730,7 @@ narou setting name         # 読み取り
 
 **補注 (完了一覧の「不足動作」ではなく実装上の事実)**:
 - narou.rs の `mail` 実装は `via: smtp` のみ対応で、Ruby版 Mailer/Pony が持つ sendmail 等の代替経路は未対応。`mail_setting.yaml` の `via` に smtp 以外を指定すると明示的にエラーを返す
-- 実 SMTP end-to-end は `tests/mail_e2e.rs` で自動検証済み。TLS ハンドシェイク (STARTTLS / Wrapper / 証明書検証) は再現に自己署名証明書が必要なため、平文経路のみ自動テストでカバーしている
+- 実 SMTP end-to-end は `tests/mail_e2e.rs` で自動検証済み。TLS ハンドシェイク全体 (STARTTLS / Wrapper / 証明書検証) は再現に自己署名証明書が必要なため平文経路のみ自動テストでカバーしているが、TLS ClientHello の SNI が `domain` ではなく `address` を使うことは `src/mail.rs` の単体テストで検証している
 
 ---
 

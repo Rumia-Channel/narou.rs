@@ -430,7 +430,7 @@ Worker (worker_entry)
 - D1のjob ledgerをsource of truthとし、enqueue前にidempotency keyを確定する。`pending` / `running` / `succeeded` / `retryable` / `partial` / `permanent` / `blocked` を永続化し、再配信はledger遷移で冪等化する。
 - 取得用 consumer は結果・継続・再試行予定を D1 へ永続化してから現在の配信を ack し、実行枠・メモリ枠の解放後に共通 dispatcher が次の v3 配信を予約する。通常の失敗回数と回復回数を混同しない。
 - 有効な実行の重複配信・古い dispatch token は取得を始めず ack する。別の所有者の予約・リースは変更しない。DLQ は運用上の退避先で、通常 consumer が中身を直接取り出さない。
-- 同一サイトの取得間隔はサイト単位の Durable Object へ集約する。実際の送信前に許可を確認し、本文の受信完了・通信失敗後に `RateLimiter::complete` で次回許可時刻を更新・保存する。caller は `worker::Delay` 後に再確認し、通信時間を待機時間に含めない。`SiteRateLimiter` 自身は alarm を使用しない。別サイトの許可と作品間の開始基準の `update.interval` は独立して進める。
+- 同一サイトの取得間隔はサイト単位の Durable Object へ集約する。実際の送信前に許可を確認し、本文の受信完了・通信失敗後に `RateLimiter::complete` で次回許可時刻を更新・保存する。caller は `worker::Delay` 後に再確認し、通信時間を待機時間に含めない。`SiteRateLimiter` 自身は alarm を使用しない。サイト別の HTTP 許可と、全作品共通の開始基準である `update.interval` (共有 `update-start` バケット) は独立して進める。
 - Cronはplannerに限定し、D1をbounded pageで走査して個別Update jobをenqueueする。Cron発火時刻をgenerationとして保存せず、D1が管理する論理generationとkeyset cursorをplanner lease付きで再開する。
 - Worker crawler は話の開始前と未取得画像の直前で実行予算を確認する。画像取得中の中断では挿絵索引を保存し、section 単位の checkpoint は未完了の話を指す。次回 claim 時に checkpoint の job/novel identity を検証し、完了した話の prefix を ObjectStore から復元する。同じ話の保存済み画像は索引で読み飛ばして残りを取得する。prefix が欠損する場合は section 0 から安全に再開する。
 - Budget による話・画像境界の yield は失敗 retry ではない。checkpoint を D1 へ保存して同じ job を `pending` へ戻し、本文処理・実行枠・メモリ枠の解放後に新しい配信トークンで再割当する。`attempts` を消費せず、旧配信による二重実行は台帳の予約・token で防ぐ。

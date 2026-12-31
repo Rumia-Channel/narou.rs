@@ -438,7 +438,7 @@ fn build_transport(setting: &MailSetting) -> std::result::Result<SmtpTransport, 
     let tls_mode = smtp_tls_mode(via_options, port)?;
 
     let mut builder = SmtpTransport::builder_dangerous(&host).port(port);
-    if let Some(tls) = smtp_tls(via_options, tls_mode, domain.as_deref().unwrap_or(&host))? {
+    if let Some(tls) = smtp_tls(via_options, tls_mode, &host)? {
         builder = builder.tls(tls);
     }
 
@@ -1021,9 +1021,15 @@ mod tests {
         build_transport, send_mail_with_progress, smtp_accept_invalid_certs, smtp_allow_insecure,
         smtp_auth_mechanisms, smtp_tls_mode,
     };
+    use lettre::Transport;
+    use lettre::message::Message;
     use lettre::transport::smtp::authentication::Mechanism;
     use std::collections::HashMap;
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn with_ebook_library(run: impl FnOnce(&TempDir, &crate::db::NovelRecord, &crate::application::novel_access::NovelWriteGuard)) {
@@ -1250,6 +1256,119 @@ mod tests {
         };
 
         build_transport(&setting).unwrap();
+    }
+
+    fn client_hello_server_name(handshake: &[u8]) -> Option<String> {
+        if handshake.first().copied()? != 0x01 {
+            return None;
+        }
+        let read_u16 = |offset: usize| -> Option<usize> {
+            Some(
+                u16::from_be_bytes([*handshake.get(offset)?, *handshake.get(offset + 1)?]) as usize,
+            )
+        };
+        // Handshake header (4 bytes), legacy_version (2 bytes), random (32 bytes)
+        let mut pos = 4 + 2 + 32;
+        pos += 1 + *handshake.get(pos)? as usize;
+        pos += 2 + read_u16(pos)?;
+        pos += 1 + *handshake.get(pos)? as usize;
+        let extensions_len = read_u16(pos)?;
+        pos += 2;
+        let extensions_end = pos.checked_add(extensions_len)?.min(handshake.len());
+        while pos + 4 <= extensions_end {
+            let extension_type = read_u16(pos)?;
+            let extension_len = read_u16(pos + 2)?;
+            pos += 4;
+            let extension_end = pos.checked_add(extension_len)?;
+            if extension_end > handshake.len() {
+                return None;
+            }
+            if extension_type == 0x0000 {
+                let list_len = read_u16(pos)?;
+                let mut entry = pos + 2;
+                let list_end = entry.checked_add(list_len)?;
+                while entry + 3 <= list_end {
+                    let name_type = handshake[entry];
+                    let name_len = read_u16(entry + 1)?;
+                    entry += 3;
+                    let name_end = entry.checked_add(name_len)?;
+                    if name_end > handshake.len() {
+                        return None;
+                    }
+                    if name_type == 0x00 {
+                        return std::str::from_utf8(&handshake[entry..name_end])
+                            .ok()
+                            .map(str::to_string);
+                    }
+                    entry = name_end;
+                }
+            }
+            pos = extension_end;
+        }
+        None
+    }
+
+    fn read_client_hello_server_name(stream: &mut TcpStream) -> Option<String> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .ok()?;
+        let mut header = [0u8; 5];
+        stream.read_exact(&mut header).ok()?;
+        if header[0] != 0x16 {
+            return None;
+        }
+        let length = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let mut handshake = vec![0u8; length];
+        stream.read_exact(&mut handshake).ok()?;
+        client_hello_server_name(&handshake)
+    }
+
+    #[test]
+    fn smtp_tls_server_name_uses_address_not_hello_domain() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            tx.send(read_client_hello_server_name(&mut stream)).unwrap();
+        });
+
+        let mut via_options = HashMap::new();
+        via_options.insert(
+            "address".to_string(),
+            serde_yaml::Value::String("localhost".to_string()),
+        );
+        via_options.insert(
+            "port".to_string(),
+            serde_yaml::Value::Number(serde_yaml::Number::from(port)),
+        );
+        via_options.insert("ssl".to_string(), serde_yaml::Value::Bool(true));
+        via_options.insert(
+            "domain".to_string(),
+            serde_yaml::Value::String("gmail.com".to_string()),
+        );
+        let setting = MailSetting {
+            from: "sender@example.com".to_string(),
+            to: "receiver@example.com".to_string(),
+            subject: "subject".to_string(),
+            via: "smtp".to_string(),
+            via_options,
+            extras: HashMap::new(),
+        };
+        let message = Message::builder()
+            .from("sender@example.com".parse().unwrap())
+            .to("receiver@example.com".parse().unwrap())
+            .subject("subject")
+            .body("body".to_string())
+            .unwrap();
+
+        // The stub closes the connection after reading ClientHello, so the
+        // handshake itself is expected to fail; only the SNI matters here.
+        let _ = build_transport(&setting).unwrap().send(&message);
+
+        let server_name = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        server.join().unwrap();
+        assert_eq!(server_name.as_deref(), Some("localhost"));
     }
 
     #[test]

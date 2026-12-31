@@ -73,11 +73,8 @@ impl WorkerRateLimiter {
         }).await
     }
 
-    pub(crate) async fn acquire_work_start(&self, domain: &str) -> Result<()> {
-        let domain = normalize_site_key(domain).ok_or_else(|| {
-            NarouError::Platform("update-start domain is empty".to_string())
-        })?;
-        self.acquire_permit(&format!("update-start:{domain}"), PermitRequest::WorkStart).await
+    pub(crate) async fn acquire_work_start(&self) -> Result<()> {
+        self.acquire_permit("update-start", PermitRequest::WorkStart).await
     }
 }
 

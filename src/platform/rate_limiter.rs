@@ -579,6 +579,10 @@ mod tests {
         let invalid = serde_yaml::Value::String("abc".to_string());
         assert_eq!(setting_interval_secs(Some(&invalid)), None);
         assert_eq!(setting_interval_secs(None), None);
+        // update.interval は 1.5 のような下限未満の値を 2.5 秒へ切り上げる。
+        let below_min = serde_yaml::Value::Number(serde_yaml::Number::from(1.5));
+        assert_eq!(setting_update_interval_secs(Some(&below_min)), 2.5);
+        assert_eq!(setting_update_interval_secs(None), 2.5);
 
         let padded = serde_yaml::Value::String(" 12 ".to_string());
         assert_eq!(setting_wait_steps(Some(&padded)), Some(12));
