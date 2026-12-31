@@ -61,10 +61,7 @@ impl IndexStore {
     }
 
     #[cfg(feature = "native-runtime")]
-    pub fn reconcile_shared(
-        &mut self,
-        database: &HashMap<i64, super::database::SharedRecord>,
-    ) {
+    pub fn reconcile_shared(&mut self, database: &HashMap<i64, super::database::SharedRecord>) {
         self.reconcile_entries(
             database
                 .iter()
@@ -220,9 +217,7 @@ fn normalize_title(title: &str) -> Option<String> {
     Some(trimmed.to_lowercase())
 }
 
-fn compute_fingerprint<'a>(
-    records: impl IntoIterator<Item = &'a super::NovelRecord>,
-) -> String {
+fn compute_fingerprint<'a>(records: impl IntoIterator<Item = &'a super::NovelRecord>) -> String {
     use sha2::{Digest, Sha256};
 
     let mut entries: Vec<&super::NovelRecord> = records.into_iter().collect();
