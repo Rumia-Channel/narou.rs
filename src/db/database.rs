@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -24,11 +25,58 @@ enum CheckedUpdateOutcome {
     Present { record: Box<NovelRecord> },
 }
 
+/// Copy-on-write record shared between the acknowledged snapshot and the live
+/// cache. Cloning is an `Arc` increment; mutable access clones only that row.
+#[derive(Clone, Debug)]
+pub struct SharedRecord(Arc<NovelRecord>);
+
+impl SharedRecord {
+    fn new(record: NovelRecord) -> Self {
+        Self(Arc::new(record))
+    }
+
+    fn shares_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn into_inner(self) -> NovelRecord {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl Deref for SharedRecord {
+    type Target = NovelRecord;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SharedRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<NovelRecord> for SharedRecord {
+    fn as_ref(&self) -> &NovelRecord {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.shares_with(other) || self.0 == other.0
+    }
+}
+
+impl Eq for SharedRecord {}
+
 pub struct Database {
-    data: HashMap<i64, NovelRecord>,
+    data: HashMap<i64, SharedRecord>,
     /// Last acknowledged persisted snapshot; save() publishes only local edits.
     #[cfg(feature = "native-runtime")]
-    persisted: Arc<BTreeMap<i64, NovelRecord>>,
+    persisted: Arc<BTreeMap<i64, SharedRecord>>,
     index: IndexStore,
     inventory: Inventory,
     archive_root: PathBuf,
@@ -291,36 +339,67 @@ impl Database {
                     crate::native::sqlite::bulk::load_all_records(&conn.lock())?
                 }
             };
-            self.replace_record_snapshot(Arc::new(loaded));
+            self.replace_record_snapshot(loaded);
             // 索引 (`by_toc_url` / `by_title`) はリレーショナル側の全件から作り直す。
             // `get_by_toc_url` / `find_by_title` は索引しか見ないため、SQLite モードで
             // 退避済みの `database_index.yaml` を引き継ぐと、既に登録済みの URL を
             // 再度ダウンロードしたときに重複レコードができる。
             return Ok(());
         }
-        self.replace_record_snapshot(self.inventory.read_novel_records()?);
+        self.replace_record_snapshot_shared(self.inventory.read_novel_records()?);
         Ok(())
     }
 
-    fn replace_record_snapshot(&mut self, records: Arc<BTreeMap<i64, NovelRecord>>) {
+    fn replace_record_snapshot(&mut self, records: BTreeMap<i64, NovelRecord>) {
+        let shared = records
+            .into_iter()
+            .map(|(id, record)| (id, SharedRecord::new(record)))
+            .collect();
+        self.replace_shared_snapshot(Arc::new(shared));
+    }
+
+    /// YAML compatibility/inventory owns a cached `Arc<BTreeMap<NovelRecord>>`;
+    /// convert once so the live cache still shares each record allocation.
+    fn replace_record_snapshot_shared(&mut self, records: Arc<BTreeMap<i64, NovelRecord>>) {
+        let shared = records
+            .iter()
+            .map(|(&id, record)| (id, SharedRecord::new(record.clone())))
+            .collect();
+        self.replace_shared_snapshot(Arc::new(shared));
+    }
+
+    fn replace_shared_snapshot(&mut self, records: Arc<BTreeMap<i64, SharedRecord>>) {
         #[cfg(test)]
         crate::db::memory_probe::record_snapshot_rebuild();
         self.data = records.iter().map(|(&id, record)| (id, record.clone())).collect();
         self.persisted = records;
-        self.index.reconcile(&self.data);
+        self.index.reconcile_shared(&self.data);
     }
 
     pub fn save(&mut self) -> Result<()> {
-        let baseline = self.persisted.clone();
-        let edited = self.data.clone();
+        let baseline = Arc::clone(&self.persisted);
+        let removed: Vec<i64> = baseline
+            .keys()
+            .copied()
+            .filter(|id| !self.data.contains_key(id))
+            .collect();
+        let changed: Vec<(i64, SharedRecord)> = self
+            .data
+            .iter()
+            .filter(|entry| {
+                let (id, record) = *entry;
+                baseline.get(id).is_none_or(|before| {
+                    !before.shares_with(record) && before.as_ref() != record.as_ref()
+                })
+            })
+            .map(|(id, record)| (*id, record.clone()))
+            .collect();
         self.update_records(move |mut current| {
-            for id in baseline.keys() {
-                if !edited.contains_key(id) {
-                    current.remove(id);
-                }
+            for id in removed {
+                current.remove(&id);
             }
-            for (&id, record) in &edited {
-                let mut record = record.clone();
+            for (id, record) in changed {
+                let mut record = record.as_ref().clone();
                 record.id = id;
                 let Some(before) = baseline.get(&id) else {
                     if current.contains_key(&id) {
@@ -331,7 +410,7 @@ impl Database {
                     current.insert(id, record);
                     continue;
                 };
-                let before = serde_yaml::to_value(before)?;
+                let before = serde_yaml::to_value(before.as_ref())?;
                 let after = serde_yaml::to_value(&record)?;
                 if before == after {
                     continue;
@@ -489,7 +568,8 @@ impl Database {
             );
             let after = BTreeMap::from([(id.0, record.clone())]);
             record_claims.validate(&after)?;
-            let needs_write = changed || self.persisted.get(&id.0) != Some(&record);
+            let needs_write = changed
+                || self.persisted.get(&id.0).map(SharedRecord::as_ref) != Some(&record);
             if needs_write {
                 crate::native::sqlite::upsert_record_conn(&tx, &record)?;
             }
@@ -513,17 +593,18 @@ impl Database {
             }
             CheckedUpdateOutcome::Present { record } => {
                 let record = *record;
-                let prior = self.data.insert(id.0, record.clone());
+                let shared = SharedRecord::new(record);
+                let prior = self.data.insert(id.0, shared.clone());
                 if prior.as_ref().is_none_or(|old| {
-                    old.title != record.title || old.toc_url != record.toc_url
+                    old.title != shared.title || old.toc_url != shared.toc_url
                 }) {
                     self.index.upsert(
                         id.0,
-                        Some(&record.toc_url),
-                        Some(&record.title),
+                        Some(&shared.toc_url),
+                        Some(&shared.title),
                     );
                 }
-                Arc::make_mut(&mut self.persisted).insert(id.0, record);
+                Arc::make_mut(&mut self.persisted).insert(id.0, shared);
                 Ok(Some(true))
             }
         }
@@ -889,7 +970,7 @@ impl Database {
                     operation()
                 }
             })?;
-            self.replace_record_snapshot(Arc::new(updated));
+            self.replace_record_snapshot(updated);
             if compat {
                 self.index.flush(&self.inventory)?;
             }
@@ -971,38 +1052,38 @@ impl Database {
                 crate::db::inventory::with_exclusive_file_lock(path, operation)
             } else { operation() }
         })?;
-        self.replace_record_snapshot(updated);
+        self.replace_record_snapshot_shared(updated);
         self.index.flush(&self.inventory)?;
         Ok(result)
     }
 
     pub fn get(&self, id: i64) -> Option<&NovelRecord> {
-        self.data.get(&id)
+        self.data.get(&id).map(SharedRecord::as_ref)
     }
 
     pub fn insert(&mut self, record: NovelRecord) {
         let id = record.id;
         let toc_url = Some(record.toc_url.clone());
         let title = Some(record.title.clone());
-        self.data.insert(id, record);
+        self.data.insert(id, SharedRecord::new(record));
         self.index.upsert(id, toc_url.as_deref(), title.as_deref());
     }
 
     pub fn remove(&mut self, id: i64) -> Option<NovelRecord> {
         let record = self.data.remove(&id)?;
         self.index.delete(id);
-        Some(record)
+        Some(record.into_inner())
     }
 
     pub fn ids(&self) -> Vec<i64> {
         self.data.keys().copied().collect()
     }
 
-    pub fn all_records(&self) -> &HashMap<i64, NovelRecord> {
+    pub fn all_records(&self) -> &HashMap<i64, SharedRecord> {
         &self.data
     }
 
-    pub fn all_records_mut(&mut self) -> &mut HashMap<i64, NovelRecord> {
+    pub fn all_records_mut(&mut self) -> &mut HashMap<i64, SharedRecord> {
         &mut self.data
     }
 
@@ -1014,20 +1095,25 @@ impl Database {
         self.index
             .lookup_by_toc_url(toc_url)
             .and_then(|id| self.data.get(&id))
+            .map(SharedRecord::as_ref)
     }
 
     pub fn get_by_title(&self, title: &str) -> Option<&NovelRecord> {
         self.index
             .lookup_by_title(title)
             .and_then(|id| self.data.get(&id))
+            .map(SharedRecord::as_ref)
     }
 
     pub fn find_by_title(&self, title: &str) -> Option<&NovelRecord> {
         if let Some(id) = self.index.lookup_by_title(title) {
-            return self.data.get(&id);
+            return self.data.get(&id).map(SharedRecord::as_ref);
         }
         let lower = title.to_lowercase();
-        self.data.values().find(|&record| record.title.to_lowercase() == lower).map(|v| v as _)
+        self.data
+            .values()
+            .map(SharedRecord::as_ref)
+            .find(|record| record.title.to_lowercase() == lower)
     }
 
     /// Reserve an ID durably across processes in either storage mode.
@@ -1071,7 +1157,7 @@ impl Database {
     }
 
     pub fn sort_by(&self, key: &str, reverse: bool) -> Vec<&NovelRecord> {
-        let mut records: Vec<&NovelRecord> = self.data.values().collect();
+        let mut records: Vec<&NovelRecord> = self.data.values().map(SharedRecord::as_ref).collect();
         records.sort_by(|a, b| {
             let ordering = compare_records_by_key(a, b, key).then_with(|| a.id.cmp(&b.id));
             if reverse {
@@ -2264,7 +2350,10 @@ mod tests {
             serde_yaml::from_str::<serde_yaml::Value>("nested: [1, 2]").unwrap(),
         );
         assert_eq!(db.get(1), Some(&updated));
-        assert_eq!(db.persisted.get(&1), Some(&updated));
+        assert_eq!(
+            db.persisted.get(&1).map(|record| record.as_ref()),
+            Some(&updated),
+        );
         let untouched = reopened.get(2).unwrap();
         assert_eq!(untouched.tags, ["untouched"]);
         assert_eq!(untouched.length, Some(42));
@@ -2523,6 +2612,60 @@ mod tests {
             sqlite_tag_sequence_order(&reopened),
             ["user tag", "modified", "other fresh", "end"]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn shared_snapshot_clones_only_the_edited_record() {
+        use crate::native::sqlite::state::{self, StorageMode};
+
+        let _global = crate::test_support::global_state_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        state::write_mode(&root.join(".narou"), StorageMode::Sqlite).unwrap();
+        let mut db = Database::with_root(root.clone()).unwrap();
+        db.update_records(|mut rows| {
+            rows.insert(1, sample_record(1, None, &["one"]));
+            rows.insert(2, sample_record(2, Some(20), &["two"]));
+            rows.insert(3, sample_record(3, Some(30), &["three"]));
+            Ok((rows, ()))
+        })
+        .unwrap();
+        for (&id, record) in &db.data {
+            assert!(
+                std::ptr::eq(record.as_ref(), db.persisted.get(&id).unwrap().as_ref()),
+                "snapshot row {id} must share its record allocation"
+            );
+        }
+
+        let second = db.data.get(&2).unwrap().clone();
+        let third = db.data.get(&3).unwrap().clone();
+        db.all_records_mut().get_mut(&1).unwrap().length = Some(99);
+        assert_eq!(db.get(1).unwrap().length, Some(99));
+        assert_eq!(db.persisted.get(&1).unwrap().length, None);
+        assert!(std::ptr::eq(db.data.get(&2).unwrap().as_ref(), second.as_ref()));
+        assert!(std::ptr::eq(db.data.get(&3).unwrap().as_ref(), third.as_ref()));
+        assert!(db.data.get(&2).unwrap().shares_with(db.persisted.get(&2).unwrap()));
+        assert!(db.data.get(&3).unwrap().shares_with(db.persisted.get(&3).unwrap()));
+        assert!(!db.data.get(&1).unwrap().shares_with(db.persisted.get(&1).unwrap()));
+
+        db.save().unwrap();
+        for (&id, record) in &db.data {
+            assert!(
+                std::ptr::eq(record.as_ref(), db.persisted.get(&id).unwrap().as_ref()),
+                "saved snapshot row {id} must be shared again"
+            );
+        }
+        let reopened = Database::with_root(root.clone()).unwrap();
+        assert_eq!(reopened.get(1).unwrap().length, Some(99));
+        assert!(reopened.get(2).is_some());
+
+        db.remove(3);
+        db.insert(sample_record(4, Some(44), &["four"]));
+        db.save().unwrap();
+        let reopened = Database::with_root(root).unwrap();
+        assert!(reopened.get(3).is_none());
+        assert_eq!(reopened.get(4).unwrap().length, Some(44));
     }
 
     fn virtual_identity_fixture(root: &std::path::Path, mode: u8, id: i64) -> (

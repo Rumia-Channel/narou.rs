@@ -100,7 +100,7 @@ pub fn init_database() -> Result<()> {
     }
     let mut db = Database::new()?;
     let sites = crate::downloader::site_setting::effective_site_settings();
-    if db.all_records().values().any(|record| crate::application::attribute_tags::needs_initialization(record, &sites)) {
+    if db.all_records().values().any(|record| crate::application::attribute_tags::needs_initialization(record.as_ref(), &sites)) {
         db.update_records(|mut records| {
             for record in records.values_mut() {
                 crate::application::attribute_tags::initialize_record(record, &sites);

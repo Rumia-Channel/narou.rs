@@ -240,7 +240,11 @@ fn cmd_repair_sections(targets: &[String], dry_run: bool) -> narou_rs::error::Re
     let mut records = Vec::new();
     if targets.is_empty() {
         records = narou_rs::db::with_database(|db| {
-            let mut records = db.all_records().values().cloned().collect::<Vec<_>>();
+            let mut records = db
+                .all_records()
+                .values()
+                .map(|record| record.as_ref().clone())
+                .collect::<Vec<_>>();
             records.sort_by_key(|record| record.id);
             Ok(records)
         })?;
