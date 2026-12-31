@@ -16,6 +16,54 @@ pub mod paths;
 pub mod sort;
 pub mod ruby_time;
 
+#[cfg(all(test, feature = "native-runtime"))]
+pub(crate) mod memory_probe {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct MemoryProbe {
+        pub(crate) load_all_records_calls: usize,
+        pub(crate) loaded_rows: usize,
+        pub(crate) max_loaded_rows: usize,
+        pub(crate) snapshot_rebuilds: usize,
+    }
+
+    thread_local! {
+        static PROBE: Cell<MemoryProbe> = const { Cell::new(MemoryProbe {
+            load_all_records_calls: 0,
+            loaded_rows: 0,
+            max_loaded_rows: 0,
+            snapshot_rebuilds: 0,
+        }) };
+    }
+
+    pub(crate) fn reset() {
+        PROBE.with(|probe| probe.set(MemoryProbe::default()));
+    }
+
+    pub(crate) fn snapshot() -> MemoryProbe {
+        PROBE.with(Cell::get)
+    }
+
+    pub(crate) fn record_load_all(rows: usize) {
+        PROBE.with(|cell| {
+            let mut probe = cell.get();
+            probe.load_all_records_calls += 1;
+            probe.loaded_rows += rows;
+            probe.max_loaded_rows = probe.max_loaded_rows.max(rows);
+            cell.set(probe);
+        });
+    }
+
+    pub(crate) fn record_snapshot_rebuild() {
+        PROBE.with(|cell| {
+            let mut probe = cell.get();
+            probe.snapshot_rebuilds += 1;
+            cell.set(probe);
+        });
+    }
+}
+
 #[cfg(feature = "native-runtime")]
 pub use database::Database;
 pub use sort::{compare_records_by_key, sort_key_valid, sort_keys, SORT_KEYS};
@@ -52,7 +100,7 @@ pub fn init_database() -> Result<()> {
     }
     let mut db = Database::new()?;
     let sites = crate::downloader::site_setting::effective_site_settings();
-    if db.all_records().values().any(|record| crate::application::attribute_tags::needs_initialization(record, &sites)) {
+    if db.all_records().values().any(|record| crate::application::attribute_tags::needs_initialization(record.as_ref(), &sites)) {
         db.update_records(|mut records| {
             for record in records.values_mut() {
                 crate::application::attribute_tags::initialize_record(record, &sites);

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,11 +18,65 @@ pub(crate) mod id_reservations;
 mod record_mutation;
 const DATABASE_NAME: &str = "database";
 
+#[cfg(feature = "native-runtime")]
+enum CheckedUpdateOutcome {
+    Fallback,
+    Missing,
+    Present { record: Box<NovelRecord> },
+}
+
+/// Copy-on-write record shared between the acknowledged snapshot and the live
+/// cache. Cloning is an `Arc` increment; mutable access clones only that row.
+#[derive(Clone, Debug)]
+pub struct SharedRecord(Arc<NovelRecord>);
+
+impl SharedRecord {
+    fn new(record: NovelRecord) -> Self {
+        Self(Arc::new(record))
+    }
+
+    fn shares_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn into_inner(self) -> NovelRecord {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl Deref for SharedRecord {
+    type Target = NovelRecord;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SharedRecord {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl AsRef<NovelRecord> for SharedRecord {
+    fn as_ref(&self) -> &NovelRecord {
+        &self.0
+    }
+}
+
+impl PartialEq for SharedRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.shares_with(other) || self.0 == other.0
+    }
+}
+
+impl Eq for SharedRecord {}
+
 pub struct Database {
-    data: HashMap<i64, NovelRecord>,
+    data: HashMap<i64, SharedRecord>,
     /// Last acknowledged persisted snapshot; save() publishes only local edits.
     #[cfg(feature = "native-runtime")]
-    persisted: Arc<BTreeMap<i64, NovelRecord>>,
+    persisted: Arc<BTreeMap<i64, SharedRecord>>,
     index: IndexStore,
     inventory: Inventory,
     archive_root: PathBuf,
@@ -284,34 +339,67 @@ impl Database {
                     crate::native::sqlite::bulk::load_all_records(&conn.lock())?
                 }
             };
-            self.replace_record_snapshot(Arc::new(loaded));
+            self.replace_record_snapshot(loaded);
             // 索引 (`by_toc_url` / `by_title`) はリレーショナル側の全件から作り直す。
             // `get_by_toc_url` / `find_by_title` は索引しか見ないため、SQLite モードで
             // 退避済みの `database_index.yaml` を引き継ぐと、既に登録済みの URL を
             // 再度ダウンロードしたときに重複レコードができる。
             return Ok(());
         }
-        self.replace_record_snapshot(self.inventory.read_novel_records()?);
+        self.replace_record_snapshot_shared(self.inventory.read_novel_records()?);
         Ok(())
     }
 
-    fn replace_record_snapshot(&mut self, records: Arc<BTreeMap<i64, NovelRecord>>) {
+    fn replace_record_snapshot(&mut self, records: BTreeMap<i64, NovelRecord>) {
+        let shared = records
+            .into_iter()
+            .map(|(id, record)| (id, SharedRecord::new(record)))
+            .collect();
+        self.replace_shared_snapshot(Arc::new(shared));
+    }
+
+    /// YAML compatibility/inventory owns a cached `Arc<BTreeMap<NovelRecord>>`;
+    /// convert once so the live cache still shares each record allocation.
+    fn replace_record_snapshot_shared(&mut self, records: Arc<BTreeMap<i64, NovelRecord>>) {
+        let shared = records
+            .iter()
+            .map(|(&id, record)| (id, SharedRecord::new(record.clone())))
+            .collect();
+        self.replace_shared_snapshot(Arc::new(shared));
+    }
+
+    fn replace_shared_snapshot(&mut self, records: Arc<BTreeMap<i64, SharedRecord>>) {
+        #[cfg(test)]
+        crate::db::memory_probe::record_snapshot_rebuild();
         self.data = records.iter().map(|(&id, record)| (id, record.clone())).collect();
         self.persisted = records;
-        self.index.reconcile(&self.data);
+        self.index.reconcile_shared(&self.data);
     }
 
     pub fn save(&mut self) -> Result<()> {
-        let baseline = self.persisted.clone();
-        let edited = self.data.clone();
+        let baseline = Arc::clone(&self.persisted);
+        let removed: Vec<i64> = baseline
+            .keys()
+            .copied()
+            .filter(|id| !self.data.contains_key(id))
+            .collect();
+        let changed: Vec<(i64, SharedRecord)> = self
+            .data
+            .iter()
+            .filter(|entry| {
+                let (id, record) = *entry;
+                baseline.get(id).is_none_or(|before| {
+                    !before.shares_with(record) && before.as_ref() != record.as_ref()
+                })
+            })
+            .map(|(id, record)| (*id, record.clone()))
+            .collect();
         self.update_records(move |mut current| {
-            for id in baseline.keys() {
-                if !edited.contains_key(id) {
-                    current.remove(id);
-                }
+            for id in removed {
+                current.remove(&id);
             }
-            for (&id, record) in &edited {
-                let mut record = record.clone();
+            for (id, record) in changed {
+                let mut record = record.as_ref().clone();
                 record.id = id;
                 let Some(before) = baseline.get(&id) else {
                     if current.contains_key(&id) {
@@ -322,7 +410,7 @@ impl Database {
                     current.insert(id, record);
                     continue;
                 };
-                let before = serde_yaml::to_value(before)?;
+                let before = serde_yaml::to_value(before.as_ref())?;
                 let after = serde_yaml::to_value(&record)?;
                 if before == after {
                     continue;
@@ -384,6 +472,12 @@ impl Database {
     pub(crate) fn mark_update_checked_with_fence(
         &mut self, fence: &crate::platform::WriteFence, id: crate::platform::NovelId,
     ) -> Result<bool> {
+        #[cfg(feature = "native-runtime")]
+        if self.using_sqlite()
+            && let Some(found) = self.try_mark_update_checked_sqlite(fence, id)?
+        {
+            return Ok(found);
+        }
         let mutation = if self.using_sqlite() {
             record_mutation::RecordMutation::ExistingRow { fence }
         } else {
@@ -396,6 +490,124 @@ impl Database {
             crate::application::novel_actions::mark_update_checked(record, chrono::Utc::now());
             Ok(())
         })
+    }
+
+    /// Stamp one ordinary record without loading or rebuilding the rest of the
+    /// SQLite library. The transaction re-reads the current row, keeps the
+    /// existing claim/gate authority (outer OPEN fence), and falls back to the
+    /// generic path for compat mode, virtual identities, or an uncached row.
+    #[cfg(feature = "native-runtime")]
+    fn try_mark_update_checked_sqlite(
+        &mut self, fence: &crate::platform::WriteFence, id: crate::platform::NovelId,
+    ) -> Result<Option<bool>> {
+        let state = self.state_handle().ok_or_else(|| crate::error::NarouError::Database(
+            "SQLite state is unavailable during record mutation".into(),
+        ))?;
+        let outcome = state.with_compat_lock(|| {
+            if state.compat_now() {
+                return Ok(CheckedUpdateOutcome::Fallback);
+            }
+            let repo = self.sqlite.as_ref().expect("using_sqlite checked self.sqlite");
+            let conn = repo.conn_handle();
+            let mut guard = conn.lock();
+            let tx = guard
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(crate::native::sqlite::sqlite_error)?;
+            let record = crate::native::sqlite::SqliteNovelRepository::point_snapshot_conn(&tx, id)?;
+            let current_sequence = state
+                .read_state_row_conn(&tx, "inv", "tag_sequence")?
+                .unwrap_or_default();
+            let sequence = crate::native::tag_sequence::parse(&current_sequence);
+            let before_library = if sequence.is_initialized() {
+                None
+            } else {
+                Some(sqlite_library_tags(&tx)?)
+            };
+            let Some(mut record) = record else {
+                finish_sqlite_tag_sequence(
+                    &state, &tx, &current_sequence, &sequence, before_library.as_ref(),
+                )?;
+                tx.commit().map_err(crate::native::sqlite::sqlite_error)?;
+                return Ok(CheckedUpdateOutcome::Missing);
+            };
+            if !record_mutation::record_in_prefix(&record, &fence.prefix)? {
+                return Err(crate::error::NarouError::Platform(
+                    "record origin outside captured fence".into(),
+                ));
+            }
+            if crate::virtual_novel::is_virtual_record(&record)
+                || crate::virtual_novel::is_portable_toc_url(&record.toc_url)
+                || !self.data.contains_key(&id.0)
+            {
+                return Ok(CheckedUpdateOutcome::Fallback);
+            }
+            let colliding_alias: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM novel_gate_bindings WHERE prefix=?1 AND novel_id<>?2)",
+                    rusqlite::params![fence.prefix.as_ref().trim_end_matches('/'), id.0],
+                    |row| row.get(0),
+                )
+                .map_err(crate::native::sqlite::sqlite_error)?;
+            if colliding_alias {
+                return Ok(CheckedUpdateOutcome::Fallback);
+            }
+            // Only this row can change between before and after. Every other
+            // row keeps its identity fingerprint, so the existing guard only
+            // needs this one row to prove gates/claims without retaining all.
+            let before = BTreeMap::from([(id.0, record.clone())]);
+            let record_claims = record_mutation::prepare(
+                self.inventory.root_dir(),
+                Some(&tx),
+                &before,
+                None,
+                Some(record_mutation::RecordMutation::ExistingRow { fence }),
+            )?;
+            let changed = crate::application::novel_actions::mark_update_checked(
+                &mut record,
+                chrono::Utc::now(),
+            );
+            let after = BTreeMap::from([(id.0, record.clone())]);
+            record_claims.validate(&after)?;
+            let needs_write = changed
+                || self.persisted.get(&id.0).map(SharedRecord::as_ref) != Some(&record);
+            if needs_write {
+                crate::native::sqlite::upsert_record_conn(&tx, &record)?;
+            }
+            record_claims.finish_sql(&tx)?;
+            finish_sqlite_tag_sequence(
+                &state, &tx, &current_sequence, &sequence, before_library.as_ref(),
+            )?;
+            tx.commit().map_err(crate::native::sqlite::sqlite_error)?;
+            Ok(CheckedUpdateOutcome::Present { record: Box::new(record) })
+        })?;
+        match outcome {
+            CheckedUpdateOutcome::Fallback => Ok(None),
+            CheckedUpdateOutcome::Missing => {
+                if self.data.remove(&id.0).is_some() {
+                    self.index.delete(id.0);
+                }
+                if self.persisted.contains_key(&id.0) {
+                    Arc::make_mut(&mut self.persisted).remove(&id.0);
+                }
+                Ok(Some(false))
+            }
+            CheckedUpdateOutcome::Present { record } => {
+                let record = *record;
+                let shared = SharedRecord::new(record);
+                let prior = self.data.insert(id.0, shared.clone());
+                if prior.as_ref().is_none_or(|old| {
+                    old.title != shared.title || old.toc_url != shared.toc_url
+                }) {
+                    self.index.upsert(
+                        id.0,
+                        Some(&shared.toc_url),
+                        Some(&shared.title),
+                    );
+                }
+                Arc::make_mut(&mut self.persisted).insert(id.0, shared);
+                Ok(Some(true))
+            }
+        }
     }
 
     fn update_existing_record(
@@ -758,7 +970,7 @@ impl Database {
                     operation()
                 }
             })?;
-            self.replace_record_snapshot(Arc::new(updated));
+            self.replace_record_snapshot(updated);
             if compat {
                 self.index.flush(&self.inventory)?;
             }
@@ -840,38 +1052,38 @@ impl Database {
                 crate::db::inventory::with_exclusive_file_lock(path, operation)
             } else { operation() }
         })?;
-        self.replace_record_snapshot(updated);
+        self.replace_record_snapshot_shared(updated);
         self.index.flush(&self.inventory)?;
         Ok(result)
     }
 
     pub fn get(&self, id: i64) -> Option<&NovelRecord> {
-        self.data.get(&id)
+        self.data.get(&id).map(SharedRecord::as_ref)
     }
 
     pub fn insert(&mut self, record: NovelRecord) {
         let id = record.id;
         let toc_url = Some(record.toc_url.clone());
         let title = Some(record.title.clone());
-        self.data.insert(id, record);
+        self.data.insert(id, SharedRecord::new(record));
         self.index.upsert(id, toc_url.as_deref(), title.as_deref());
     }
 
     pub fn remove(&mut self, id: i64) -> Option<NovelRecord> {
         let record = self.data.remove(&id)?;
         self.index.delete(id);
-        Some(record)
+        Some(record.into_inner())
     }
 
     pub fn ids(&self) -> Vec<i64> {
         self.data.keys().copied().collect()
     }
 
-    pub fn all_records(&self) -> &HashMap<i64, NovelRecord> {
+    pub fn all_records(&self) -> &HashMap<i64, SharedRecord> {
         &self.data
     }
 
-    pub fn all_records_mut(&mut self) -> &mut HashMap<i64, NovelRecord> {
+    pub fn all_records_mut(&mut self) -> &mut HashMap<i64, SharedRecord> {
         &mut self.data
     }
 
@@ -883,20 +1095,25 @@ impl Database {
         self.index
             .lookup_by_toc_url(toc_url)
             .and_then(|id| self.data.get(&id))
+            .map(SharedRecord::as_ref)
     }
 
     pub fn get_by_title(&self, title: &str) -> Option<&NovelRecord> {
         self.index
             .lookup_by_title(title)
             .and_then(|id| self.data.get(&id))
+            .map(SharedRecord::as_ref)
     }
 
     pub fn find_by_title(&self, title: &str) -> Option<&NovelRecord> {
         if let Some(id) = self.index.lookup_by_title(title) {
-            return self.data.get(&id);
+            return self.data.get(&id).map(SharedRecord::as_ref);
         }
         let lower = title.to_lowercase();
-        self.data.values().find(|&record| record.title.to_lowercase() == lower).map(|v| v as _)
+        self.data
+            .values()
+            .map(SharedRecord::as_ref)
+            .find(|record| record.title.to_lowercase() == lower)
     }
 
     /// Reserve an ID durably across processes in either storage mode.
@@ -940,7 +1157,7 @@ impl Database {
     }
 
     pub fn sort_by(&self, key: &str, reverse: bool) -> Vec<&NovelRecord> {
-        let mut records: Vec<&NovelRecord> = self.data.values().collect();
+        let mut records: Vec<&NovelRecord> = self.data.values().map(SharedRecord::as_ref).collect();
         records.sort_by(|a, b| {
             let ordering = compare_records_by_key(a, b, key).then_with(|| a.id.cmp(&b.id));
             if reverse {
@@ -1101,6 +1318,80 @@ fn tags_of_records(records: &BTreeMap<i64, NovelRecord>) -> Vec<&str> {
         .flat_map(|record| record.tags.iter().map(String::as_str))
         .filter(|tag| !crate::virtual_novel::is_internal_tag(tag))
         .collect()
+}
+
+/// Tag registration input for the SQLite single-row path. Only tag strings
+/// are materialized; novel rows stay on disk except for the updated record.
+#[cfg(feature = "native-runtime")]
+fn sqlite_library_tags(conn: &rusqlite::Connection) -> Result<Vec<(String, i64)>> {
+    let mut statement = conn
+        .prepare_cached("SELECT tag, MIN(novel_id) FROM novel_tags GROUP BY tag ORDER BY MIN(novel_id), tag")
+        .map_err(crate::native::sqlite::sqlite_error)?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(crate::native::sqlite::sqlite_error)?;
+    let mut tags = Vec::new();
+    for row in rows {
+        let (tag, first_id) = row.map_err(crate::native::sqlite::sqlite_error)?;
+        if !crate::virtual_novel::is_internal_tag(&tag) {
+            tags.push((tag, first_id));
+        }
+    }
+    Ok(tags)
+}
+
+/// Serialize-order tag input matching `tags_of_records` after the transaction's
+/// row update. When `known` is supplied, only unregistered tags are returned.
+#[cfg(feature = "native-runtime")]
+fn sqlite_sequence_tags(
+    conn: &rusqlite::Connection,
+    known: Option<&std::collections::HashSet<&str>>,
+) -> Result<Vec<String>> {
+    let mut statement = conn
+        .prepare_cached("SELECT tag FROM novel_tags ORDER BY novel_id, position")
+        .map_err(crate::native::sqlite::sqlite_error)?;
+    let mut rows = statement.query([]).map_err(crate::native::sqlite::sqlite_error)?;
+    let mut tags = Vec::new();
+    while let Some(row) = rows.next().map_err(crate::native::sqlite::sqlite_error)? {
+        let tag: String = row.get(0).map_err(crate::native::sqlite::sqlite_error)?;
+        if crate::virtual_novel::is_internal_tag(&tag)
+            || known.is_some_and(|known| known.contains(tag.as_str()))
+        {
+            continue;
+        }
+        tags.push(tag);
+    }
+    Ok(tags)
+}
+
+/// Advance the registration order inside the caller's row transaction using
+/// the same `advance_content` contract as the bulk path.
+#[cfg(feature = "native-runtime")]
+fn finish_sqlite_tag_sequence(
+    state: &crate::native::sqlite::state::StateDb,
+    tx: &rusqlite::Transaction<'_>,
+    current_sequence: &str,
+    sequence: &crate::application::tag_sequence::TagSequence,
+    before_library: Option<&crate::application::tag_sequence::LibraryTags>,
+) -> Result<()> {
+    let (content, changed) = if sequence.is_initialized() {
+        let known = sequence.registered_set();
+        let fresh = sqlite_sequence_tags(tx, Some(&known))?;
+        let fresh_refs: Vec<&str> = fresh.iter().map(String::as_str).collect();
+        crate::native::tag_sequence::advance_content(current_sequence, None, &fresh_refs)?
+    } else {
+        let written = sqlite_sequence_tags(tx, None)?;
+        let written_refs: Vec<&str> = written.iter().map(String::as_str).collect();
+        crate::native::tag_sequence::advance_content(
+            current_sequence,
+            before_library,
+            &written_refs,
+        )?
+    };
+    if changed {
+        state.write_state_row_conn(tx, "inv", "tag_sequence", &content)?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "native-runtime")]
@@ -1933,6 +2224,448 @@ mod tests {
         let error = store.with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1))).unwrap_err();
         assert!(error.to_string().contains("identity_conflict"), "{error}");
         assert_eq!(std::fs::read_to_string(path).unwrap(), replacement);
+    }
+
+    #[cfg(feature = "native-runtime")]
+    fn open_sqlite_checked_fence(
+        root: &std::path::Path,
+        db: &Database,
+        record: &NovelRecord,
+    ) -> (
+        crate::native::object_store::NativeStore,
+        crate::platform::WriteFence,
+        crate::platform::ObjectPrefix,
+    ) {
+        use crate::platform::{NovelAccessFence, NovelObjectKeys, ObjectPrefix};
+
+        let prefix = ObjectPrefix::from(
+            NovelObjectKeys::new(&record.sitename, &record.file_title, record.use_subdirectory)
+                .unwrap()
+                .prefix()
+                .clone(),
+        );
+        let store = crate::native::object_store::NativeStore::for_narou_root(root).unwrap();
+        let fence = futures::executor::block_on(store.capture_writer(&prefix)).unwrap();
+        store
+            .with_open_write(&fence, || {
+                db.with_library_metadata_snapshot(|inventory, primary| {
+                    crate::native::transfer::with_control_metadata_snapshot(
+                        inventory.root_dir(),
+                        primary,
+                        |connection| {
+                            crate::native::object_store::bind_namespace_origin(
+                                root,
+                                connection,
+                                &prefix,
+                                &record.toc_url,
+                            )
+                        },
+                    )
+                })
+            })
+            .unwrap();
+        (store, fence, prefix)
+    }
+
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_tag_sequence_order(db: &Database) -> Vec<String> {
+        let raw = db
+            .state_handle()
+            .unwrap()
+            .get_raw_db("inv", "tag_sequence")
+            .unwrap()
+            .unwrap_or_default();
+        crate::native::tag_sequence::parse(&raw).order().to_vec()
+    }
+
+    #[cfg(feature = "native-runtime")]
+    fn seed_checked_sqlite_library() -> (tempfile::TempDir, std::path::PathBuf, Database) {
+        use crate::native::sqlite::state::{self, StorageMode};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        state::write_mode(&root.join(".narou"), StorageMode::Sqlite).unwrap();
+        let mut db = Database::with_root(root.clone()).unwrap();
+        let mut first = sample_record(1, Some(100), &["modified", "user tag"]);
+        first.end = true;
+        db.update_records(|mut rows| {
+            rows.insert(1, first);
+            rows.insert(2, sample_record(2, Some(42), &["other fresh", "vs_123"]));
+            rows.insert(3, sample_record(3, None, &["modified"]));
+            Ok((rows, ()))
+        })
+        .unwrap();
+        (temp, root, db)
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_does_not_rebuild_the_library() {
+        use crate::native::sqlite::state::{self, StorageMode};
+        use crate::platform::NovelId;
+
+        let _global = crate::test_support::global_state_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        state::write_mode(&root.join(".narou"), StorageMode::Sqlite).unwrap();
+        let mut db = Database::with_root(root.clone()).unwrap();
+        let mut first = sample_record(1, None, &["modified", "user tag"]);
+        first.end = true;
+        first.author = "original author".into();
+        first.length = Some(1234);
+        first.extra_fields.insert(
+            "unknown_nested".into(),
+            serde_yaml::from_str("nested: [1, 2]").unwrap(),
+        );
+        db.update_records(|mut rows| {
+            rows.insert(1, first);
+            rows.insert(2, sample_record(2, Some(42), &["untouched"]));
+            Ok((rows, ()))
+        })
+        .unwrap();
+        let (store, fence, _prefix) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+
+        crate::db::memory_probe::reset();
+        assert!(
+            store
+                .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+                .unwrap()
+        );
+        let probe = crate::db::memory_probe::snapshot();
+        eprintln!("sqlite checked-update probe: {probe:?}");
+        assert_eq!(probe.load_all_records_calls, 0, "{probe:?}");
+        assert_eq!(probe.loaded_rows, 0, "{probe:?}");
+        assert_eq!(probe.max_loaded_rows, 0, "{probe:?}");
+        assert_eq!(probe.snapshot_rebuilds, 0, "{probe:?}");
+
+        let reopened = Database::with_root(root.clone()).unwrap();
+        let updated = reopened.get(1).unwrap().clone();
+        assert_eq!(updated.tags, ["user tag", "end"]);
+        assert!(updated.last_check_date.is_some());
+        assert_eq!(updated.author, "original author");
+        assert_eq!(updated.length, Some(1234));
+        assert_eq!(
+            updated.extra_fields["unknown_nested"],
+            serde_yaml::from_str::<serde_yaml::Value>("nested: [1, 2]").unwrap(),
+        );
+        assert_eq!(db.get(1), Some(&updated));
+        assert_eq!(
+            db.persisted.get(&1).map(|record| record.as_ref()),
+            Some(&updated),
+        );
+        let untouched = reopened.get(2).unwrap();
+        assert_eq!(untouched.tags, ["untouched"]);
+        assert_eq!(untouched.length, Some(42));
+        assert!(untouched.last_check_date.is_none());
+
+        db.save().unwrap();
+        let saved = Database::with_root(root).unwrap();
+        assert_eq!(saved.get(1), Some(&updated));
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_keeps_registered_tag_order_and_appends_fresh_tags() {
+        use crate::application::tag_sequence::TagSequence;
+        use crate::platform::NovelId;
+
+        let _global = crate::test_support::global_state_guard();
+        let (_temp, root, mut db) = seed_checked_sqlite_library();
+        let mut sequence = TagSequence::default();
+        sequence.register(["user tag", "modified"]);
+        let raw = crate::native::tag_sequence::serialize(&sequence).unwrap();
+        db.state_handle()
+            .unwrap()
+            .set_raw("inv", "tag_sequence", &raw)
+            .unwrap();
+        let (store, fence, _) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+        assert!(
+            store
+                .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+                .unwrap()
+        );
+        let reopened = Database::with_root(root).unwrap();
+        assert_eq!(
+            sqlite_tag_sequence_order(&reopened),
+            ["user tag", "modified", "end", "other fresh"]
+        );
+        assert_eq!(reopened.get(1).unwrap().tags, ["user tag", "end"]);
+        assert_eq!(reopened.get(2).unwrap().tags, ["other fresh", "vs_123"]);
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_backfills_uninitialized_tag_order() {
+        use crate::platform::NovelId;
+
+        let _global = crate::test_support::global_state_guard();
+        let (_temp, root, mut db) = seed_checked_sqlite_library();
+        db.state_handle()
+            .unwrap()
+            .set_raw("inv", "tag_sequence", "")
+            .unwrap();
+        assert!(sqlite_tag_sequence_order(&db).is_empty());
+        let (store, fence, _) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+        assert!(
+            store
+                .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+                .unwrap()
+        );
+        let reopened = Database::with_root(root).unwrap();
+        assert_eq!(
+            sqlite_tag_sequence_order(&reopened),
+            ["modified", "user tag", "other fresh", "end"]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_merges_with_concurrent_edits_and_save_baseline() {
+        use crate::platform::NovelId;
+
+        let _global = crate::test_support::global_state_guard();
+        let (_temp, root, mut db) = seed_checked_sqlite_library();
+        let (store, fence, _) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+        let mut other = Database::with_root(root.clone()).unwrap();
+        other
+            .update_records(|mut rows| {
+                let first = rows.get_mut(&1).unwrap();
+                first.author = "external author".into();
+                first.length = Some(777);
+                first.extra_fields.insert(
+                    "external_change".into(),
+                    serde_yaml::from_str("nested: [7, 8]").unwrap(),
+                );
+                let second = rows.get_mut(&2).unwrap();
+                second.author = "external second".into();
+                second.length = Some(55);
+                Ok((rows, ()))
+            })
+            .unwrap();
+        crate::db::memory_probe::reset();
+        assert!(
+            store
+                .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+                .unwrap()
+        );
+        let probe = crate::db::memory_probe::snapshot();
+        assert_eq!(probe.load_all_records_calls, 0, "{probe:?}");
+        assert_eq!(probe.snapshot_rebuilds, 0, "{probe:?}");
+        let first = db.get(1).unwrap();
+        assert_eq!(first.author, "external author");
+        assert_eq!(first.length, Some(777));
+        assert_eq!(
+            first.extra_fields["external_change"],
+            serde_yaml::from_str::<serde_yaml::Value>("nested: [7, 8]").unwrap(),
+        );
+        assert_eq!(first.tags, ["user tag", "end"]);
+        assert!(first.last_check_date.is_some());
+        assert_eq!(db.persisted.get(&1), db.data.get(&1));
+
+        let stamp = first.last_check_date;
+        db.all_records_mut().get_mut(&1).unwrap().length = Some(888);
+        db.all_records_mut().get_mut(&2).unwrap().title = "local title 2".into();
+        db.save().unwrap();
+        let reopened = Database::with_root(root).unwrap();
+        let saved_first = reopened.get(1).unwrap();
+        assert_eq!(saved_first.author, "external author");
+        assert_eq!(saved_first.length, Some(888));
+        assert_eq!(saved_first.tags, ["user tag", "end"]);
+        assert_eq!(saved_first.last_check_date, stamp);
+        assert_eq!(
+            saved_first.extra_fields["external_change"],
+            serde_yaml::from_str::<serde_yaml::Value>("nested: [7, 8]").unwrap(),
+        );
+        let saved_second = reopened.get(2).unwrap();
+        assert_eq!(saved_second.title, "local title 2");
+        assert_eq!(saved_second.author, "external second");
+        assert_eq!(saved_second.length, Some(55));
+        assert!(saved_second.last_check_date.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_does_not_recreate_a_concurrently_deleted_row() {
+        use crate::platform::{NovelAccessFence, NovelId};
+
+        let _global = crate::test_support::global_state_guard();
+        let (_temp, root, mut db) = seed_checked_sqlite_library();
+        let (store, stale_fence, prefix) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+        let mut other = Database::with_root(root.clone()).unwrap();
+        other
+            .update_records(|mut rows| {
+                rows.remove(&1);
+                Ok((rows, ()))
+            })
+            .unwrap();
+        let fence = futures::executor::block_on(store.capture_writer(&prefix)).unwrap();
+        assert!(fence.epoch > stale_fence.epoch);
+        crate::db::memory_probe::reset();
+        assert!(
+            !store
+                .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+                .unwrap()
+        );
+        let probe = crate::db::memory_probe::snapshot();
+        assert_eq!(probe.load_all_records_calls, 0, "{probe:?}");
+        assert_eq!(probe.snapshot_rebuilds, 0, "{probe:?}");
+        assert!(db.get(1).is_none());
+        assert!(!db.persisted.contains_key(&1));
+        db.save().unwrap();
+        let reopened = Database::with_root(root).unwrap();
+        assert!(reopened.get(1).is_none());
+        assert_eq!(reopened.get(2).unwrap().tags, ["other fresh", "vs_123"]);
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_rejects_an_expired_fence_without_writing() {
+        use crate::platform::NovelId;
+
+        let _global = crate::test_support::global_state_guard();
+        let (_temp, root, mut db) = seed_checked_sqlite_library();
+        let (store, fence, prefix) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+        let owner =
+            crate::platform::access_fence::new_removal_owner(NovelId(1), false).unwrap();
+        let conn = db.sqlite.as_ref().unwrap().conn_handle();
+        let next = store
+            .with_gate_lock(&prefix, || {
+                let guard = conn.lock();
+                store.persist_retirement_locked(&fence, &owner, Some(&guard))
+            })
+            .unwrap();
+        assert_eq!(next, fence.epoch + 1);
+        let error = store
+            .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+            .unwrap_err();
+        assert!(error.to_string().contains("novel_epoch_conflict"), "{error}");
+        let reopened = Database::with_root(root).unwrap();
+        let unchanged = reopened.get(1).unwrap();
+        assert_eq!(unchanged.tags, ["modified", "user tag"]);
+        assert!(unchanged.last_check_date.is_none());
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn sqlite_checked_update_rolls_back_row_and_tag_sequence_on_failure() {
+        use crate::application::tag_sequence::TagSequence;
+        use crate::platform::NovelId;
+
+        let _global = crate::test_support::global_state_guard();
+        let (_temp, root, mut db) = seed_checked_sqlite_library();
+        let (store, fence, _) =
+            open_sqlite_checked_fence(&root, &db, db.get(1).unwrap());
+        let mut sequence = TagSequence::default();
+        sequence.register(["user tag", "modified", "other fresh"]);
+        let raw = crate::native::tag_sequence::serialize(&sequence).unwrap();
+        db.state_handle()
+            .unwrap()
+            .set_raw("inv", "tag_sequence", &raw)
+            .unwrap();
+        let conn = db.sqlite.as_ref().unwrap().conn_handle();
+        conn.lock()
+            .execute_batch(
+                "CREATE TRIGGER fail_checked_sequence BEFORE UPDATE ON app_state
+                 WHEN OLD.scope='inv' AND OLD.key='tag_sequence'
+                 BEGIN SELECT RAISE(ABORT,'injected checked-update failure'); END;",
+            )
+            .unwrap();
+        crate::db::memory_probe::reset();
+        let error = store
+            .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("injected checked-update failure"),
+            "{error}"
+        );
+        let probe = crate::db::memory_probe::snapshot();
+        assert_eq!(probe.load_all_records_calls, 0, "{probe:?}");
+        assert_eq!(probe.snapshot_rebuilds, 0, "{probe:?}");
+        assert_eq!(db.get(1).unwrap().tags, ["modified", "user tag"]);
+        assert!(db.get(1).unwrap().last_check_date.is_none());
+        assert_eq!(db.persisted.get(&1), db.data.get(&1));
+        let reopened = Database::with_root(root.clone()).unwrap();
+        assert_eq!(reopened.get(1).unwrap().tags, ["modified", "user tag"]);
+        assert!(reopened.get(1).unwrap().last_check_date.is_none());
+        assert_eq!(
+            sqlite_tag_sequence_order(&reopened),
+            ["user tag", "modified", "other fresh"]
+        );
+
+        conn.lock()
+            .execute_batch("DROP TRIGGER fail_checked_sequence")
+            .unwrap();
+        assert!(
+            store
+                .with_open_write(&fence, || db.mark_update_checked_with_fence(&fence, NovelId(1)))
+                .unwrap()
+        );
+        let reopened = Database::with_root(root).unwrap();
+        assert_eq!(reopened.get(1).unwrap().tags, ["user tag", "end"]);
+        assert_eq!(
+            sqlite_tag_sequence_order(&reopened),
+            ["user tag", "modified", "other fresh", "end"]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "native-runtime")]
+    fn shared_snapshot_clones_only_the_edited_record() {
+        use crate::native::sqlite::state::{self, StorageMode};
+
+        let _global = crate::test_support::global_state_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        state::write_mode(&root.join(".narou"), StorageMode::Sqlite).unwrap();
+        let mut db = Database::with_root(root.clone()).unwrap();
+        db.update_records(|mut rows| {
+            rows.insert(1, sample_record(1, None, &["one"]));
+            rows.insert(2, sample_record(2, Some(20), &["two"]));
+            rows.insert(3, sample_record(3, Some(30), &["three"]));
+            Ok((rows, ()))
+        })
+        .unwrap();
+        for (&id, record) in &db.data {
+            assert!(
+                std::ptr::eq(record.as_ref(), db.persisted.get(&id).unwrap().as_ref()),
+                "snapshot row {id} must share its record allocation"
+            );
+        }
+
+        let second = db.data.get(&2).unwrap().clone();
+        let third = db.data.get(&3).unwrap().clone();
+        db.all_records_mut().get_mut(&1).unwrap().length = Some(99);
+        assert_eq!(db.get(1).unwrap().length, Some(99));
+        assert_eq!(db.persisted.get(&1).unwrap().length, None);
+        assert!(std::ptr::eq(db.data.get(&2).unwrap().as_ref(), second.as_ref()));
+        assert!(std::ptr::eq(db.data.get(&3).unwrap().as_ref(), third.as_ref()));
+        assert!(db.data.get(&2).unwrap().shares_with(db.persisted.get(&2).unwrap()));
+        assert!(db.data.get(&3).unwrap().shares_with(db.persisted.get(&3).unwrap()));
+        assert!(!db.data.get(&1).unwrap().shares_with(db.persisted.get(&1).unwrap()));
+
+        db.save().unwrap();
+        for (&id, record) in &db.data {
+            assert!(
+                std::ptr::eq(record.as_ref(), db.persisted.get(&id).unwrap().as_ref()),
+                "saved snapshot row {id} must be shared again"
+            );
+        }
+        let reopened = Database::with_root(root.clone()).unwrap();
+        assert_eq!(reopened.get(1).unwrap().length, Some(99));
+        assert!(reopened.get(2).is_some());
+
+        db.remove(3);
+        db.insert(sample_record(4, Some(44), &["four"]));
+        db.save().unwrap();
+        let reopened = Database::with_root(root).unwrap();
+        assert!(reopened.get(3).is_none());
+        assert_eq!(reopened.get(4).unwrap().length, Some(44));
     }
 
     fn virtual_identity_fixture(root: &std::path::Path, mode: u8, id: i64) -> (

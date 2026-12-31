@@ -23,9 +23,11 @@ pub mod state;
 mod record_map;
 mod read_pool;
 mod repository;
+pub(crate) mod update_metadata;
 
 pub use repository::{SqliteFreezeStore, SqliteNovelRepository};
 pub(crate) use read_pool::{ReadPool, READ_POOL_SIZE};
+pub(crate) use repository::upsert_record_conn;
 
 use std::sync::Arc;
 

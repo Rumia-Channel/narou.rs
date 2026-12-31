@@ -127,7 +127,7 @@ impl NovelRecord {
     /// as the link in the Web UI.
     pub const ORIGINAL_URL_KEY: &'static str = "original_url";
 
-    fn is_page_url(url: &str) -> bool {
+    pub(crate) fn is_page_url(url: &str) -> bool {
         url.split_once("://").is_some_and(|(scheme, address)| {
             !address.is_empty()
                 && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
