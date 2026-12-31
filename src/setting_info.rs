@@ -931,7 +931,7 @@ pub fn setting_variables() -> SettingVariables {
         (
             "s3.content-backend",
             sel(
-                "本文・変換素材などコンテンツの保存先。sqlite: 従来どおり SQLite / s3: S3 互換ストレージを正本にする (server プロファイルの既定は s3)。環境変数 NAROU_RS_CONTENT_BACKEND でも指定可 (local_setting が優先)",
+                "本文・変換素材などコンテンツの保存先。sqlite: 従来どおり SQLite / s3: S3 互換ストレージを正本にする (server プロファイルの既定は s3)。環境変数 NAROU_RS_CONTENT_BACKEND でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
                 vec!["sqlite", "s3"],
             ),
         ),
@@ -939,21 +939,21 @@ pub fn setting_variables() -> SettingVariables {
             "s3.timeout-seconds",
             vis(
                 VarType::Integer,
-                "S3 1 リクエストのタイムアウト秒数 (既定 60)。環境変数 NAROU_RS_S3_TIMEOUT_SECONDS でも指定可 (local_setting が優先)",
+                "S3 1 リクエストのタイムアウト秒数 (既定 60)。環境変数 NAROU_RS_S3_TIMEOUT_SECONDS でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
             ),
         ),
         (
             "s3.max-retries",
             vis(
                 VarType::Integer,
-                "S3 の一時失敗に対する再試行の上限回数 (既定 3)。環境変数 NAROU_RS_S3_MAX_RETRIES でも指定可 (local_setting が優先)",
+                "S3 の一時失敗に対する再試行の上限回数 (既定 3)。環境変数 NAROU_RS_S3_MAX_RETRIES でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
             ),
         ),
         (
             "s3.max-connections",
             vis(
                 VarType::Integer,
-                "S3 への同時接続数の上限 (既定 4)。環境変数 NAROU_RS_S3_MAX_CONNECTIONS でも指定可 (local_setting が優先)",
+                "S3 への同時接続数の上限 (既定 4)。環境変数 NAROU_RS_S3_MAX_CONNECTIONS でも指定可 (通常のローカル実行では local_setting が優先。コンテナ / サーバープロファイルでは環境変数が優先)",
             ),
         ),
         (

@@ -90,8 +90,11 @@ S3 バックエンド・SQLite バックエンド・`*_FILE`・Basic 認証・Cl
 同じ意味の設定は `local_setting.yaml` にもあります
 (`server-profile`, `s3.content-backend`, `s3.timeout-seconds`, `s3.max-retries`,
 `s3.max-connections`, `cache.dir`, `cache.max-bytes`, `tmp.dir`,
-`download.parallel`, `convert.parallel`, `logging.level`)。S3 資格情報の解決順は
-「local_setting → 直接の環境変数 → `*_FILE`」です。その他の秘密情報も
+`download.parallel`, `convert.parallel`, `logging.level`)。コンテナ / サーバープロファイルでは
+環境変数が保存済み設定より優先され、Web UI では環境変数で固定された設定や実行構成上使えない設定が
+無効表示になります。ローカル実行 (local profile) の S3 資格情報の解決順は
+「local_setting → 直接の環境変数 → `*_FILE`」、コンテナ / サーバープロファイルでは
+「直接の環境変数 → `*_FILE` → local_setting」です。その他の秘密情報も
 `*_FILE` が使えるものはファイル指定を推奨し、ファイルをイメージやリポジトリへ
 含めないでください。
 

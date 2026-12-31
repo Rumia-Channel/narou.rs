@@ -27,6 +27,11 @@ pub fn transfer_build_id() -> Option<&'static str> {
     TRANSFER_ARTIFACT_BUILD_ID
 }
 
+/// Whether this binary embeds the browser EPUB WASM artifacts.
+pub fn browser_epub_engine_available() -> bool {
+    EPUB_ARTIFACT_MANIFEST.is_some()
+}
+
 /// ABI verified against the content-hashed artifact set at compile time.
 pub fn transfer_abi_version() -> Option<u32> {
     TRANSFER_ARTIFACT_ABI_VERSION

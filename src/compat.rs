@@ -449,9 +449,25 @@ pub fn yaml_value_to_string(value: &serde_yaml::Value) -> Option<String> {
 }
 
 pub fn current_device() -> Option<Device> {
+    if device_outputs_disabled_in_runtime() {
+        return None;
+    }
     let raw = load_local_setting_string("device")?;
     let device = raw.parse::<Device>().unwrap_or(Device::Text);
     (device != Device::Text).then_some(device)
+}
+
+/// コンテナ / サーバー運用では端末別出力を使用しない。
+pub fn device_outputs_disabled_in_runtime() -> bool {
+    device_outputs_disabled_for(
+        crate::version::is_container_runtime(),
+        crate::server_profile::is_server(),
+    )
+}
+
+/// 実行種別から端末別出力の無効化を判定する。
+pub fn device_outputs_disabled_for(container: bool, server_profile: bool) -> bool {
+    container || server_profile
 }
 
 pub fn load_frozen_ids() -> Result<HashSet<i64>> {
@@ -617,6 +633,9 @@ fn absolute_directory_path(path: &Path) -> PathBuf {
 }
 
 pub fn open_directory(path: &Path, confirm_message: Option<&str>) {
+    if device_outputs_disabled_in_runtime() {
+        return;
+    }
     if let Some(message) = confirm_message
         && !confirm(message, false, false) {
             return;
@@ -861,6 +880,9 @@ pub fn convert_existing_novel(
 }
 
 fn resolve_auto_convert_devices() -> std::result::Result<Vec<Option<Device>>, String> {
+    if device_outputs_disabled_in_runtime() {
+        return Ok(vec![None]);
+    }
     let Some(raw) = load_local_setting_string("convert.multi-device") else {
         return Ok(vec![current_device()]);
     };
@@ -949,6 +971,9 @@ fn get_copy_to_directory(
     device: Option<Device>,
     novel_id: i64,
 ) -> std::result::Result<Option<PathBuf>, String> {
+    if device_outputs_disabled_in_runtime() {
+        return Ok(None);
+    }
     let copy_to_dir = load_local_setting_string("convert.copy-to")
         .or_else(|| load_local_setting_string("convert.copy_to"));
     let Some(copy_to_dir) = copy_to_dir else {
@@ -1115,6 +1140,7 @@ mod tests {
         DigestChoice, NovelLockGuard, absolute_directory_path,
         canonicalize_aozoraepub3_tool_path,
         canonicalize_existing_path, choose_digest_action_with_auto_choices, configure_web_subprocess_command, get_copy_to_directory, load_frozen_ids_from_inventory,
+        device_outputs_disabled_for,
         load_locked_ids_from_inventory, mark_not_found_and_freeze, parse_digest_auto_choices,
         record_is_frozen, reroute_web_line_to_console, resolve_auto_convert_devices,
         sanitize_backup_name, terminate_process,
@@ -1475,6 +1501,14 @@ mod tests {
         assert_eq!(resolve_auto_convert_devices().unwrap(), vec![Some(Device::Epub)]);
 
         *crate::db::DATABASE.lock() = None;
+    }
+
+    #[test]
+    fn container_and_server_runtime_disable_device_outputs() {
+        assert!(device_outputs_disabled_for(true, false));
+        assert!(device_outputs_disabled_for(false, true));
+        assert!(device_outputs_disabled_for(true, true));
+        assert!(!device_outputs_disabled_for(false, false));
     }
 
     // -----------------------------------------------------------------

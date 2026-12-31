@@ -827,6 +827,12 @@ fn resolve_selected_devices(
             explicit_device: true,
         });
     }
+    if narou_rs::compat::device_outputs_disabled_in_runtime() {
+        return Ok(SelectedDevices {
+            devices: vec![None],
+            explicit_device: false,
+        });
+    }
 
     let Some(raw) = narou_rs::compat::load_local_setting_string("convert.multi-device") else {
         return Ok(SelectedDevices {
@@ -1212,6 +1218,9 @@ fn print_copy_zip_to_result(
     output_path: &str,
     sink: &dyn MessageSink,
 ) -> std::result::Result<(), String> {
+    if narou_rs::compat::device_outputs_disabled_in_runtime() {
+        return Ok(());
+    }
     let Some(copy_to_dir) = narou_rs::compat::load_local_setting_string("convert.copy-zip-to")
     else {
         return Ok(());

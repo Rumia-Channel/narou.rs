@@ -1,8 +1,8 @@
 //! native の S3 互換ストレージ設定。
 //!
-//! 値は `local_setting` の `s3.*` を先に見て、無ければ環境変数 (`S3_*` /
-//! `NAROU_RS_*`) を使う。SORAHOST のようなコンテナでは環境変数だけで完結
-//! させられる (`narou setting` を使わずに済む)。
+//! 通常のローカル実行では `local_setting` の `s3.*` を先に見て、無ければ
+//! 環境変数 (`S3_*` / `NAROU_RS_*`) を使う。コンテナ / サーバープロファイル
+//! では環境変数を優先し、運用構成を保存済み設定で上書きできないようにする。
 //!
 //! 挿絵を S3 に置くかは `s3.asset-backend` (`local` | `s3`、環境変数
 //! `NAROU_RS_ASSET_BACKEND`) で決める。`s3` を選んだのに接続情報が欠けて
@@ -90,7 +90,34 @@ fn choose_value(
     }
 }
 
+fn choose_value_env_first(
+    local: Option<String>,
+    environment: impl FnOnce() -> Option<String>,
+) -> (Option<String>, &'static str) {
+    let nonempty = |value: String| {
+        let value = value.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    };
+    if let Some(value) = environment().and_then(nonempty) {
+        return (Some(value), "environment");
+    }
+    match local.and_then(nonempty) {
+        Some(value) => (Some(value), "local-setting"),
+        None => (None, "unset"),
+    }
+}
+
+/// コンテナ / サーバープロファイルでは環境変数で運用構成を固定する。
+fn environment_takes_precedence() -> bool {
+    crate::version::is_container_runtime() || crate::server_profile::is_server()
+}
+
 fn resolve_with_source(setting: &str, env: &str) -> (Option<String>, &'static str) {
+    if environment_takes_precedence() {
+        return choose_value_env_first(crate::compat::load_local_setting_string(setting), || {
+            std::env::var(env).ok()
+        });
+    }
     choose_value(crate::compat::load_local_setting_string(setting), || {
         std::env::var(env).ok()
     })
@@ -108,16 +135,43 @@ fn resolve_secret(
     env: &str,
     file_env: &str,
 ) -> Result<(Option<String>, &'static str)> {
-    let (value, source) = resolve_with_source(setting, env);
-    if value.is_some() {
-        return Ok((value, source));
+    let nonempty = |value: String| {
+        let value = value.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    };
+    if environment_takes_precedence() {
+        if let Some(value) = std::env::var(env).ok().and_then(nonempty) {
+            return Ok((Some(value), "environment"));
+        }
+        if let Some(value) = read_secret_file(file_env)? {
+            return Ok((Some(value), "file"));
+        }
+        return Ok(
+            match crate::compat::load_local_setting_string(setting).and_then(nonempty) {
+                Some(value) => (Some(value), "local-setting"),
+                None => (None, "unset"),
+            },
+        );
     }
+    if let Some(value) = crate::compat::load_local_setting_string(setting).and_then(nonempty) {
+        return Ok((Some(value), "local-setting"));
+    }
+    if let Some(value) = std::env::var(env).ok().and_then(nonempty) {
+        return Ok((Some(value), "environment"));
+    }
+    if let Some(value) = read_secret_file(file_env)? {
+        return Ok((Some(value), "file"));
+    }
+    Ok((None, "unset"))
+}
+
+fn read_secret_file(file_env: &str) -> Result<Option<String>> {
     let Some(path) = std::env::var(file_env)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
     else {
-        return Ok((None, "unset"));
+        return Ok(None);
     };
     use std::io::Read as _;
     let file = std::fs::File::open(&path).map_err(|error| {
@@ -144,7 +198,7 @@ fn resolve_secret(
             "{file_env} credential file is empty"
         )));
     }
-    Ok((Some(value), "file"))
+    Ok(Some(value))
 }
 
 /// 挿絵を S3 に置く構成か。
@@ -650,6 +704,24 @@ mod tests {
             (None, "unset")
         );
         assert_eq!(choose_value(None, || None), (None, "unset"));
+    }
+
+    #[test]
+    fn env_first_resolution_overrides_local_for_managed_container() {
+        assert_eq!(
+            choose_value_env_first(Some(" local-value ".to_string()), || {
+                Some(" env-value\n".to_string())
+            }),
+            (Some("env-value".to_string()), "environment")
+        );
+        assert_eq!(
+            choose_value_env_first(Some("local-value".to_string()), || None),
+            (Some("local-value".to_string()), "local-setting")
+        );
+        assert_eq!(
+            choose_value_env_first(None, || Some("  ".to_string())),
+            (None, "unset")
+        );
     }
 
     #[test]
