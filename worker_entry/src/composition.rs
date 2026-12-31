@@ -715,14 +715,11 @@ impl WorkerRuntime {
         &self.site_settings
     }
 
-    /// native `commands::update` の `update.interval` を、同じドメインの Update
-    /// ジョブの開始間隔として適用する。native は update コマンドのプロセス内で
-    /// 数えるが、Worker ではジョブが別 isolate で走りうるので、サイト別 DO と
-    /// 同じ仕組み (`update-start:` バケット) に永続化して数える。
-    pub async fn pace_update_start(&self, domain: &str) -> Result<()> {
-        self.rate_limiter
-            .acquire_work_start(domain)
-            .await
+    /// native `commands::update` の `update.interval` を、Update ジョブの
+    /// 作品開始間隔として適用する。ドメインをまたいでも待機する必要がある
+    /// ため、サイト別 DO ではなく共有の `update-start` バケットに永続化して数える。
+    pub async fn pace_update_start(&self) -> Result<()> {
+        self.rate_limiter.acquire_work_start().await
     }
 
     pub fn objects(&self) -> Arc<dyn ObjectStore> {

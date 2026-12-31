@@ -38,7 +38,7 @@ use narou_rs::mail::{
     MailSettingLoadError, ensure_mail_setting_file, load_mail_setting, send_target_with_setting,
 };
 use narou_rs::progress::{CliProgress, ProgressReporter, WebProgress, is_web_mode};
-use narou_rs::platform::rate_limiter::{UPDATE_INTERVAL_MIN_SECS, setting_update_interval_secs};
+use narou_rs::platform::rate_limiter::setting_update_interval_secs;
 use narou_rs::termcolor::{bold_colored, colored};
 use narou_rs::web::sort_state::{
     SORT_COLUMN_KEYS, sort_column_label_for_key, sort_record_ordering,
@@ -78,13 +78,65 @@ pub struct UpdateOptions {
 #[derive(Clone)]
 struct UpdateContext {
     opts: UpdateOptions,
-    interval_secs: f64,
+    pacer: Arc<UpdateStartPacer>,
     hotentry_enabled: bool,
     is_bulk: bool,
     convert_only_new_arrival: bool,
     web_debug_mode: bool,
     multi: Arc<MultiProgress>,
     sink: Arc<dyn MessageSink>,
+}
+
+/// `update.interval` に従って作品の開始を直列化する。並列ドメインワーカーも
+/// 同じペーサーを共有するため、ドメインをまたいでも指定秒数 (最低 2.5 秒)
+/// の間隔が空く (処理時間を含む)。
+struct UpdateStartPacer {
+    interval_secs: f64,
+    last_started: Mutex<Option<Instant>>,
+}
+
+impl UpdateStartPacer {
+    fn new(interval_secs: f64) -> Self {
+        Self {
+            interval_secs,
+            last_started: Mutex::new(None),
+        }
+    }
+
+    fn reserve_if_ready(&self, now: Instant) -> Option<f64> {
+        let mut last_started = self
+            .last_started
+            .lock()
+            .expect("update interval pacer poisoned");
+        let wait_secs = remaining_update_interval_secs(*last_started, now, self.interval_secs);
+        if wait_secs.is_none() {
+            *last_started = Some(now);
+        }
+        wait_secs
+    }
+
+    async fn wait_turn(&self, interrupted: &AtomicBool) -> Result<(), UpdateInterrupted> {
+        loop {
+            if interrupted.load(AtomicOrdering::SeqCst) {
+                return Err(UpdateInterrupted);
+            }
+            match self.reserve_if_ready(Instant::now()) {
+                Some(wait_secs) => sleep_with_interrupt(wait_secs, interrupted).await?,
+                None => return Ok(()),
+            }
+        }
+    }
+
+    async fn wait_turn_uninterruptible(&self) {
+        loop {
+            match self.reserve_if_ready(Instant::now()) {
+                Some(wait_secs) => {
+                    tokio::time::sleep(std::time::Duration::from_secs_f64(wait_secs)).await
+                }
+                None => return,
+            }
+        }
+    }
 }
 
 /// Outcome of a parallel dispatch so the caller knows whether to
@@ -133,6 +185,7 @@ pub async fn cmd_update(opts: UpdateOptions, sink: &Arc<dyn MessageSink>) {
     let convert_only_new_arrival =
         opts.convert_only_new_arrival || load_local_setting_bool("update.convert-only-new-arrival");
     let interval_secs = setting_update_interval_secs(load_local_setting_value("update.interval").as_ref());
+    let pacer = Arc::new(UpdateStartPacer::new(interval_secs));
     let web_debug_mode = is_web_mode() && load_local_setting_bool("webui.debug-mode");
 
     let stdin_targets = read_targets_from_stdin();
@@ -164,7 +217,7 @@ pub async fn cmd_update(opts: UpdateOptions, sink: &Arc<dyn MessageSink>) {
     // parallel workers can clone it cheaply.
     let ctx = UpdateContext {
         opts: opts.clone(),
-        interval_secs,
+        pacer,
         hotentry_enabled,
         is_bulk,
         convert_only_new_arrival,
@@ -195,7 +248,6 @@ pub async fn cmd_update(opts: UpdateOptions, sink: &Arc<dyn MessageSink>) {
         if domain_groups.len() <= 1 {
             run_serial_update(
                 &target_ids,
-                &domain_records,
                 &ctx,
                 &mut mistook,
                 &mut hotentries,
@@ -222,7 +274,6 @@ pub async fn cmd_update(opts: UpdateOptions, sink: &Arc<dyn MessageSink>) {
     } else {
         run_serial_update(
             &target_ids,
-            &domain_records,
             &ctx,
             &mut mistook,
             &mut hotentries,
@@ -1040,6 +1091,8 @@ async fn update_general_lastup(
     progress.set_length(total_work_units);
     let mut other_targets = Vec::new();
     let run_other_phase = gl_opt.is_none() || gl_opt == Some("other");
+    let interval_secs = setting_update_interval_secs(load_local_setting_value("update.interval").as_ref());
+    let pacer = UpdateStartPacer::new(interval_secs);
     if run_other_phase {
         other_targets.extend(other_novels);
     }
@@ -1060,7 +1113,7 @@ async fn update_general_lastup(
         }
         let mut seen = HashSet::new();
         other_targets.retain(|id| seen.insert(*id));
-        update_general_lastup_other(&other_targets, user_agent, progress.as_ref()).await;
+        update_general_lastup_other(&other_targets, user_agent, progress.as_ref(), &pacer).await;
     }
 
 
@@ -1226,6 +1279,7 @@ async fn update_general_lastup_other(
     novels: &[i64],
     user_agent: Option<&str>,
     progress: &dyn ProgressReporter,
+    pacer: &UpdateStartPacer,
 ) {
     if novels.is_empty() {
         return;
@@ -1237,7 +1291,7 @@ async fn update_general_lastup_other(
     };
 
     for &id in novels {
-        tokio::time::sleep(std::time::Duration::from_secs_f64(UPDATE_INTERVAL_MIN_SECS)).await;
+        pacer.wait_turn_uninterruptible().await;
         let write = match narou_rs::native::materialization::capture_write_for_id(id) {
             Ok(write) => write,
             Err(error) => { tracing::warn!("metadata check admission failed for {id}: {error}"); progress.inc(1); continue; }
@@ -1336,7 +1390,6 @@ where
 /// fallback to single-stream execution.
 async fn run_serial_update(
     target_ids: &[i64],
-    domain_records: &HashMap<i64, String>,
     ctx: &UpdateContext,
     mistook: &mut usize,
     hotentries: &mut HashMap<i64, HotentryInput>,
@@ -1353,7 +1406,6 @@ async fn run_serial_update(
     // レポート行もログに残す (narou.rb と同じ)。並列時の行混線は
     // ConsoleSink 内の STDOUT_LOCK が防ぐ。
     downloader.set_message_sink(narou_rs::progress::console_sink());
-    let mut last_started_by_domain = HashMap::new();
 
     for (i, &id) in target_ids.iter().enumerate() {
         if interrupted.load(AtomicOrdering::SeqCst) {
@@ -1365,12 +1417,7 @@ async fn run_serial_update(
         let inc = process_novel_for_update(
             &mut downloader,
             id,
-            domain_records
-                .get(&id)
-                .map(String::as_str)
-                .unwrap_or(UNKNOWN_DOMAIN_KEY),
             ctx,
-            &mut last_started_by_domain,
             hotentries,
             interrupted,
         )
@@ -1381,14 +1428,11 @@ async fn run_serial_update(
 }
 
 fn remaining_update_interval_secs(
-    last_started_by_domain: &HashMap<String, Instant>,
-    domain: &str,
+    last_started: Option<Instant>,
     now: Instant,
     interval_secs: f64,
 ) -> Option<f64> {
-    let elapsed = now
-        .saturating_duration_since(*last_started_by_domain.get(domain)?)
-        .as_secs_f64();
+    let elapsed = now.saturating_duration_since(last_started?).as_secs_f64();
     (elapsed < interval_secs).then_some(interval_secs - elapsed)
 }
 
@@ -1437,7 +1481,6 @@ async fn run_parallel_per_domain_update(
                 }
             };
             downloader.set_message_sink(narou_rs::progress::console_sink());
-            let mut last_started_by_domain = HashMap::new();
             let mut local_mistook = 0usize;
             let mut local_hotentries: HashMap<i64, HotentryInput> = HashMap::new();
 
@@ -1466,9 +1509,7 @@ async fn run_parallel_per_domain_update(
                     match process_novel_for_update(
                         &mut downloader,
                         id,
-                        &domain,
                         &ctx,
-                        &mut last_started_by_domain,
                         &mut local_hotentries,
                         interrupted.as_ref(),
                     )
@@ -1518,9 +1559,7 @@ async fn run_parallel_per_domain_update(
 async fn process_novel_for_update(
     downloader: &mut Downloader,
     id: i64,
-    domain: &str,
     ctx: &UpdateContext,
-    last_started_by_domain: &mut HashMap<String, Instant>,
     hotentries: &mut HashMap<i64, HotentryInput>,
     interrupted: &AtomicBool,
 ) -> std::result::Result<usize, UpdateInterrupted> {
@@ -1547,15 +1586,7 @@ async fn process_novel_for_update(
         return Ok(0);
     }
 
-    if let Some(wait_secs) = remaining_update_interval_secs(
-        last_started_by_domain,
-        domain,
-        Instant::now(),
-        ctx.interval_secs,
-    ) {
-        sleep_with_interrupt(wait_secs, interrupted).await?;
-    }
-    last_started_by_domain.insert(domain.to_string(), Instant::now());
+    ctx.pacer.wait_turn(interrupted).await?;
 
     downloader.set_progress(ctx.make_progress(id));
 
@@ -1694,7 +1725,7 @@ async fn process_novel_for_update(
 #[cfg(test)]
 mod tests {
     use super::{
-        MODIFIED_TAG, UNKNOWN_DOMAIN_KEY, abort_if_interrupted, apply_general_lastup_check_result,
+        MODIFIED_TAG, UNKNOWN_DOMAIN_KEY, UpdateStartPacer, abort_if_interrupted, apply_general_lastup_check_result,
         build_domain_groups, count_general_lastup_narou_targets,
         initial_general_lastup_work_units, load_update_max_parallel_domains,
         remaining_update_interval_secs, site_family, sleep_with_interrupt,
@@ -1720,29 +1751,31 @@ mod tests {
     }
 
     #[test]
-    fn update_interval_wait_is_scoped_to_the_same_domain() {
+    fn update_interval_wait_is_shared_across_domains() {
         let started = std::time::Instant::now();
-        let mut last_started_by_domain = HashMap::new();
-        last_started_by_domain.insert("alpha.example".to_string(), started);
         let now = started + std::time::Duration::from_secs(1);
 
-        let same_domain =
-            remaining_update_interval_secs(&last_started_by_domain, "alpha.example", now, 2.5)
-                .unwrap();
-        assert!((same_domain - 1.5).abs() < f64::EPSILON);
-        assert_eq!(
-            remaining_update_interval_secs(&last_started_by_domain, "beta.example", now, 2.5,),
-            None
-        );
+        let wait = remaining_update_interval_secs(Some(started), now, 2.5).unwrap();
+        assert!((wait - 1.5).abs() < f64::EPSILON);
         assert_eq!(
             remaining_update_interval_secs(
-                &last_started_by_domain,
-                "alpha.example",
+                Some(started),
                 started + std::time::Duration::from_secs(3),
                 2.5,
             ),
             None
         );
+        assert_eq!(remaining_update_interval_secs(None, now, 2.5), None);
+    }
+
+    #[tokio::test]
+    async fn update_start_pacer_spaces_all_works() {
+        let pacer = UpdateStartPacer::new(0.08);
+        let interrupted = AtomicBool::new(false);
+        pacer.wait_turn(&interrupted).await.unwrap();
+        let started = std::time::Instant::now();
+        pacer.wait_turn(&interrupted).await.unwrap();
+        assert!(started.elapsed().as_secs_f64() >= 0.07);
     }
 
     #[test]

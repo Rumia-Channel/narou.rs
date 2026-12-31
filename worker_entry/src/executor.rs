@@ -295,9 +295,7 @@ pub async fn execute_job(
         }
     }
     if job.kind == JobKind::Update {
-        let domain = update_record.and_then(|record| record.domain.as_deref())
-            .filter(|domain| !domain.is_empty()).unwrap_or("__unknown__");
-        if let Err(error) = runtime.pace_update_start(domain).await {
+        if let Err(error) = runtime.pace_update_start().await {
             return JobOutcome::Retryable { reason: format!("update start pacing failed: {error}") };
         }
     }
