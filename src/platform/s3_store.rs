@@ -311,17 +311,20 @@ impl S3Store {
     /// legacy `挿絵/` fallback は付けない (移行判定に使う)。
     async fn pool_stat(&self, key: &ObjectKey) -> Result<Option<u64>> {
         if !self.location.has_pool_alternate(key) { return Ok(None); }
-        let response = self.stream_get(&self.location.object_url(key), &[("range", "bytes=0-0")]).await?;
-        // `bytes */0` は「不在」と「0 バイト」を区別しない。dedup プールは
-        // 存在性だけを問うため空のプールは不在と同じ扱いにする
+        let url = self.location.object_url(key);
+        let response = self.stream_get(&url, &[("range", "bytes=0-0")]).await?;
+        // dedup プールは存在性だけを問うため空のプールは不在と同じ扱いにする
         // (サイズを報告する stat_object が Some(0) を返すのと非対称なのは意図的)。
-        // Content-Range が読めない 416 も、存在するなら長さが分かるはずなので
-        // 不在として扱う。`bytes */N` (N>0) は実在するのでサイズを返す。
-        match streaming::range_416_total(&response) {
-            Some(0) => return Ok(None),
-            Some(size) => return Ok(Some(size)),
-            None if response.status == 416 => return Ok(None),
-            None => {}
+        // `bytes */0` や Content-Range なしの 416 は不在と 0 バイトを区別しない
+        // ため、通常 GET で実在とサイズを確認してから同じ規則を適用する。
+        if streaming::ambiguous_range_416(&response) {
+            return Ok(self
+                .probe_object_without_range(key, &url)
+                .await?
+                .and_then(|metadata| (metadata.size > 0).then_some(metadata.size)));
+        }
+        if response.status == 416 {
+            return Ok(streaming::range_416_total(&response));
         }
         if response.status == 404 { return Ok(None); }
         streaming::metadata_size(&response).map(Some)
@@ -339,41 +342,27 @@ impl S3Store {
     /// (only possible for a dedup-pool-eligible key).
     async fn stat_object_with_layout(&self, key: &ObjectKey) -> Result<Option<(ObjectMetadata, bool)>> {
         self.renew_stage_progress(key).await?;
-        let mut legacy = false;
-        let mut response = self.stream_get(&self.location.object_url(key), &[("range", "bytes=0-0")]).await?;
-        if response.status == 404 && self.location.has_pool_alternate(key) {
-            drop(response);
-            response = self.stream_get(&self.location.legacy_object_url(key), &[("range", "bytes=0-0")]).await?;
-            legacy = true;
+        let mut layouts = vec![(self.location.object_url(key), false)];
+        if self.location.has_pool_alternate(key) {
+            layouts.push((self.location.legacy_object_url(key), true));
         }
-        if response.status == 404 { return Ok(None); }
-        // 416 の分類は `bytes */N` のサイズ可否で決める。
-        //   `bytes */0`          … 0 バイト(または不在)。stat は 0 サイズの
-        //                          オブジェクトとして返し、空の staging
-        //                          オブジェクトを欠落扱いしない。
-        //   `bytes */N` (N>0)    … 存在するが範囲外。metadata_size がエラー化する。
-        //   Content-Range 無し等 … 存在するオブジェクトなら長さが分かるため、
-        //                          サイズ不明の 416 は不在として扱う。
-        if response.status == 416 && streaming::range_416_total(&response).is_none() {
-            return Ok(None);
+        for (url, legacy) in layouts {
+            let response = self.stream_get(&url, &[("range", "bytes=0-0")]).await?;
+            if response.status == 404 { continue; }
+            // Wasabi は 0 バイト実体への `bytes=0-0` に Content-Range 無しの
+            // 416 を返す。不在と即断せず通常 GET で実在とサイズを確認し、
+            // 0 バイトなら正常なメタデータとして返す。
+            if streaming::ambiguous_range_416(&response) {
+                match self.probe_object_without_range(key, &url).await? {
+                    Some(metadata) => return Ok(Some((metadata, legacy))),
+                    None => continue,
+                }
+            }
+            // `bytes */N` (N>0) は存在するが範囲外。metadata_size がエラー化する。
+            let metadata = streaming::metadata_from_response(key, &response)?;
+            return Ok(Some((metadata, legacy)));
         }
-        let size = streaming::metadata_size(&response)?;
-
-        let etag = response
-            .header("etag")
-            .map(|value| value.trim_matches('"').to_string());
-        let content_type = response.header("content-type").map(str::to_string);
-        let last_modified = response
-            .header("last-modified")
-            .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
-            .map(|value| value.with_timezone(&chrono::Utc));
-        Ok(Some((ObjectMetadata {
-            key: key.clone(),
-            size,
-            etag,
-            content_type,
-            last_modified,
-        }, legacy)))
+        Ok(None)
     }
 
     async fn stat_object(&self, key: &ObjectKey) -> Result<Option<ObjectMetadata>> {
@@ -791,8 +780,15 @@ impl ObjectStore for S3Store {
 impl AssetStore for S3Store {
     fn legacy_etag<'a>(&'a self,logical:&'a ObjectKey)->PlatformFuture<'a,Result<Option<String>>>{Box::pin(async move{
         super::transfer_stage::illustration_pool_key(logical)?;
-        let response=self.stream_get(&self.location.legacy_object_url(logical),&[("range","bytes=0-0")]).await?;
-        if response.status==404||(response.status==416&&matches!(streaming::range_416_total(&response),None|Some(0))){return Ok(None);}
+        let url=self.location.legacy_object_url(logical);
+        let response=self.stream_get(&url,&[("range","bytes=0-0")]).await?;
+        if response.status==404{return Ok(None);}
+        if streaming::ambiguous_range_416(&response){
+            let probe=self.stream_get(&url,&[]).await?;
+            if probe.status==404{return Ok(None);}
+            if probe.status!=200{return Err(NarouError::Platform(format!("S3 object probe failed with status {}",probe.status)));}
+            return probe.header("etag").filter(|etag|!etag.is_empty()).map(|etag|Some(etag.to_owned())).ok_or_else(||NarouError::Platform("legacy object omitted ETag; conditional GC unavailable".into()));
+        }
         if response.status==416{return Err(NarouError::Platform(format!("legacy ETag lookup failed with status {}",response.status)));}
         response.header("etag").filter(|etag|!etag.is_empty()).map(|etag|Some(etag.to_owned())).ok_or_else(||NarouError::Platform("legacy object omitted ETag; conditional GC unavailable".into()))
     })}
@@ -876,7 +872,7 @@ mod tests {
 
     const ENDPOINT: &str = "https://s3.example.com";
 
-    fn store(http: Arc<MockHttpClient>) -> S3Store {
+    fn store(http: Arc<dyn HttpClient>) -> S3Store {
         S3Store::new(
             S3StoreConfig {
                 endpoint: ENDPOINT.to_string(),
@@ -910,6 +906,72 @@ mod tests {
             ("content-range".into(), format!("bytes 0-0/{size}")),
             ("etag".into(), "\"source-etag\"".into()),
         ], body: vec![0] }
+    }
+
+    /// Serves a different response for a Range GET and a plain GET so tests
+    /// can reproduce Wasabi's ambiguous 416 followed by the existence probe.
+    struct RangeAwareHttp {
+        ranged: HttpResponse,
+        plain: HttpResponse,
+        requests: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl RangeAwareHttp {
+        fn new(ranged: HttpResponse, plain: HttpResponse) -> Arc<Self> {
+            Arc::new(Self {
+                ranged,
+                plain,
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn request_headers(&self) -> Vec<(String, Option<String>)> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl HttpClient for RangeAwareHttp {
+        fn send<'a>(&'a self, request: HttpRequest) -> PlatformFuture<'a, Result<HttpResponse>> {
+            Box::pin(async move {
+                let range = request.header("range").map(str::to_owned);
+                self.requests
+                    .lock()
+                    .unwrap()
+                    .push((request.url.clone(), range.clone()));
+                Ok(if range.is_some() {
+                    self.ranged.clone()
+                } else {
+                    self.plain.clone()
+                })
+            })
+        }
+
+        fn send_stream<'a>(
+            &'a self,
+            request: HttpRequest,
+        ) -> PlatformFuture<'a, Result<crate::platform::http::HttpStreamResponse>> {
+            Box::pin(async move {
+                let url = request.url.clone();
+                let response = self.send(request).await?;
+                Ok(crate::platform::http::HttpStreamResponse {
+                    status: response.status,
+                    url,
+                    headers: response.headers,
+                    body: crate::platform::staging::owned_bytes_stream(response.body),
+                })
+            })
+        }
+    }
+
+    fn response(status: u16, headers: &[(&str, &str)], body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            body: body.to_vec(),
+        }
     }
 
     #[test]
@@ -1160,21 +1222,17 @@ mod tests {
 
     #[test]
     fn stat_reports_zero_length_object_for_416_empty_range() {
-        // Wasabi 等の互換ストレージは Range GET に対して存在しないキーでも
-        // 416 (Range Not Satisfiable) を返すことがある。ただし `bytes */0` は
-        // 「存在する 0 バイトのオブジェクト」に対しても同じ応答を返すため、
-        // 両者は区別できない。空の staging オブジェクトを欠落扱いしないよう、
-        // stat は 0 サイズのオブジェクトとして返す。
-        let http = Arc::new(MockHttpClient::new());
-        http.add_response(
-            "https://s3.example.com/bucket/narou/test/novels/site/title/novel.txt",
-            HttpResponse {
-                status: 416,
-                headers: vec![("content-range".to_string(), "bytes */0".to_string())],
-                body: Vec::new(),
-            },
+        // `bytes */0` is ambiguous between a missing key and a zero-byte
+        // object. The plain-GET probe confirms the empty object is real.
+        let http = RangeAwareHttp::new(
+            response(416, &[("content-range", "bytes */0")], b""),
+            response(
+                200,
+                &[("content-length", "0"), ("etag", "\"empty-etag\"")],
+                b"",
+            ),
         );
-        let store = store(http);
+        let store = store(http.clone());
         let metadata = futures::executor::block_on(ObjectStore::stat(
             &store,
             &key("novels/site/title/novel.txt"),
@@ -1182,6 +1240,11 @@ mod tests {
         .unwrap()
         .expect("a 416 with bytes */0 must report a zero-length object, not a missing one");
         assert_eq!(metadata.size, 0);
+        assert_eq!(metadata.etag.as_deref(), Some("empty-etag"));
+        let requests = http.request_headers();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1.as_deref(), Some("bytes=0-0"));
+        assert_eq!(requests[1].1, None, "existence probe must not send Range");
     }
 
     #[test]
@@ -1207,50 +1270,331 @@ mod tests {
     }
 
     #[test]
-    fn stat_treats_headerless_416_as_missing() {
-        // 存在するオブジェクトへの 416 なら Content-Range に `bytes */N` が
-        // 付くはず。ヘッダ自体が無い (Wasabi の missing-key 応答) 416 は
-        // サイズ不明のため不在として扱い、エラーで止めない。
-        let http = Arc::new(MockHttpClient::new());
-        http.add_response(
-            "https://s3.example.com/bucket/narou/test/novels/site/title/novel.txt",
-            HttpResponse {
-                status: 416,
-                headers: vec![],
-                body: Vec::new(),
-            },
-        );
-        let store = store(http);
+    fn stat_probes_headerless_416_and_reports_missing_key() {
+        // Wasabi returns a header-less 416 for a missing key. Only the plain
+        // GET's 404 may turn that into absence.
+        let http = RangeAwareHttp::new(response(416, &[], b""), response(404, &[], b""));
+        let store = store(http.clone());
         let metadata = futures::executor::block_on(ObjectStore::stat(
             &store,
             &key("novels/site/title/novel.txt"),
         ))
         .unwrap();
         assert!(metadata.is_none());
+        let requests = http.request_headers();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1.as_deref(), Some("bytes=0-0"));
+        assert_eq!(requests[1].1, None);
     }
 
     #[test]
-    fn range_read_treats_416_as_missing() {
-        // `range_read` も stat と同じく、先頭からの 416 は欠落へ畳む。
-        // (存在しないキーへの Range GET で Wasabi 等が 416 を返すため)
-        let http = Arc::new(MockHttpClient::new());
-        let url = "https://s3.example.com/bucket/narou/test/novels/site/title/novel.txt";
-        http.add_response(
-            url,
-            HttpResponse {
-                status: 416,
-                headers: vec![("content-range".to_string(), "bytes */0".to_string())],
-                body: Vec::new(),
-            },
+    fn stat_reports_zero_byte_object_after_wasabi_headerless_416() {
+        // Reproduces Wasabi: Range bytes=0-0 on a real 0-byte object returns
+        // 416 without Content-Range, while a normal GET returns 200 with
+        // Content-Length: 0. This must not be reported as missing.
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(
+                200,
+                &[
+                    ("content-length", "0"),
+                    ("etag", "\"wasabi-empty\""),
+                    ("content-type", "application/octet-stream"),
+                ],
+                b"",
+            ),
+        );
+        let store = store(http.clone());
+        let metadata = futures::executor::block_on(ObjectStore::stat(
+            &store,
+            &key("novels/site/title/本文/.version"),
+        ))
+        .unwrap()
+        .expect("a confirmed zero-byte object must be returned as metadata");
+        assert_eq!(metadata.size, 0);
+        assert_eq!(metadata.etag.as_deref(), Some("wasabi-empty"));
+        assert_eq!(metadata.content_type.as_deref(), Some("application/octet-stream"));
+        let requests = http.request_headers();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1.as_deref(), Some("bytes=0-0"));
+        assert_eq!(requests[1].1, None);
+    }
+
+    #[test]
+    fn stat_reports_confirmed_nonempty_object_after_headerless_416() {
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "4")], b"abcd"),
+        );
+        let store = store(http);
+        let metadata = futures::executor::block_on(ObjectStore::stat(
+            &store,
+            &key("novels/site/title/novel.txt"),
+        ))
+        .unwrap()
+        .expect("the plain GET confirmed the object exists");
+        assert_eq!(metadata.size, 4);
+    }
+
+    #[test]
+    fn stat_rejects_failed_or_malformed_existence_probe() {
+        for (plain, expected) in [
+            (response(403, &[], b""), "probe failed with status 403"),
+            (response(416, &[], b""), "probe failed with status 416"),
+            (
+                response(200, &[], b""),
+                "metadata omitted a valid Content-Length",
+            ),
+        ] {
+            let http = RangeAwareHttp::new(response(416, &[], b""), plain);
+            let store = store(http);
+            let error = futures::executor::block_on(ObjectStore::stat(
+                &store,
+                &key("novels/site/title/novel.txt"),
+            ))
+            .expect_err("a failed or malformed probe must not be treated as absent")
+            .to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn range_read_probes_ambiguous_416_and_reports_missing_key() {
+        for headers in [
+            &[][..],
+            &[("content-range", "bytes */0")][..],
+        ] {
+            let http = RangeAwareHttp::new(response(416, headers, b""), response(404, &[], b""));
+            let store = store(http.clone());
+            let data = futures::executor::block_on(AssetStore::read_range(
+                &store,
+                &key("novels/site/title/novel.txt"),
+                0..4,
+            ))
+            .unwrap();
+            assert!(data.is_none());
+            assert_eq!(http.request_headers().len(), 2);
+        }
+    }
+
+    #[test]
+    fn range_read_treats_confirmed_zero_byte_object_as_existing() {
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "0")], b""),
+        );
+        let store = store(http);
+        let empty = futures::executor::block_on(AssetStore::read_range(
+            &store,
+            &key("novels/site/title/novel.txt"),
+            0..0,
+        ))
+        .unwrap();
+        assert_eq!(empty, Some(Vec::new()));
+        let error = futures::executor::block_on(AssetStore::read_range(
+            &store,
+            &key("novels/site/title/novel.txt"),
+            0..4,
+        ))
+        .expect_err("a non-empty range on a zero-byte object is out of range");
+        assert!(error.to_string().contains("asset range exceeds object"), "{error}");
+    }
+
+    #[test]
+    fn range_read_rejects_headerless_416_for_range_inside_existing_object() {
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "4")], b"abcd"),
         );
         let store = store(http);
         let data = futures::executor::block_on(AssetStore::read_range(
             &store,
             &key("novels/site/title/novel.txt"),
             0..4,
+        ));
+        let error = data.expect_err("an existing object must not be reported missing").to_string();
+        assert!(error.contains("unsatisfiable for an existing object"), "{error}");
+    }
+
+    #[test]
+    fn range_read_rejects_nonempty_416_at_zero_offset() {
+        let http = Arc::new(MockHttpClient::new());
+        let url = "https://s3.example.com/bucket/narou/test/novels/site/title/novel.txt";
+        http.add_response(url, response(416, &[("content-range", "bytes */10")], b""));
+        let store = store(http);
+        let error = futures::executor::block_on(AssetStore::read_range(
+            &store,
+            &key("novels/site/title/novel.txt"),
+            0..4,
         ))
-        .unwrap();
-        assert!(data.is_none());
+        .expect_err("a known non-empty object is never absent");
+        assert!(error.to_string().contains("asset range exceeds object"), "{error}");
+    }
+
+    #[test]
+    fn stream_range_reads_zero_byte_object_after_wasabi_headerless_416() {
+        for range in [0..0, 0..u64::MAX] {
+            let http = RangeAwareHttp::new(
+                response(416, &[], b""),
+                response(
+                    200,
+                    &[("content-length", "0"), ("etag", "\"empty-etag\"")],
+                    b"",
+                ),
+            );
+            let store = store(http.clone());
+            let stream = futures::executor::block_on(AssetStore::read_stream_range(
+                &store,
+                &key("novels/site/title/本文/.version"),
+                range.clone(),
+            ))
+            .unwrap()
+            .expect("a zero-byte object must yield an empty stream");
+            let bytes = futures::executor::block_on(async {
+                use futures::StreamExt;
+                let mut stream = stream;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk.unwrap());
+                }
+                bytes
+            });
+            assert!(bytes.is_empty());
+            let requests = http.request_headers();
+            assert_eq!(requests.len(), 2, "range={range:?}");
+            assert_eq!(requests[1].1, None, "probe must use plain GET");
+        }
+    }
+
+    #[test]
+    fn stream_range_probes_ambiguous_416_and_keeps_anomalies_as_errors() {
+        // Missing key: the plain GET returns 404.
+        let http = RangeAwareHttp::new(response(416, &[], b""), response(404, &[], b""));
+        let s3 = store(http);
+        assert!(futures::executor::block_on(AssetStore::read_stream_range(
+            &s3,
+            &key("novels/site/title/novel.txt"),
+            0..u64::MAX,
+        ))
+        .unwrap()
+        .is_none());
+
+        // Existing non-empty object that still answers a satisfiable range with 416.
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "4")], b"abcd"),
+        );
+        let s3 = store(http);
+        let error = match futures::executor::block_on(AssetStore::read_stream_range(
+            &s3,
+            &key("novels/site/title/novel.txt"),
+            0..u64::MAX,
+        )) {
+            Ok(_) => panic!("an existing object must not be reported missing"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("unsatisfiable for an existing object"), "{error}");
+
+        // Zero-byte object with a finite range extending past its end.
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "0")], b""),
+        );
+        let s3 = store(http);
+        let error = match futures::executor::block_on(AssetStore::read_stream_range(
+            &s3,
+            &key("novels/site/title/novel.txt"),
+            0..4,
+        )) {
+            Ok(_) => panic!("a non-empty range on a zero-byte object must fail"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("asset range exceeds object"), "{error}");
+    }
+
+    #[test]
+    fn stream_range_if_match_checks_etag_after_probe() {
+        let make = || {
+            RangeAwareHttp::new(
+                response(416, &[], b""),
+                response(
+                    200,
+                    &[("content-length", "0"), ("etag", "\"fresh-etag\"")],
+                    b"",
+                ),
+            )
+        };
+        let http = make();
+        let s3 = store(http);
+        let key = key("novels/site/title/本文/.version");
+        let error = match futures::executor::block_on(s3.read_stream_range_if_match(
+            &key,
+            0..u64::MAX,
+            "stale-etag",
+        )) {
+            Ok(_) => panic!("a changed ETag must be rejected"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("S3 target generation changed"), "{error}");
+
+        let http = make();
+        let s3 = store(http);
+        assert!(futures::executor::block_on(s3.read_stream_range_if_match(
+            &key,
+            0..u64::MAX,
+            "fresh-etag",
+        ))
+        .unwrap()
+        .is_some());
+    }
+
+    #[test]
+    fn pool_stat_and_legacy_etag_probe_wasabi_headerless_416() {
+        let hex = "1187327c6d0f0b0b19b33ab211a549023aa9a41f359c6d0a827d7bd99f8d5994";
+        let pool_key = key(&format!("novels/site/title/挿絵/{hex}.png"));
+
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "0")], b""),
+        );
+        let store = dedup_store(http);
+        assert_eq!(
+            futures::executor::block_on(store.pool_stat(&pool_key)).unwrap(),
+            None,
+            "an empty dedup pool object is treated as absent"
+        );
+
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(200, &[("content-length", "7")], b"1234567"),
+        );
+        let store = dedup_store(http);
+        assert_eq!(
+            futures::executor::block_on(store.pool_stat(&pool_key)).unwrap(),
+            Some(7)
+        );
+
+        let http = RangeAwareHttp::new(
+            response(416, &[], b""),
+            response(
+                200,
+                &[("content-length", "0"), ("etag", "\"legacy-etag\"")],
+                b"",
+            ),
+        );
+        let store = dedup_store(http);
+        assert_eq!(
+            futures::executor::block_on(AssetStore::legacy_etag(&store, &pool_key)).unwrap(),
+            Some("\"legacy-etag\"".to_string()),
+            "legacy_etag preserves the wire ETag used by If-Match"
+        );
+
+        let http = RangeAwareHttp::new(response(416, &[], b""), response(404, &[], b""));
+        let store = dedup_store(http);
+        assert_eq!(
+            futures::executor::block_on(AssetStore::legacy_etag(&store, &pool_key)).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1819,7 +2163,7 @@ mod tests {
         assert!(signature_mismatch_hint(body, &signed).is_empty());
     }
 
-    fn dedup_store(http: Arc<MockHttpClient>) -> S3Store {
+    fn dedup_store(http: Arc<dyn HttpClient>) -> S3Store {
         S3Store::new(
             S3StoreConfig {
                 endpoint: ENDPOINT.to_string(),

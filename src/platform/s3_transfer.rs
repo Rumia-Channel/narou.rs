@@ -475,11 +475,25 @@ impl S3Store {
                 )))
             }
             200 => Err(NarouError::Platform("S3 ignored Range; refusing a linear prefix scan".into())),
-            // `bytes */N` (N>0) は存在するオブジェクトへの範囲超過。
-            // `bytes */0`・Content-Range 不明・先頭からの読み取りは
-            // 「読むもの無し」として欠落に畳む。
-            416 if range.start==0||super::streaming::range_416_total(&response).is_none_or(|total|total==0)=>Ok(None),
-            416 => Err(NarouError::Platform("asset range exceeds object".into())),
+            416 => {
+                // `bytes */N` (N>0) proves a non-empty object exists and the
+                // requested range falls outside it. For a header-less 416 or
+                // `bytes */0`, probe with a plain GET: Wasabi reports both a
+                // missing key and a real zero-byte object this way.
+                if super::streaming::range_416_total(&response).is_some_and(|total| total>0) {
+                    return Err(NarouError::Platform("asset range exceeds object".into()));
+                }
+                let Some(metadata)=self.probe_object_metadata(key).await? else{return Ok(None);};
+                if range.end==u64::MAX {
+                    if range.start>metadata.size{return Err(NarouError::Platform("asset range exceeds object".into()));}
+                    if etag.is_some_and(|expected|metadata.etag.as_deref()!=Some(expected)){return Err(NarouError::Platform("S3 target generation changed".into()));}
+                    if range.start==metadata.size{return Ok(Some(Box::pin(futures::stream::empty())));}
+                } else {
+                    if range.start>metadata.size||range.end>metadata.size{return Err(NarouError::Platform("asset range exceeds object".into()));}
+                    if etag.is_some_and(|expected|metadata.etag.as_deref()!=Some(expected)){return Err(NarouError::Platform("S3 target generation changed".into()));}
+                }
+                Err(NarouError::Platform("S3 range GET was unsatisfiable for an existing object".into()))
+            }
             status => Err(NarouError::Platform(format!(
                 "S3 range GET failed with status {status}"
             ))),
