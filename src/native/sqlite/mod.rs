@@ -23,6 +23,7 @@ pub mod state;
 mod record_map;
 mod read_pool;
 mod repository;
+pub(crate) mod update_metadata;
 
 pub use repository::{SqliteFreezeStore, SqliteNovelRepository};
 pub(crate) use read_pool::{ReadPool, READ_POOL_SIZE};

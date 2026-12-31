@@ -24,6 +24,7 @@ pub use browser_token::BrowserTokenSetting;
 pub use bundled::bundled_site_yaml;
 pub use serde_helpers::deserialize_yes_no_bool;
 pub use update_rules::{UpdateRule, allows_automatic_update};
+pub(crate) use update_rules::{AutomaticUpdateMetadata, allows_automatic_update_metadata};
 
 fn looks_like_pattern(s: &str) -> bool {
     s.contains("(?<") || s.contains("(?P<")
@@ -674,7 +675,17 @@ pub fn needs_automatic_site_repair(sites: &[SiteSetting], record: &crate::db::No
 impl SiteSetting {
     /// Evaluate metadata rules without fetching the work. Manual updates bypass this policy.
     pub fn allows_automatic_update(&self, record: &crate::db::NovelRecord) -> bool {
-        self.update_rules.iter().find_map(|rule| rule.decision(record)).unwrap_or(true)
+        self.allows_automatic_update_metadata(&AutomaticUpdateMetadata::from_record(record))
+    }
+
+    pub(crate) fn allows_automatic_update_metadata(
+        &self,
+        metadata: &AutomaticUpdateMetadata<'_>,
+    ) -> bool {
+        self.update_rules
+            .iter()
+            .find_map(|rule| rule.decision_metadata(metadata))
+            .unwrap_or(true)
     }
 
     /// この定義の並列DL系列。YAML の `site_family` を優先し、無ければ
