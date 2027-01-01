@@ -863,7 +863,7 @@ async fn generate_epub_on_demand(
                 title: &record.title, author: &record.author, settings: &settings,
                 has_cover_image: crate::converter::render::cover_image_path(directory).is_some(),
                 extra_assets: crate::converter::dakuten_font::lite_font_assets(use_dakuten)?,
-                assets_dir: crate::compat::aozora_assets_dir(), kindle: false,
+                assets_dir: crate::compat::embedded_epub_assets_dir(), kindle: false,
                 rotate_image: crate::compat::load_local_setting_string("convert.rotate-image")
                     .and_then(|value| crate::converter::settings::ImageRotation::from_setting(&value)),
                 image_compress: crate::converter::image_compress::image_compress_options_from(|name| {

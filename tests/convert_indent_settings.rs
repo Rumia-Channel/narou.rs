@@ -365,6 +365,26 @@ fn epub_entry_names(novel: &Path) -> Vec<String> {
     names
 }
 
+#[cfg(feature = "lite")]
+fn epub_style_css(novel: &Path) -> String {
+    use std::io::Read;
+    let epub = std::fs::read_dir(novel)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "epub"))
+        .expect("EPUB output");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(epub).unwrap()).unwrap();
+    let mut css = String::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        if entry.name().unwrap().starts_with("item/style/") {
+            entry.read_to_string(&mut css).unwrap();
+        }
+    }
+    css
+}
+
 /// issue #45: 利用者が作る `preset/AozoraEpub3.ini` を置くと、組み込み
 /// エンジンの実際の EPUB 出力が変わること。`TitlePage=0` は扉ページを
 /// 生成しないため、ZIP のエントリ構成で確認できる。
@@ -398,6 +418,46 @@ fn lite_preset_ini_is_read_by_the_real_binary() {
         without_preset, with_preset,
         "preset/AozoraEpub3.ini が組み込みエンジンに反映されていない"
     );
+}
+
+/// 旧来の `aozoraepub3dir` に置いたカスタム INI が組み込みエンジンにも効くこと。
+/// CLI と Web UI で資産解決順を揃えるための回帰テスト。
+#[cfg(feature = "lite")]
+#[test]
+fn builtin_epub_engine_prefers_aozoraepub3dir_ini() {
+    let temp = library();
+    let root = temp.path();
+    let external = root.join("AozoraEpub3");
+    std::fs::create_dir_all(&external).unwrap();
+    std::fs::create_dir_all(external.join("gaiji")).unwrap();
+    std::fs::write(external.join("chuki_tag.txt"), "").unwrap();
+    std::fs::create_dir_all(root.join("home/.narousetting")).unwrap();
+    std::fs::write(
+        root.join("home/.narousetting/global_setting.yaml"),
+        format!("aozoraepub3dir: {}\n", external.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".narou/local_setting.yaml"),
+        "device: epub\nconvert.epub-engine: lite\n",
+    )
+    .unwrap();
+    let novel = write_managed_novel(root);
+
+    let first = run(root, &["convert", "1", "--no-open"]);
+    assert_success(&first, "convert 1 (external dir without INI)");
+    let without_ini = epub_style_css(&novel);
+
+    std::fs::write(external.join("AozoraEpub3.ini"), "LineHeight=2.1\n").unwrap();
+    let second = run(root, &["convert", "1", "--no-open"]);
+    assert_success(&second, "convert 1 (external dir with INI)");
+    let with_ini = epub_style_css(&novel);
+
+    assert_ne!(
+        without_ini, with_ini,
+        "aozoraepub3dir の AozoraEpub3.ini が組み込みエンジンに反映されていない"
+    );
+    assert!(with_ini.contains("2.1"), "LineHeight=2.1 が CSS に反映されていない");
 }
 
 /// issue #45: `preset/` の設定は「利用者の設定 (`AozoraEpub3.ini`) → 同梱の

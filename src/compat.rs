@@ -320,6 +320,23 @@ pub fn lite_preset_dir() -> Option<PathBuf> {
         .find_map(canonicalize_existing_path)
 }
 
+/// 組み込み EPUB エンジンが読む資産ディレクトリ。
+///
+/// 旧来の `aozoraepub3dir` が有効ならそれを優先し、未設定 (または実在しない)
+/// なら配布物の `preset/` へフォールバックする。CLI 変換と Web UI の
+/// オンデマンド EPUB で同じ順序に解決し、経路ごとにカスタムの効き方が
+/// 変わらないようにする。
+pub fn embedded_epub_assets_dir() -> Option<PathBuf> {
+    embedded_epub_assets_dir_from(aozora_assets_dir(), lite_preset_dir())
+}
+
+fn embedded_epub_assets_dir_from(
+    aozora_assets: Option<PathBuf>,
+    preset: Option<PathBuf>,
+) -> Option<PathBuf> {
+    aozora_assets.or(preset)
+}
+
 pub fn resolve_java_command_path() -> Option<PathBuf> {
     if let Some(path) =
         load_global_setting_string_with_aliases(&["java_path", "java-path", "javapath"])
@@ -1129,7 +1146,7 @@ fn sanitize_backup_name(title: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use crate::db::inventory::Inventory;
@@ -1702,6 +1719,21 @@ mod tests {
             found.canonicalize().unwrap(),
             preset.canonicalize().unwrap()
         );
+    }
+
+    #[test]
+    fn embedded_epub_assets_dir_prefers_external_then_preset() {
+        let external = PathBuf::from("AozoraEpub3");
+        let preset = PathBuf::from("preset");
+        assert_eq!(
+            super::embedded_epub_assets_dir_from(Some(external.clone()), Some(preset.clone())),
+            Some(external)
+        );
+        assert_eq!(
+            super::embedded_epub_assets_dir_from(None, Some(preset.clone())),
+            Some(preset)
+        );
+        assert_eq!(super::embedded_epub_assets_dir_from(None, None), None);
     }
 
     #[test]
