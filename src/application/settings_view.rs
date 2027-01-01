@@ -535,7 +535,12 @@ mod tests {
         assert_eq!(item["default_value"], true);
         assert!(item["value"].is_null(), "unset value stays null");
         assert_eq!(item["three_way"], true);
-        assert!(item["help"].as_str().unwrap_or("").contains("ブラウザでの EPUB 作成"));
+        assert!(
+            item["help"]
+                .as_str()
+                .unwrap_or("")
+                .contains("ブラウザでの EPUB 変換")
+        );
     }
 
     #[test]
