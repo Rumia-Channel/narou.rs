@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::application::settings_view;
 use crate::application::SettingsEffect;
+use crate::converter::device::embedded_epub_engine_unavailable_message;
 use crate::setting_core::SettingScope;
 
 use super::AppState;
@@ -61,14 +62,36 @@ fn apply_settings_restrictions(
         let Some(name) = item.get("name").and_then(Value::as_str) else {
             continue;
         };
-        let Some(restriction) = restriction_for(name, caps, download_parallel_configured, env)
-        else {
+        if let Some(restriction) = restriction_for(name, caps, download_parallel_configured, env) {
+            item["ineffective"] = serde_json::json!(true);
+            item["ineffective_note"] = serde_json::json!(restriction.note);
+            item["ineffective_label"] = serde_json::json!(restriction.label);
+            item["requires_restart"] = serde_json::json!(false);
             continue;
-        };
-        item["ineffective"] = serde_json::json!(true);
-        item["ineffective_note"] = serde_json::json!(restriction.note);
-        item["ineffective_label"] = serde_json::json!(restriction.label);
-        item["requires_restart"] = serde_json::json!(false);
+        }
+        // 通常版 (非 GPL) では組み込み EPUB エンジンが無いため、選べないことを
+        // 選択肢と説明に明示する。既存値が lite のままでも設定画面は壊さない。
+        if name == "convert.epub-engine" && !caps.embedded_epub_engine {
+            let keys = item.get("select_keys").and_then(Value::as_array).cloned();
+            if let (Some(keys), Some(summaries)) = (
+                keys,
+                item.get_mut("select_summaries")
+                    .and_then(Value::as_array_mut),
+            ) {
+                for (key, summary) in keys.iter().zip(summaries.iter_mut()) {
+                    if key.as_str() == Some("lite") {
+                        *summary =
+                            serde_json::json!("組み込み (このビルドでは利用不可・GPL 版が必要)");
+                    }
+                }
+            }
+            if let Some(help) = item.get("help").and_then(Value::as_str) {
+                item["help"] = serde_json::json!(format!(
+                    "{help}\n※ {}",
+                    embedded_epub_engine_unavailable_message()
+                ));
+            }
+        }
     }
 }
 
@@ -87,6 +110,35 @@ fn rejected_restricted_changes(
             restriction_for(&name, caps, download_parallel_configured, env).map(|_| name)
         })
         .collect()
+}
+
+fn rejected_unsupported_epub_engine(
+    body: &Value,
+    caps: &RuntimeCapabilities,
+    current_engine: Option<&str>,
+) -> Option<String> {
+    if caps.embedded_epub_engine {
+        return None;
+    }
+    let selected = settings_view::parse_changes(body)?
+        .into_iter()
+        .find(|(name, _)| name == "convert.epub-engine")
+        .and_then(|(_, value)| value.as_str().map(str::to_owned))?
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(selected.as_str(), "lite" | "builtin") {
+        return None;
+    }
+    // 通常版へ切り替えた環境では UI が全項目を再送信するため、
+    // 既存値がすでに lite のときは別設定の保存を阻塞しない。
+    let current = current_engine.unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(current.as_str(), "lite" | "builtin") {
+        return None;
+    }
+    Some(format!(
+        "convert.epub-engine に組み込み (lite) は指定できません。{}",
+        embedded_epub_engine_unavailable_message()
+    ))
 }
 
 /// 保存後の `download.parallel` が `update.max-parallel-domains` を遮蔽するか。
@@ -188,6 +240,37 @@ pub async fn save_global_settings(
                 rejected.join(", ")
             ),
         }))).into_response();
+    }
+    let mut current_engine = state
+        .services
+        .settings
+        .get_raw(SettingScope::Local, "convert.epub-engine")
+        .await
+        .ok()
+        .flatten();
+    if current_engine.is_none() {
+        current_engine = state
+            .services
+            .settings
+            .get_raw(SettingScope::Global, "convert.epub-engine")
+            .await
+            .ok()
+            .flatten();
+    }
+    if let Some(message) = rejected_unsupported_epub_engine(
+        &body,
+        &caps,
+        current_engine.as_ref().and_then(serde_yaml::Value::as_str),
+    ) {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "success": false,
+                "conflict": false,
+                "message": message,
+            })),
+        )
+            .into_response();
     }
     let result = match settings_view::apply_save(&state.services.settings, &body).await {
         Ok(result) => result,
@@ -337,5 +420,125 @@ mod tests {
         let unrelated = serde_json::json!({"settings": {"update.interval": 3.0}});
         assert!(!download_parallel_configured_for_save(&unrelated, false));
         assert!(download_parallel_configured_for_save(&unrelated, true));
+    }
+
+    #[test]
+    fn standard_build_marks_lite_epub_engine_unavailable_in_view() {
+        let mut view = serde_json::json!({
+            "settings": [{
+                "name": "convert.epub-engine",
+                "value": "lite",
+                "help": "EPUB 生成エンジンの選択",
+                "select_keys": ["auto", "lite", "external"],
+                "select_summaries": ["自動 (外部があれば外部)", "組み込み (AozoraEpub3_Lite)", "外部 AozoraEpub3"]
+            }]
+        });
+        let caps = RuntimeCapabilities {
+            embedded_epub_engine: false,
+            browser_epub_engine: false,
+            ..test_caps(false)
+        };
+        apply_settings_restrictions(&mut view, &caps, false, &env_map(&[]));
+        let item = &view["settings"][0];
+        assert!(
+            item["select_summaries"][1]
+                .as_str()
+                .unwrap()
+                .contains("GPL 版")
+        );
+        assert!(item["help"].as_str().unwrap().contains("GPL 版"));
+        assert!(item.get("ineffective").is_none());
+    }
+
+    #[test]
+    fn standard_build_rejects_new_lite_epub_engine_value() {
+        let caps = RuntimeCapabilities {
+            embedded_epub_engine: false,
+            browser_epub_engine: false,
+            ..test_caps(false)
+        };
+        let body = serde_json::json!({"settings": {"convert.epub-engine": "lite"}});
+        let message = rejected_unsupported_epub_engine(&body, &caps, Some("auto")).unwrap();
+        assert!(message.contains("GPL 版"), "{message}");
+        assert!(message.contains("self-update.variant=gpl"), "{message}");
+        assert!(rejected_unsupported_epub_engine(&body, &test_caps(false), Some("auto")).is_none());
+        let auto = serde_json::json!({"settings": {"convert.epub-engine": "auto"}});
+        assert!(rejected_unsupported_epub_engine(&auto, &caps, Some("auto")).is_none());
+    }
+
+    #[test]
+    fn standard_build_keeps_existing_lite_epub_engine_value_when_saving_other_settings() {
+        let caps = RuntimeCapabilities {
+            embedded_epub_engine: false,
+            browser_epub_engine: false,
+            ..test_caps(false)
+        };
+        let body = serde_json::json!({
+            "settings": {"convert.epub-engine": "lite", "update.interval": 3.0}
+        });
+        assert!(rejected_unsupported_epub_engine(&body, &caps, Some("lite")).is_none());
+    }
+
+    #[cfg(not(feature = "lite"))]
+    #[tokio::test]
+    async fn standard_build_http_api_guides_and_rejects_lite() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut state = crate::web::tests::test_state();
+        state.port = listener.local_addr().unwrap().port();
+        let router = crate::web::create_router(state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", state.port);
+
+        let view_response = client
+            .get(format!("{base}/api/global_setting"))
+            .header("Authorization", "Basic dXNlcjpwYXNz")
+            .send()
+            .await
+            .unwrap();
+        let view: Value = serde_json::from_str(&view_response.text().await.unwrap()).unwrap();
+        let item = view["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "convert.epub-engine")
+            .unwrap();
+        assert!(
+            item["select_summaries"][1]
+                .as_str()
+                .unwrap()
+                .contains("GPL 版")
+        );
+        assert!(
+            item["help"]
+                .as_str()
+                .unwrap()
+                .contains("self-update.variant=gpl")
+        );
+
+        let rejected_response = client
+            .post(format!("{base}/api/global_setting"))
+            .header("Authorization", "Basic dXNlcjpwYXNz")
+            .header("Origin", &base)
+            .header("Content-Type", "application/json")
+            .body(serde_json::json!({"settings": {"convert.epub-engine": "lite"}}).to_string())
+            .send()
+            .await
+            .unwrap();
+        let rejected_status = rejected_response.status();
+        let rejected_text = rejected_response.text().await.unwrap();
+        assert_eq!(rejected_status, reqwest::StatusCode::OK, "{rejected_text}");
+        let rejected: Value = serde_json::from_str(&rejected_text)
+            .unwrap_or_else(|error| panic!("invalid response ({error}): {rejected_text}"));
+        assert_eq!(rejected["success"], false);
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("self-update.variant=gpl"),
+            "{rejected}"
+        );
+
+        server.abort();
     }
 }

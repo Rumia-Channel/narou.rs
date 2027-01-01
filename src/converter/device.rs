@@ -810,8 +810,27 @@ impl OutputManager {
     ///
     /// `NAROU_RS_EPUB_ENGINE=lite` (または `builtin`) で組み込みを、`external`
     /// (または `java`) で外部ツールを強制できる — 組み込みエンジンの動作確認用。
-    fn epub_output(&self, input_txt: &Path, output_dir: &Path, output_ext: &str) -> Result<PathBuf> {
-        let preference = epub_engine_preference();
+    fn epub_output(
+        &self,
+        input_txt: &Path,
+        output_dir: &Path,
+        output_ext: &str,
+    ) -> Result<PathBuf> {
+        self.epub_output_with_preference(
+            input_txt,
+            output_dir,
+            output_ext,
+            epub_engine_preference(),
+        )
+    }
+
+    fn epub_output_with_preference(
+        &self,
+        input_txt: &Path,
+        output_dir: &Path,
+        output_ext: &str,
+        preference: EpubEngine,
+    ) -> Result<PathBuf> {
         if preference != EpubEngine::Lite && self.aozora_epub3_path.is_some() {
             return self.run_aozora_epub3(input_txt, output_dir, output_ext);
         }
@@ -823,9 +842,7 @@ impl OutputManager {
         {
             if preference == EpubEngine::Lite {
                 return Err(NarouError::Conversion(
-                    "NAROU_RS_EPUB_ENGINE=lite ですが、この実行ファイルは組み込み EPUB \
-                     エンジン入りでビルドされていません (cargo build --features lite)"
-                        .into(),
+                    embedded_epub_engine_unavailable_message().into(),
                 ));
             }
             self.run_aozora_epub3(input_txt, output_dir, output_ext)
@@ -1019,6 +1036,14 @@ impl OutputManager {
         file.flush()?;
         Ok(Some(file))
     }
+}
+
+/// 通常版 (`lite` feature なし) で組み込みエンジンが指定されたときの案内。
+#[cfg(feature = "native-runtime")]
+pub(crate) fn embedded_epub_engine_unavailable_message() -> &'static str {
+    "EPUB の組み込みエンジン (AozoraEpub3_Lite) はこのビルドに含まれていません。\
+     GPL 版 (self-update.variant=gpl) に更新するか、\
+     convert.epub-engine=external で外部 AozoraEpub3 を指定してください"
 }
 
 /// `convert.rotate-image` の設定値を解決する。未設定・`auto`・`ini`・空文字は
@@ -1630,6 +1655,8 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(not(feature = "lite"))]
+    use super::EpubEngine;
     #[cfg(windows)]
     use super::normalize_windows_verbatim_path;
     use super::{
@@ -1679,6 +1706,22 @@ mod tests {
     fn kobo_matches_kepub_output_suffix() {
         assert!(Device::Kobo.matches_ebook_file(Path::new("novel.kepub.epub")));
         assert!(!Device::Kobo.matches_ebook_file(Path::new("novel.epub")));
+    }
+
+    #[cfg(not(feature = "lite"))]
+    #[test]
+    fn standard_build_lite_engine_selection_fails_with_gpl_guidance() {
+        let dir = create_test_dir("lite-unavailable");
+        let input = dir.join("novel.txt");
+        fs::write(&input, "本文").unwrap();
+        let manager = test_output_manager(Device::Epub);
+        let error = manager
+            .epub_output_with_preference(&input, &dir, ".epub", EpubEngine::Lite)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("GPL 版"), "{error}");
+        assert!(error.contains("self-update.variant=gpl"), "{error}");
+        assert!(error.contains("convert.epub-engine=external"), "{error}");
     }
 
     #[cfg(windows)]

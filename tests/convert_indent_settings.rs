@@ -95,6 +95,35 @@ fn write_managed_novel(root: &Path) -> std::path::PathBuf {
     novel
 }
 
+/// issue #81: 通常版 (非 GPL) で組み込み EPUB エンジンを指定したとき、
+/// ファイル不足だけを示す曖昧なエラーではなく GPL 版への案内を返す。
+#[cfg(not(feature = "lite"))]
+#[test]
+fn standard_build_lite_engine_reports_gpl_upgrade_guidance() {
+    let temp = library();
+    let root = temp.path();
+    std::fs::write(
+        root.join(".narou/local_setting.yaml"),
+        "device: epub\nconvert.epub-engine: lite\n",
+    )
+    .unwrap();
+    write_managed_novel(root);
+
+    let output = run(root, &["convert", "1", "--no-open"]);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("EPUB の組み込みエンジン (AozoraEpub3_Lite) はこのビルドに含まれていません"),
+        "{combined}"
+    );
+    assert!(combined.contains("GPL 版"), "{combined}");
+    assert!(combined.contains("self-update.variant=gpl"), "{combined}");
+    assert!(combined.contains("convert.epub-engine=external"), "{combined}");
+}
+
 /// issue #42 (追記): グローバル設定に `aozoraepub3dir` があり、ローカル設定で
 /// `convert.epub-engine: lite` を指定した場合は、ローカルの lite を優先する。
 ///
