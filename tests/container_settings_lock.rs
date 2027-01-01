@@ -93,12 +93,13 @@ impl Server {
         );
         env.insert("NAROU_RS_BIND".into(), "127.0.0.1".into());
         env.insert("NAROU_RS_PORT".into(), port.to_string());
+        // テスト用の一時キャッシュパスは常に有効な場所を指す (CI の /cache 書込不可に依存しない)。
+        env.insert(
+            "NAROU_RS_CACHE_DIR".into(),
+            cache_dir.to_string_lossy().into_owned(),
+        );
         if default_paths {
             env.insert("NAROU_RS_WS_PORT".into(), "0".into());
-            env.insert(
-                "NAROU_RS_CACHE_DIR".into(),
-                cache_dir.to_string_lossy().into_owned(),
-            );
             env.insert(
                 "NAROU_RS_TMP_DIR".into(),
                 tmp_dir.to_string_lossy().into_owned(),
@@ -228,7 +229,6 @@ fn container_setting_families_sweep_sibling_settings() {
         false,
         &[
             ("NAROU_RS_PROFILE", "server"),
-            ("NAROU_RS_CACHE_DIR", "/cache"),
             ("NAROU_RS_CONTENT_BACKEND", "s3"),
             ("NAROU_RS_ASSET_BACKEND", "s3"),
             ("S3_ENDPOINT", "http://127.0.0.1:9"),
