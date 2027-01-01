@@ -3,6 +3,12 @@
 //! コンテナ / サーバープロファイル、S3 バックエンド、SQLite / YAML、
 //! 組み込み EPUB エンジン、ブラウザ EPUB エンジン、環境変数での上書き、
 //! 他設定による遮蔽を入力に取り、Web UI で変更しても効かない設定と理由を返す。
+//!
+//! 設定は実行時の依存関係で「系統 (`SettingFamily`)」に分ける。同じ系統は
+//! 共通の環境変数・保存バックエンドから構成されるため、系統の代表的な環境変数が
+//! 指定されると、個別の環境変数が未設定の兄弟設定も巻き込んで無効化する
+//! (例: `S3_ENDPOINT` 指定時に `s3.timeout-seconds` も固定、
+//! `NAROU_RS_CACHE_DIR` 指定時に `cache.max-bytes` も固定)。
 
 /// 環境変数で値が固定されている場合の見出し。
 pub const LABEL_ENV_FIXED: &str = "環境変数で固定";
@@ -63,6 +69,272 @@ impl SettingRestriction {
     }
 }
 
+/// 実行時の構成を共有し、まとめて無効化される設定の系統。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingFamily {
+    /// 実行プロファイルと HTTP リスナー。
+    ServerRuntime,
+    /// コンテナ / サーバーの作業パスとキャッシュ容量。
+    RuntimePaths,
+    /// 取得並列度 (`download.parallel` が `update.max-parallel-domains` を遮蔽する)。
+    DownloadParallel,
+    /// 変換並列度。
+    ConvertParallel,
+    /// S3 ストレージのバックエンド選択・接続情報・転送ポリシー。
+    S3Storage,
+    /// EPUB 変換エンジンの選択と外部エンジン配置先。
+    EpubEngine,
+    /// Basic 認証の有効化と資格情報。
+    BasicAuth,
+    /// SQLite / YAML 管理方式。
+    StorageMode,
+}
+
+/// 系統を環境変数で固定したと判定する条件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvAnchor {
+    /// 空でない値が入っているとき有効。
+    Value(&'static str),
+    /// 真と解釈できる値が入っているとき有効。
+    BoolTrue(&'static str),
+    /// `NAROU_RS_LEGACY_YAML` が有効なとき (0 / false 以外)。
+    LegacyYaml,
+    /// `NAROU_RS_EPUB_ENGINE` が既知のエンジン名のとき。
+    EpubEngine,
+}
+
+impl EnvAnchor {
+    fn var(self) -> &'static str {
+        match self {
+            Self::Value(var) | Self::BoolTrue(var) => var,
+            Self::LegacyYaml => "NAROU_RS_LEGACY_YAML",
+            Self::EpubEngine => "NAROU_RS_EPUB_ENGINE",
+        }
+    }
+
+    fn active(self, env: &dyn Fn(&str) -> Option<String>) -> bool {
+        match self {
+            Self::Value(var) => env_nonempty(env, var),
+            Self::BoolTrue(var) => env(var).as_deref().and_then(env_bool).is_some_and(|v| v),
+            Self::LegacyYaml => env("NAROU_RS_LEGACY_YAML").as_deref().is_some_and(|v| {
+                !v.trim().is_empty() && !matches!(v.trim(), "0" | "false" | "FALSE")
+            }),
+            Self::EpubEngine => env("NAROU_RS_EPUB_ENGINE")
+                .as_deref()
+                .is_some_and(valid_epub_engine),
+        }
+    }
+}
+
+/// 系統のメンバーと、系統全体を固定する環境変数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FamilySpec {
+    id: SettingFamily,
+    name: &'static str,
+    members: &'static [&'static str],
+    anchors: &'static [EnvAnchor],
+    /// コンテナ / サーバープロファイルでのみ系統固定を適用する。
+    managed_only: bool,
+}
+
+const SERVER_RUNTIME: FamilySpec = FamilySpec {
+    id: SettingFamily::ServerRuntime,
+    name: "サーバー実行",
+    members: &[
+        "server-profile",
+        "server-bind",
+        "server-port",
+        "server-ws-port",
+    ],
+    anchors: &[
+        EnvAnchor::Value(crate::server_profile::PROFILE_ENV),
+        EnvAnchor::Value(crate::server_profile::BIND_ENV),
+        EnvAnchor::Value(crate::server_profile::PORT_ENV),
+        EnvAnchor::Value(crate::server_profile::WS_PORT_ENV),
+    ],
+    managed_only: true,
+};
+
+const RUNTIME_PATHS: FamilySpec = FamilySpec {
+    id: SettingFamily::RuntimePaths,
+    name: "パス・キャッシュ",
+    members: &["cache.dir", "cache.max-bytes", "tmp.dir"],
+    anchors: &[
+        EnvAnchor::Value(crate::server_profile::CACHE_DIR_ENV),
+        EnvAnchor::Value(crate::server_profile::CACHE_MAX_BYTES_ENV),
+        EnvAnchor::Value(crate::server_profile::TMP_DIR_ENV),
+    ],
+    managed_only: true,
+};
+
+const DOWNLOAD_PARALLEL: FamilySpec = FamilySpec {
+    id: SettingFamily::DownloadParallel,
+    name: "取得並列",
+    members: &["download.parallel", "update.max-parallel-domains"],
+    anchors: &[EnvAnchor::Value(
+        crate::server_profile::DOWNLOAD_PARALLEL_ENV,
+    )],
+    managed_only: false,
+};
+
+const CONVERT_PARALLEL: FamilySpec = FamilySpec {
+    id: SettingFamily::ConvertParallel,
+    name: "変換並列",
+    members: &["convert.parallel"],
+    anchors: &[EnvAnchor::Value(
+        crate::server_profile::CONVERT_PARALLEL_ENV,
+    )],
+    managed_only: false,
+};
+
+const S3_STORAGE: FamilySpec = FamilySpec {
+    id: SettingFamily::S3Storage,
+    name: "S3 バックエンド",
+    members: &[
+        "s3.content-backend",
+        "s3.asset-backend",
+        "s3.endpoint",
+        "s3.bucket",
+        "s3.region",
+        "s3.prefix",
+        "s3.access-key-id",
+        "s3.secret-access-key",
+        "s3.timeout-seconds",
+        "s3.max-retries",
+        "s3.max-connections",
+    ],
+    anchors: &[
+        EnvAnchor::Value(crate::native::s3::CONTENT_BACKEND_ENV),
+        EnvAnchor::Value(crate::native::s3::ASSET_BACKEND_ENV),
+        EnvAnchor::Value("S3_ENDPOINT"),
+        EnvAnchor::Value("S3_BUCKET"),
+        EnvAnchor::Value("S3_REGION"),
+        EnvAnchor::Value("S3_PREFIX"),
+        EnvAnchor::Value("S3_ACCESS_KEY_ID"),
+        EnvAnchor::Value("S3_ACCESS_KEY_ID_FILE"),
+        EnvAnchor::Value("S3_SECRET_ACCESS_KEY"),
+        EnvAnchor::Value("S3_SECRET_ACCESS_KEY_FILE"),
+        EnvAnchor::Value(crate::native::s3::TIMEOUT_SECONDS_ENV),
+        EnvAnchor::Value(crate::native::s3::MAX_RETRIES_ENV),
+        EnvAnchor::Value(crate::native::s3::MAX_CONNECTIONS_ENV),
+    ],
+    managed_only: true,
+};
+
+const EPUB_ENGINE: FamilySpec = FamilySpec {
+    id: SettingFamily::EpubEngine,
+    name: "EPUB エンジン",
+    members: &["convert.epub-engine", "aozoraepub3dir"],
+    anchors: &[EnvAnchor::EpubEngine],
+    managed_only: false,
+};
+
+const BASIC_AUTH: FamilySpec = FamilySpec {
+    id: SettingFamily::BasicAuth,
+    name: "Basic 認証",
+    members: &[
+        "server-basic-auth.enable",
+        "server-basic-auth.user",
+        "server-basic-auth.password",
+        "server-basic-auth.require-for-external-bind",
+    ],
+    anchors: &[
+        EnvAnchor::Value("NAROU_WEB_PASSWORD"),
+        EnvAnchor::Value("NAROU_WEB_PASSWORD_FILE"),
+        EnvAnchor::BoolTrue("NAROU_ALLOW_NO_PASSWORD"),
+    ],
+    managed_only: false,
+};
+
+const STORAGE_MODE: FamilySpec = FamilySpec {
+    id: SettingFamily::StorageMode,
+    name: "管理方式",
+    members: &["sqlite.mirror-files", "narou-compat"],
+    anchors: &[EnvAnchor::LegacyYaml],
+    managed_only: false,
+};
+
+/// 全系統の一覧。設定名から所属系統を引くための唯一の定義。
+const FAMILIES: &[&FamilySpec] = &[
+    &SERVER_RUNTIME,
+    &RUNTIME_PATHS,
+    &DOWNLOAD_PARALLEL,
+    &CONVERT_PARALLEL,
+    &S3_STORAGE,
+    &EPUB_ENGINE,
+    &BASIC_AUTH,
+    &STORAGE_MODE,
+];
+
+fn family_of(name: &str) -> Option<SettingFamily> {
+    FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.members.contains(&name))
+        .map(|family| family.id)
+}
+
+fn family_spec(id: SettingFamily) -> &'static FamilySpec {
+    FAMILIES
+        .iter()
+        .copied()
+        .find(|family| family.id == id)
+        .expect("every SettingFamily must have a FamilySpec")
+}
+
+/// 系統の代表環境変数が 1 つでも有効なら、系統全体を環境変数固定として返す。
+fn family_env_restriction(
+    name: &str,
+    caps: &RuntimeCapabilities,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<SettingRestriction> {
+    let family = family_spec(family_of(name)?);
+    if family.managed_only && !caps.managed_deployment() {
+        return None;
+    }
+    // `auto` / 未指定時に外部 AozoraEpub3 の配置先が効くため、
+    // 外部エンジンを明示的に除外する構成のときだけ `aozoraepub3dir` も巻き込む。
+    if family == &EPUB_ENGINE && name == "aozoraepub3dir" {
+        let pinned_builtin = env("NAROU_RS_EPUB_ENGINE")
+            .as_deref()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "lite" | "builtin"
+                )
+            })
+            .unwrap_or(false);
+        if !pinned_builtin {
+            return None;
+        }
+    }
+    let active: Vec<&str> = family
+        .anchors
+        .iter()
+        .copied()
+        .filter(|anchor| anchor.active(env))
+        .map(EnvAnchor::var)
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    Some(SettingRestriction {
+        label: LABEL_ENV_FIXED,
+        note: format!(
+            "{}系統は環境変数 {} で固定されているため、この設定も Web UI からは変更できません",
+            family.name,
+            active.join(" / "),
+        ),
+    })
+}
+
+fn valid_epub_engine(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "auto" | "lite" | "builtin" | "external" | "java"
+    )
+}
+
 fn env_nonempty(env: &dyn Fn(&str) -> Option<String>, name: &str) -> bool {
     env(name).is_some_and(|value| !value.trim().is_empty())
 }
@@ -81,18 +353,6 @@ fn first_env_nonempty(
     names: &[&'static str],
 ) -> Option<&'static str> {
     names.iter().copied().find(|name| env_nonempty(env, name))
-}
-
-/// 本文・挿絵の両バックエンドが環境変数で非 S3 に固定されているか。
-/// この場合だけ S3 接続設定を Web UI から変更する意味がなくなる
-/// (バックエンドを切り替えられないため)。
-fn s3_backends_pinned_to_non_s3(env: &dyn Fn(&str) -> Option<String>) -> bool {
-    let pinned = |variable: &str| {
-        env(variable)
-            .map(|value| !value.trim().is_empty() && !value.trim().eq_ignore_ascii_case("s3"))
-            .unwrap_or(false)
-    };
-    pinned("NAROU_RS_CONTENT_BACKEND") && pinned("NAROU_RS_ASSET_BACKEND")
 }
 
 /// 値を与えると常に設定より優先される環境変数。
@@ -169,29 +429,26 @@ fn env_fixed_restriction(
             return Some(SettingRestriction::env_fixed(variable));
         }
         match name {
-            "s3.access-key-id" => {
-                let variable =
-                    first_env_nonempty(env, &["S3_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID_FILE"])?;
-                return Some(SettingRestriction::env_fixed(variable));
-            }
-            "s3.secret-access-key" => {
-                let variable = first_env_nonempty(
-                    env,
-                    &["S3_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY_FILE"],
-                )?;
-                return Some(SettingRestriction::env_fixed(variable));
+            "s3.access-key-id" | "s3.secret-access-key" => {
+                let variables: &[&str] = if name == "s3.access-key-id" {
+                    &["S3_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID_FILE"]
+                } else {
+                    &["S3_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY_FILE"]
+                };
+                if let Some(variable) = first_env_nonempty(env, variables) {
+                    return Some(SettingRestriction::env_fixed(variable));
+                }
             }
             _ => {}
         }
     }
+    // 個別の環境変数による直接固定を優先し、未設定の兄弟設定は系統で巻き込む。
+    if let Some(restriction) = family_env_restriction(name, caps, env) {
+        return Some(restriction);
+    }
     match name {
         "convert.epub-engine" => env("NAROU_RS_EPUB_ENGINE")
-            .filter(|value| {
-                matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "auto" | "lite" | "builtin" | "external" | "java"
-                )
-            })
+            .filter(|value| valid_epub_engine(value))
             .map(|_| SettingRestriction::env_fixed("NAROU_RS_EPUB_ENGINE")),
         "server-basic-auth.enable" | "server-basic-auth.user" | "server-basic-auth.password" => {
             if let Some(variable) =
@@ -199,22 +456,20 @@ fn env_fixed_restriction(
             {
                 return Some(SettingRestriction::env_fixed(variable));
             }
-            env("NAROU_ALLOW_NO_PASSWORD")
-                .as_deref()
-                .and_then(env_bool)
-                .is_some_and(|value| value)
-                .then(|| SettingRestriction::env_fixed("NAROU_ALLOW_NO_PASSWORD"))
+            None
         }
-        "server-basic-auth.require-for-external-bind" => env("NAROU_ALLOW_NO_PASSWORD")
-            .as_deref()
-            .and_then(env_bool)
-            .is_some_and(|value| value)
-            .then(|| SettingRestriction::env_fixed("NAROU_ALLOW_NO_PASSWORD")),
         "download.browser-token" => env("NAROU_RS_BROWSER_TOKEN")
             .as_deref()
             .and_then(env_bool)
             .is_some()
             .then(|| SettingRestriction::env_fixed("NAROU_RS_BROWSER_TOKEN")),
+        "self-update.variant" => env_nonempty(env, "NAROU_RS_DISABLE_SELF_UPDATE").then(|| {
+            SettingRestriction {
+                label: LABEL_ENV_FIXED,
+                note: "環境変数 NAROU_RS_DISABLE_SELF_UPDATE で自動アップデートが無効化されているため、この設定は変更できません"
+                    .to_string(),
+            }
+        }),
         _ => None,
     }
 }
@@ -340,19 +595,10 @@ pub fn restriction_for(
             "download.parallel が設定されている場合はそちらが優先されるため、この設定は使用されません",
         ));
     }
-    if caps.managed_deployment() {
-        if name.starts_with("s3.")
-            && !matches!(name, "s3.content-backend" | "s3.asset-backend")
-            && !caps.s3_used()
-            && s3_backends_pinned_to_non_s3(env)
-        {
-            return Some(SettingRestriction::unavailable(
-                "S3 バックエンドを使用しない構成に固定されているため、この設定は使用されません",
-            ));
-        }
-        if let Some(note) = deployment_unavailable(name, caps) {
-            return Some(SettingRestriction::unavailable(note));
-        }
+    if caps.managed_deployment()
+        && let Some(note) = deployment_unavailable(name, caps)
+    {
+        return Some(SettingRestriction::unavailable(note));
     }
     None
 }
@@ -747,5 +993,182 @@ mod tests {
         assert!(!positive_integer_yaml_setting(&serde_yaml::Value::String(
             "x".into()
         )));
+    }
+
+    #[test]
+    fn s3_family_anchor_sweeps_transport_policy_settings() {
+        // S3 接続情報だけを環境変数で指定し、転送ポリシー環境変数は未設定の例。
+        let caps = s3_container_caps();
+        let env = env_map(&[
+            ("NAROU_RS_CONTENT_BACKEND", "s3"),
+            ("NAROU_RS_ASSET_BACKEND", "s3"),
+            ("S3_ENDPOINT", "https://s3.example.com"),
+            ("S3_BUCKET", "bucket"),
+            ("S3_ACCESS_KEY_ID_FILE", "/run/secrets/key"),
+        ]);
+        for name in S3_STORAGE.members {
+            let restriction = restriction_for(name, &caps, false, &env)
+                .unwrap_or_else(|| panic!("{name} must be fixed by the S3 family"));
+            assert_eq!(restriction.label, LABEL_ENV_FIXED, "{name}");
+            assert!(
+                restriction.note.contains("NAROU_RS_CONTENT_BACKEND")
+                    || restriction.note.contains("NAROU_RS_ASSET_BACKEND")
+                    || restriction.note.contains("S3_ENDPOINT")
+                    || restriction.note.contains("S3_BUCKET")
+                    || restriction.note.contains("S3_ACCESS_KEY_ID_FILE"),
+                "{name}: {}",
+                restriction.note
+            );
+        }
+        for name in [
+            "s3.timeout-seconds",
+            "s3.max-retries",
+            "s3.max-connections",
+            "s3.region",
+            "s3.prefix",
+            "s3.secret-access-key",
+        ] {
+            let note = restriction_for(name, &caps, false, &env).unwrap().note;
+            assert!(note.contains("S3 バックエンド"), "{name}: {note}");
+            assert!(note.contains("S3_ENDPOINT"), "{name}: {note}");
+        }
+        // 系統の代表 env が無ければ、S3 を使える構成では編集できる。
+        let no_env = env_map(&[]);
+        for name in ["s3.timeout-seconds", "s3.max-retries", "s3.max-connections"] {
+            assert!(
+                restriction_for(name, &caps, false, &no_env).is_none(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_dir_anchor_sweeps_cache_max_bytes_and_tmp_dir() {
+        let caps = RuntimeCapabilities {
+            container: true,
+            server_profile: true,
+            ..local_caps()
+        };
+        let env = env_map(&[("NAROU_RS_CACHE_DIR", "/cache")]);
+        for name in RUNTIME_PATHS.members {
+            let restriction = restriction_for(name, &caps, false, &env)
+                .unwrap_or_else(|| panic!("{name} must be fixed by the runtime paths family"));
+            assert_eq!(restriction.label, LABEL_ENV_FIXED, "{name}");
+            assert!(
+                restriction.note.contains("NAROU_RS_CACHE_DIR"),
+                "{name}: {}",
+                restriction.note
+            );
+        }
+        // ローカル実行では cache.max-bytes は環境変数で上書きされないため編集可。
+        assert_eq!(
+            restriction_for("cache.max-bytes", &local_caps(), false, &env),
+            None
+        );
+        assert_eq!(
+            restriction_for("cache.dir", &local_caps(), false, &env)
+                .unwrap()
+                .label,
+            LABEL_ENV_FIXED
+        );
+    }
+
+    #[test]
+    fn server_runtime_family_anchor_sweeps_listener_settings() {
+        let caps = RuntimeCapabilities {
+            container: true,
+            ..local_caps()
+        };
+        let env = env_map(&[("NAROU_RS_PORT", "8080")]);
+        for name in SERVER_RUNTIME.members {
+            let restriction = restriction_for(name, &caps, false, &env)
+                .unwrap_or_else(|| panic!("{name} must be fixed by the server runtime family"));
+            assert_eq!(restriction.label, LABEL_ENV_FIXED, "{name}");
+            assert!(
+                restriction.note.contains("NAROU_RS_PORT"),
+                "{name}: {}",
+                restriction.note
+            );
+        }
+        // コンテナ / サーバー運用でなければ系統固定は及ばない。
+        assert!(restriction_for("server-port", &local_caps(), false, &env).is_some());
+        assert!(restriction_for("server-bind", &local_caps(), false, &env).is_none());
+    }
+
+    #[test]
+    fn parallel_and_storage_mode_families_sweep_siblings() {
+        let caps = local_caps();
+        let env = env_map(&[
+            ("NAROU_RS_DOWNLOAD_PARALLEL", "2"),
+            ("NAROU_RS_LEGACY_YAML", "1"),
+            ("NAROU_RS_DISABLE_SELF_UPDATE", "1"),
+        ]);
+        for name in ["download.parallel", "update.max-parallel-domains"] {
+            let r = restriction_for(name, &caps, false, &env).unwrap();
+            assert!(
+                r.note.contains("NAROU_RS_DOWNLOAD_PARALLEL"),
+                "{name}: {}",
+                r.note
+            );
+        }
+        for name in STORAGE_MODE.members {
+            let r = restriction_for(name, &caps, false, &env).unwrap();
+            assert_eq!(r.label, LABEL_ENV_FIXED, "{name}");
+            assert!(
+                r.note.contains("NAROU_RS_LEGACY_YAML"),
+                "{name}: {}",
+                r.note
+            );
+        }
+        let update = restriction_for("self-update.variant", &caps, false, &env).unwrap();
+        assert!(
+            update.note.contains("NAROU_RS_DISABLE_SELF_UPDATE"),
+            "{}",
+            update.note
+        );
+    }
+
+    #[test]
+    fn epub_engine_family_only_sweeps_external_dir_when_builtin_pinned() {
+        let caps = RuntimeCapabilities {
+            embedded_epub_engine: false,
+            external_aozora_available: true,
+            ..s3_container_caps()
+        };
+        let builtin = env_map(&[("NAROU_RS_EPUB_ENGINE", "lite")]);
+        let external_dir = restriction_for("aozoraepub3dir", &caps, false, &builtin).unwrap();
+        assert_eq!(external_dir.label, LABEL_ENV_FIXED);
+        assert!(external_dir.note.contains("NAROU_RS_EPUB_ENGINE"));
+        let auto = env_map(&[("NAROU_RS_EPUB_ENGINE", "auto")]);
+        assert!(restriction_for("convert.epub-engine", &caps, false, &auto).is_some());
+        assert!(restriction_for("aozoraepub3dir", &caps, false, &auto).is_none());
+    }
+
+    #[test]
+    fn every_family_member_and_anchor_is_consistent() {
+        let vars = crate::setting_info::setting_variables();
+        let known: std::collections::HashSet<&str> = vars
+            .local
+            .iter()
+            .chain(vars.global.iter())
+            .map(|(name, _)| *name)
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for family in FAMILIES {
+            assert!(!family.members.is_empty(), "{} has no members", family.name);
+            assert!(!family.anchors.is_empty(), "{} has no anchors", family.name);
+            for member in family.members {
+                assert!(known.contains(member), "{member} is not a defined setting");
+                assert_eq!(
+                    family_of(member),
+                    Some(family.id),
+                    "{member} family mismatch"
+                );
+                assert!(
+                    seen.insert(*member),
+                    "{member} belongs to multiple families"
+                );
+            }
+        }
     }
 }

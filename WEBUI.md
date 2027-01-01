@@ -716,7 +716,7 @@ ZIP 書式・用途別ファイル表は [`docs/transfer-archive-format.md`](doc
 | `/api/global_setting` | GET | ✅ |
 | `/api/global_setting` | POST | ✅ |
 
-`GET /api/global_setting` の各項目は、実行構成 (コンテナ / サーバープロファイル、S3 / ローカルバックエンド、SQLite / YAML、組込み / ブラウザ EPUB エンジン、環境変数による上書き、`download.parallel` など他設定による遮蔽) に応じて `ineffective` / `ineffective_note` / `ineffective_label` が付き、Web UI では無効表示になります。無効な設定は `POST /api/global_setting` でも保存を拒否します。S3 環境変数はコンテナ / サーバープロファイルで保存済み `s3.*` 設定より優先されます。
+`GET /api/global_setting` の各項目は、実行構成 (コンテナ / サーバープロファイル、S3 / ローカルバックエンド、SQLite / YAML、組込み / ブラウザ EPUB エンジン、環境変数による上書き、`download.parallel` など他設定による遮蔽) に応じて `ineffective` / `ineffective_note` / `ineffective_label` が付き、Web UI では無効表示になります。無効な設定は `POST /api/global_setting` でも保存を拒否します。S3 環境変数はコンテナ / サーバープロファイルで保存済み `s3.*` 設定より優先されます。設定は `SettingFamily` ごとに分類され、系統の代表環境変数が 1 つでも指定されると個別の環境変数が未設定の兄弟設定も「環境変数で固定」として無効化されます (例: `S3_ENDPOINT` → `s3.timeout-seconds`、`NAROU_RS_CACHE_DIR` → `cache.max-bytes`)。
 
 ### 6.7 ユーティリティ
 
