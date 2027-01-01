@@ -23,6 +23,17 @@ impl Drop for Server {
 
 impl Server {
     fn start(container: bool, sqlite: bool, extra_env: &[(&str, &str)]) -> Self {
+        Self::start_with_options(container, sqlite, true, extra_env)
+    }
+
+    /// `default_paths=false` のときは WS / キャッシュ / 一時ディレクトリの
+    /// 既定 env を入れず、系統による巻き込み無効化を個別に検証できる。
+    fn start_with_options(
+        container: bool,
+        sqlite: bool,
+        default_paths: bool,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         let library = root.path().join("library");
         let home = root.path().join("home");
@@ -82,15 +93,18 @@ impl Server {
         );
         env.insert("NAROU_RS_BIND".into(), "127.0.0.1".into());
         env.insert("NAROU_RS_PORT".into(), port.to_string());
-        env.insert("NAROU_RS_WS_PORT".into(), "0".into());
+        // テスト用の一時キャッシュパスは常に有効な場所を指す (CI の /cache 書込不可に依存しない)。
         env.insert(
             "NAROU_RS_CACHE_DIR".into(),
             cache_dir.to_string_lossy().into_owned(),
         );
-        env.insert(
-            "NAROU_RS_TMP_DIR".into(),
-            tmp_dir.to_string_lossy().into_owned(),
-        );
+        if default_paths {
+            env.insert("NAROU_RS_WS_PORT".into(), "0".into());
+            env.insert(
+                "NAROU_RS_TMP_DIR".into(),
+                tmp_dir.to_string_lossy().into_owned(),
+            );
+        }
         if container {
             env.insert("NAROU_RS_DISABLE_SELF_UPDATE".into(), "1".into());
         }
@@ -204,6 +218,62 @@ fn assert_editable(view: &Value, name: &str) {
         item.get("ineffective_label").is_none(),
         "{name} must not be labelled"
     );
+}
+
+#[test]
+fn container_setting_families_sweep_sibling_settings() {
+    // S3 接続情報と cache.dir のみを env で指定し、兄弟設定の個別 env は未設定。
+    let server = Server::start_with_options(
+        true,
+        true,
+        false,
+        &[
+            ("NAROU_RS_PROFILE", "server"),
+            ("NAROU_RS_CONTENT_BACKEND", "s3"),
+            ("NAROU_RS_ASSET_BACKEND", "s3"),
+            ("S3_ENDPOINT", "http://127.0.0.1:9"),
+            ("S3_BUCKET", "fixture-bucket"),
+            ("S3_REGION", "us-east-1"),
+            ("S3_PREFIX", "fixture-prefix"),
+            ("S3_ACCESS_KEY_ID", "fixture-key"),
+            ("S3_SECRET_ACCESS_KEY", "fixture-secret"),
+            ("NAROU_ALLOW_NO_PASSWORD", "1"),
+        ],
+    );
+    let view = server.get("/api/global_setting");
+    for name in ["s3.timeout-seconds", "s3.max-retries", "s3.max-connections"] {
+        let note = assert_ineffective(&view, name);
+        assert_eq!(setting(&view, name)["ineffective_label"], "環境変数で固定");
+        assert!(note.contains("S3 バックエンド"), "{name}: {note}");
+        assert!(note.contains("S3_ENDPOINT"), "{name}: {note}");
+    }
+    for name in [
+        "cache.max-bytes",
+        "tmp.dir",
+        "server-profile",
+        "server-ws-port",
+    ] {
+        let note = assert_ineffective(&view, name);
+        assert_eq!(setting(&view, name)["ineffective_label"], "環境変数で固定");
+        if name == "cache.max-bytes" || name == "tmp.dir" {
+            assert!(note.contains("パス・キャッシュ系統"), "{name}: {note}");
+            assert!(note.contains("NAROU_RS_CACHE_DIR"), "{name}: {note}");
+        } else if name == "server-ws-port" {
+            assert!(note.contains("サーバー実行系統"), "{name}: {note}");
+            assert!(note.contains("NAROU_RS_PORT"), "{name}: {note}");
+        }
+    }
+    for name in ["s3.timeout-seconds", "cache.max-bytes"] {
+        let rejected = server.post("/api/global_setting", json!({"settings": {name: 1}}));
+        assert_eq!(rejected["success"], false, "{name}: {rejected}");
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("現在の環境では変更できません"),
+            "{name}: {rejected}"
+        );
+    }
 }
 
 #[test]
